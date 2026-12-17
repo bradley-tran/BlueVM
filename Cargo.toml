@@ -1,0 +1,45 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+rust-version = "1.97"
+
+[workspace.dependencies]
+bluevm-core = { path = "crates/core" }
+bluevm-vmm = { path = "crates/vmm" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ext4-view = { version = "1", features = ["std"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tokio", "image-without-codecs", "advanced"] }
+rfd = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+whp = { git = "https://github.com/microsoft/openvmm", rev = "79aaf2c142d1b933bbdb91af0512593919ce897e" }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Memory",
+    "Win32_System_Threading", "Win32_Storage_FileSystem", "Win32_System_SystemInformation",
+    "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.bluevm-vmm]
+opt-level = 1
+
+[profile.release]
+strip = "debuginfo"

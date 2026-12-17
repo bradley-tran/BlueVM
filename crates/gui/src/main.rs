@@ -1,0 +1,365 @@
+#![windows_subsystem = "windows"]
+#[cfg(test)]
+mod tests;
+mod view;
+use anyhow::{Context, Result};
+use bluevm_core::{
+    Library, Uuid, Vm,
+    control::{self, Action},
+};
+use iced::{Subscription, Task, Theme, widget::image};
+use std::{path::PathBuf, time::Duration};
+fn main() -> iced::Result {
+    bluevm_core::log_to(std::io::stderr);
+    iced::application(App::new, App::update, App::view)
+        .title("BlueVM")
+        .theme(|app: &App| match app.appearance {
+            Appearance::System => None,
+            Appearance::Light => Some(Theme::Light),
+            Appearance::Dark => Some(Theme::Dark),
+        })
+        .subscription(|_| {
+            Subscription::batch([
+                iced::time::every(Duration::from_secs(2)).map(|_| Msg::Refresh),
+                iced::event::listen_with(|event, _, _| {
+                    if let iced::Event::Window(iced::window::Event::FileDropped(path)) = event {
+                        Some(Msg::Picked(Some(path)))
+                    } else {
+                        None
+                    }
+                }),
+            ])
+        })
+        .window(iced::window::Settings {
+            size: iced::Size::new(1050., 708.),
+            min_size: Some(iced::Size::new(890., 590.)),
+            position: iced::window::Position::Centered,
+            ..Default::default()
+        })
+        .default_font(iced::Font::with_name("Segoe UI"))
+        .run()
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Appearance {
+    System,
+    Light,
+    Dark,
+}
+impl std::fmt::Display for Appearance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Page {
+    Home,
+    Create,
+    Edit,
+    Delete,
+    Force,
+}
+#[derive(Debug, Clone)]
+struct Item {
+    vm: Vm,
+    running: bool,
+    error: Option<String>,
+}
+#[derive(Debug, Clone)]
+struct Form {
+    name: String,
+    iso: String,
+    ram: String,
+    disk: String,
+}
+impl Default for Form {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            iso: String::new(),
+            ram: "4096".into(),
+            disk: "32".into(),
+        }
+    }
+}
+struct App {
+    page: Page,
+    appearance: Appearance,
+    items: Vec<Item>,
+    selection: Option<Uuid>,
+    form: Form,
+    preview: Option<image::Handle>,
+    pending: bool,
+    loading: bool,
+    notice: Option<String>,
+    error: Option<String>,
+    host: Option<String>,
+}
+#[derive(Debug, Clone)]
+enum Msg {
+    Refresh,
+    Loaded(Result<Vec<Item>, String>),
+    Select(Uuid),
+    Preview(Uuid, Option<image::Handle>),
+    Navigate(Page),
+    Theme(Appearance),
+    Name(String),
+    Iso(String),
+    Ram(String),
+    Disk(String),
+    Pick,
+    Picked(Option<PathBuf>),
+    Start,
+    Control(Action),
+    Submit,
+    Completed(Result<(Uuid, String), String>),
+    Host(Option<String>),
+    Dismiss,
+}
+
+async fn blocking<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(job)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{e:#}"))
+}
+impl App {
+    fn new() -> (Self, Task<Msg>) {
+        let mut app = Self {
+            page: Page::Home,
+            appearance: Appearance::System,
+            items: vec![],
+            selection: None,
+            form: Form::default(),
+            preview: None,
+            pending: false,
+            loading: false,
+            notice: None,
+            error: None,
+            host: None,
+        };
+        let first = app.update(Msg::Refresh);
+        (
+            app,
+            Task::batch([
+                first,
+                Task::perform(blocking(control::doctor), |r| Msg::Host(r.err())),
+            ]),
+        )
+    }
+    fn selected(&self) -> Option<&Item> {
+        self.items.iter().find(|i| Some(i.vm.id) == self.selection)
+    }
+    fn update(&mut self, msg: Msg) -> Task<Msg> {
+        match msg {
+            Msg::Theme(t) => self.appearance = t,
+            Msg::Host(e) => self.host = e,
+            Msg::Dismiss => {
+                self.error = None;
+                self.notice = None;
+            }
+            Msg::Refresh if !self.loading => {
+                self.loading = true;
+                return Task::perform(
+                    blocking(|| {
+                        let lib = Library::open()?;
+                        Ok(lib
+                            .list()?
+                            .into_iter()
+                            .map(|vm| {
+                                let running = lib.busy(vm.id);
+                                let error = std::fs::read_to_string(
+                                    lib.dir(vm.id).join(bluevm_core::ERROR),
+                                )
+                                .ok();
+                                Item { vm, running, error }
+                            })
+                            .collect())
+                    }),
+                    Msg::Loaded,
+                );
+            }
+            Msg::Loaded(result) => {
+                self.loading = false;
+                self.items = match result {
+                    Ok(items) => items,
+                    Err(e) => {
+                        self.error = Some(e);
+                        return Task::none();
+                    }
+                };
+                if self.selected().is_none() {
+                    if self.page != Page::Create {
+                        self.page = Page::Home
+                    }
+                    self.selection = self.items.first().map(|i| i.vm.id);
+                    self.preview = None;
+                }
+                if let Some(item) = self.selected()
+                    && item.running
+                    && self.page == Page::Home
+                {
+                    let id = item.vm.id;
+                    return Task::perform(control::request(id, Action::Preview), move |r| {
+                        Msg::Preview(
+                            id,
+                            r.ok()
+                                .filter(|d| d.len() == 320 * 180 * 4)
+                                .map(|d| image::Handle::from_rgba(320, 180, d)),
+                        )
+                    });
+                } else {
+                    self.preview = None
+                }
+            }
+            Msg::Preview(id, frame) if Some(id) == self.selection => self.preview = frame,
+            Msg::Completed(result) => {
+                self.pending = false;
+                match result {
+                    Ok((id, note)) => {
+                        self.selection = Some(id);
+                        self.page = Page::Home;
+                        self.notice = Some(note);
+                        self.preview = None;
+                    }
+                    Err(e) => {
+                        self.notice = None;
+                        self.error = Some(e);
+                    }
+                }
+                return self.update(Msg::Refresh);
+            }
+            _ if self.pending => return Task::none(),
+            Msg::Select(id) => {
+                self.selection = Some(id);
+                self.preview = None;
+                self.page = Page::Home;
+                self.notice = None;
+                self.error = None;
+                return self.update(Msg::Refresh);
+            }
+            Msg::Navigate(page) => {
+                self.page = page;
+                self.error = None;
+                self.notice = None;
+                if page == Page::Create {
+                    self.form = Form::default()
+                }
+                if page == Page::Edit
+                    && let Some(i) = self.selected()
+                {
+                    self.form = Form {
+                        name: i.vm.name.clone(),
+                        iso: i.vm.iso.display().to_string(),
+                        ram: i.vm.memory_mib.to_string(),
+                        disk: i.vm.disk_gib.to_string(),
+                    }
+                }
+            }
+            Msg::Name(v) => self.form.name = v,
+            Msg::Iso(v) => self.form.iso = v,
+            Msg::Ram(v) => self.form.ram = v,
+            Msg::Disk(v) => self.form.disk = v,
+            Msg::Pick => {
+                return Task::perform(
+                    async {
+                        rfd::AsyncFileDialog::new()
+                            .add_filter("Linux installation image", &["iso"])
+                            .pick_file()
+                            .await
+                            .map(|f| f.path().to_owned())
+                    },
+                    Msg::Picked,
+                );
+            }
+            Msg::Picked(Some(path)) => {
+                if !matches!(self.page, Page::Create | Page::Edit) {
+                    self.form = Form::default();
+                    self.page = Page::Create
+                }
+                self.form.iso = path.display().to_string();
+            }
+            Msg::Submit | Msg::Control(_) | Msg::Start => {
+                let id = self.selection;
+                let page = self.page;
+                let form = self.form.clone();
+                self.pending = true;
+                self.error = None;
+                self.notice = Some(
+                    match msg {
+                        Msg::Start => "Starting the VM…",
+                        Msg::Submit if page == Page::Create => {
+                            "Verifying Debian and creating the disk…"
+                        }
+                        _ => "Working…",
+                    }
+                    .into(),
+                );
+                return Task::perform(
+                    async move {
+                        if matches!(msg, Msg::Submit) && page != Page::Force {
+                            return blocking(move || {
+                                let lib = Library::open()?;
+                                if page == Page::Create {
+                                    let vm = lib.create(
+                                        form.name,
+                                        form.iso.into(),
+                                        form.ram.parse().context("Enter memory in MiB")?,
+                                        form.disk.parse().context("Enter disk size in GiB")?,
+                                    )?;
+                                    return Ok((
+                                        vm.id,
+                                        "VM created. Start it to install Debian.".into(),
+                                    ));
+                                }
+                                let id = id.context("select a VM")?;
+                                if page == Page::Delete {
+                                    lib.delete(id)?;
+                                    Ok((id, "VM and disk deleted.".into()))
+                                } else {
+                                    let iso = PathBuf::from(form.iso);
+                                    let changed = lib.get(id)?.iso != iso;
+                                    lib.settings(id, form.ram.parse()?, changed.then_some(iso))?;
+                                    Ok((id, "Settings saved.".into()))
+                                }
+                            })
+                            .await;
+                        }
+                        let id = id.ok_or("select a VM")?;
+                        if matches!(msg, Msg::Start) {
+                            let lib = Library::open().map_err(|e| e.to_string())?;
+                            control::start(&lib, id)
+                                .await
+                                .map_err(|e| format!("{e:#}"))?;
+                            return Ok((id, "VM started.".into()));
+                        }
+                        let action = if let Msg::Control(a) = msg {
+                            a
+                        } else {
+                            Action::Force
+                        };
+                        control::request(id, action)
+                            .await
+                            .map_err(|e| format!("{e:#}"))?;
+                        Ok((
+                            id,
+                            match action {
+                                Action::Show => "Console opened.",
+                                Action::Force => "Power off requested.",
+                                Action::Restart => {
+                                    "Restart requested. Confirm shutdown in Debian if prompted."
+                                }
+                                _ => "Shutdown requested. Confirm in Debian if prompted.",
+                            }
+                            .into(),
+                        ))
+                    },
+                    Msg::Completed,
+                );
+            }
+            _ => (),
+        }
+        Task::none()
+    }
+}

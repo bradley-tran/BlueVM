@@ -1,0 +1,18 @@
+[package]
+name = "bluevm-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bluevm-core.workspace = true
+iced.workspace = true
+rfd.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+iced_test = "0.14"
+iced = { workspace = true, features = ["tiny-skia"] }
