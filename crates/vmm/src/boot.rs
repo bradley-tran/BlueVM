@@ -180,8 +180,13 @@ pub fn load(m: &Machine, boot: &Boot) -> Result<()> {
         initrd > KERNEL as usize + payload.len().max(u32_at(k, 0x260) as usize),
         "insufficient boot memory"
     );
+    let interrupts = if m.cpus == 1 {
+        "noapic nolapic"
+    } else {
+        "noapic"
+    };
     let cmd = format!(
-        "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 console=tty0 noapic nolapic pci=conf1,nocrs,noacpi tsc=reliable clocksource=tsc i8042.nopnp reboot=k nomodeset plymouth.enable=0 {} \0",
+        "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 console=tty0 {interrupts} pci=conf1,nocrs,noacpi tsc=reliable clocksource=tsc i8042.nopnp reboot=k nomodeset plymouth.enable=0 {} \0",
         boot.args
     );
     ensure!(
@@ -226,7 +231,7 @@ pub fn load(m: &Machine, boot: &Boot) -> Result<()> {
         p[i + 16..i + 20].copy_from_slice(&kind.to_le_bytes());
         p[0x1e8] += 1;
     }
-    acpi(&m.ram)?;
+    acpi(&m.ram, m.cpus)?;
     p[0x70..0x78].copy_from_slice(&0xe0000u64.to_le_bytes());
     m.ram.put(PARAMS, &p)?;
     m.ram.put(CMD, cmd.as_bytes())?;
@@ -249,7 +254,7 @@ fn table(sig: &[u8], mut data: Vec<u8>) -> Vec<u8> {
     data[9] = checksum(&data);
     data
 }
-fn acpi(r: &Ram) -> Result<()> {
+fn acpi(r: &Ram, cpus: u32) -> Result<()> {
     // ACPI 1.0 fixed power button and S5 soft-off. SCI is routed through IRQ9.
     let mut rsdp = *b"RSD PTR \0BLUEVM\0\0\0\0\0";
     rsdp[16..20].copy_from_slice(&0xe0100u32.to_le_bytes());
@@ -257,6 +262,17 @@ fn acpi(r: &Ram) -> Result<()> {
     r.put(0xe0000, &rsdp)?;
     let mut rsdt = vec![0; 40];
     rsdt[36..].copy_from_slice(&0xe0200u32.to_le_bytes());
+    if cpus > 1 {
+        // The two 8259s feed LINT0 on the boot CPU. No I/O APIC.
+        rsdt.extend_from_slice(&0xe0500u32.to_le_bytes());
+        let mut madt = vec![0; 36];
+        madt.extend_from_slice(&0xfee00000u32.to_le_bytes());
+        madt.extend_from_slice(&1u32.to_le_bytes()); // PCAT_COMPAT
+        for id in 0..cpus as u8 {
+            madt.extend_from_slice(&[0, 8, id, id, 1, 0, 0, 0]);
+        }
+        r.put(0xe0500, &table(b"APIC", madt))?;
+    }
     r.put(0xe0100, &table(b"RSDT", rsdt))?;
     let mut fadt = vec![0; 116];
     fadt[46] = 9;
@@ -292,8 +308,27 @@ mod tests {
     #[test]
     fn acpi_checksums() {
         let r = Ram::new(8 << 20).unwrap();
-        acpi(&r).unwrap();
+        acpi(&r, 1).unwrap();
         assert_eq!(checksum(&r.read::<20>(0xe0000).unwrap()), 0);
+        assert_eq!(checksum(&r.read::<40>(0xe0100).unwrap()), 0);
         assert_eq!(checksum(&r.read::<116>(0xe0200).unwrap()), 0);
+        assert_eq!(r.read::<4>(0xe0500).unwrap(), [0; 4]);
+        for n in 2..=bluevm_core::MAX_CPUS {
+            acpi(&r, n).unwrap();
+            let rsdt = r.read::<44>(0xe0100).unwrap();
+            assert_eq!(u32_at(&rsdt, 4), 44);
+            assert_eq!(checksum(&rsdt), 0);
+            assert_eq!(u32_at(&rsdt, 36), 0xe0200);
+            let mut madt = vec![0; 44 + n as usize * 8];
+            r.get(u32_at(&rsdt, 40).into(), &mut madt).unwrap();
+            assert_eq!(&madt[..4], b"APIC");
+            assert_eq!(u32_at(&madt, 4) as usize, madt.len());
+            assert_eq!(checksum(&madt), 0);
+            assert_eq!(u32_at(&madt, 36), 0xfee00000);
+            assert_eq!(u32_at(&madt, 40), 1);
+            for (id, entry) in madt[44..].as_chunks::<8>().0.iter().enumerate() {
+                assert_eq!(*entry, [0, 8, id as u8, id as u8, 1, 0, 0, 0]);
+            }
+        }
     }
 }

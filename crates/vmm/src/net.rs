@@ -1,4 +1,4 @@
-//! Per-VM user-mode NAT. Only the vCPU thread touches descriptors or guest
+//! Per-VM user-mode NAT. Only the boot CPU thread touches descriptors or guest
 //! memory. The worker exchanges owned Ethernet packets over bounded queues.
 use super::{
     machine::Ram,

@@ -4,7 +4,7 @@ mod tests;
 mod view;
 use anyhow::{Context, Result};
 use bluevm_core::{
-    Forward, Library, Network, NetworkMode, Uuid, Vm,
+    DEFAULT_CPUS, Forward, Library, Network, NetworkMode, Uuid, Vm,
     control::{self, Action},
 };
 use iced::{Subscription, Task, Theme, widget::image};
@@ -68,6 +68,7 @@ struct Item {
 struct Form {
     name: String,
     iso: String,
+    cpus: u32,
     ram: String,
     disk: String,
     mode: NetworkMode,
@@ -95,6 +96,7 @@ impl Default for Form {
         Self {
             name: String::new(),
             iso: String::new(),
+            cpus: DEFAULT_CPUS,
             ram: "4096".into(),
             disk: "32".into(),
             mode: NetworkMode::Nat,
@@ -125,6 +127,7 @@ enum Msg {
     Theme(Appearance),
     Name(String),
     Iso(String),
+    Cpus(u32),
     Ram(String),
     Disk(String),
     Network(NetworkMode),
@@ -278,6 +281,7 @@ impl App {
                     self.form = Form {
                         name: i.vm.name.clone(),
                         iso: i.vm.iso.display().to_string(),
+                        cpus: i.vm.cpus,
                         ram: i.vm.memory_mib.to_string(),
                         disk: i.vm.disk_gib.to_string(),
                         mode: i.vm.network.mode,
@@ -293,6 +297,7 @@ impl App {
             }
             Msg::Name(v) => self.form.name = v,
             Msg::Iso(v) => self.form.iso = v,
+            Msg::Cpus(v) => self.form.cpus = v,
             Msg::Ram(v) => self.form.ram = v,
             Msg::Disk(v) => self.form.disk = v,
             Msg::Network(mode) => self.form.mode = mode,
@@ -355,6 +360,7 @@ impl App {
                                     let vm = lib.create(
                                         form.name,
                                         form.iso.into(),
+                                        form.cpus,
                                         form.ram.parse().context("Enter memory in MiB")?,
                                         form.disk.parse().context("Enter disk size in GiB")?,
                                         network,
@@ -374,6 +380,7 @@ impl App {
                                     let changed = lib.get(id)?.iso != iso;
                                     lib.settings(
                                         id,
+                                        form.cpus,
                                         form.ram.parse()?,
                                         changed.then_some(iso),
                                         network,

@@ -1,13 +1,13 @@
 # BlueVM
 
-BlueVM is an experimental Windows 11 x64 virtual machine manager. Its Rust engine runs a single x86-64 virtual CPU on [Windows Hypervisor Platform](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/hypervisor-platform) (WHP). The iced desktop manager and the `bluevm` CLI use the same local VM library.
+BlueVM is an experimental virtual machine manager for Windows. Its Rust engine runs 1–8 x86-64 virtual CPUs on [Windows Hypervisor Platform](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/hypervisor-platform) (WHP). The iced desktop manager and the `bluevm` CLI use the same local VM library.
 
 ## Install Debian Xfce
 
 1. Enable CPU virtualization in firmware. Run `optionalfeatures.exe`, select **Windows Hypervisor Platform**, then restart Windows if prompted.
 2. Extract the Windows x64 ZIP. Keep `bluevm-gui.exe`, `bluevm.exe` and `bluevm-runner.exe` together. From PowerShell in that folder, run `.\bluevm.exe doctor`. This executes a tiny guest and checks its serial output.
 3. Download [Debian Live 13.8.0 Xfce amd64](https://cdimage.debian.org/debian-cd/13.8.0-live/amd64/iso-hybrid/debian-live-13.8.0-amd64-xfce.iso) from Debian. Older images may move to the [Debian CD archive](https://cdimage.debian.org/mirror/cdimage/archive/). BlueVM checks the file size and SHA-256 before use. This is the only supported installer.
-4. Open **bluevm-gui.exe**, choose **New VM**, name the VM, and browse to the ISO. The defaults are 4 GiB RAM, a 32 GiB sparse RAW disk on NTFS and IPv4 NAT. Choose **Network → Off** for an offline VM. Leave enough free host space for the disk to grow. Choose **Create VM**, then **Start VM**.
+4. Open **bluevm-gui.exe**, choose **New VM**, name the VM, and browse to the ISO. The defaults are 2 vCPUs, 4 GiB RAM, a 32 GiB sparse RAW disk on NTFS and IPv4 NAT. Choose **Network → Off** for an offline VM. Leave enough free host space for the disk to grow. Choose **Create VM**, then **Start VM**.
 5. Wait for the live Xfce desktop. Click inside the console to capture input. Press **Right Ctrl** to release it. Double-click **Install Debian**. In the partitioning step, check that the target is the new virtual disk `/dev/vda`. Choose **Erase disk** on that disk. Keep the default unencrypted ext4 layout. The read-only `/dev/vdb` is the installer.
 6. Complete the installer and restart or shut down. On the next start, BlueVM reads the installed kernel and initrd from the root partition. The ISO is no longer needed. A file created in the installed system persists across shutdowns. Files in the live session are temporary.
 
@@ -23,7 +23,7 @@ Use a name or UUID. Run `bluevm --help` for options. Add `--json` for machine-re
 
 ```powershell
 .\bluevm.exe doctor
-.\bluevm.exe create Debian --iso .\debian-live-13.8.0-amd64-xfce.iso --memory 4096 --disk 32
+.\bluevm.exe create Debian --iso .\debian-live-13.8.0-amd64-xfce.iso --cpus 2 --memory 4096 --disk 32
 .\bluevm.exe list --json
 .\bluevm.exe info Debian
 .\bluevm.exe start Debian
@@ -35,6 +35,20 @@ Use a name or UUID. Run `bluevm --help` for options. Add `--json` for machine-re
 Closing either window or exiting the CLI leaves the VM running in the current Windows session. **Open console** or `console` reconnects. Shutdown and restart simulate the ACPI power button. Confirm shutdown inside Xfce if prompted. For a restart, the runner starts a fresh boot after shutdown. Closing Windows ends the runner, so shut down the guest before signing out.
 
 Use `stop Debian --force` only when necessary. It cuts power and can lose guest data. `delete Debian` permanently removes a stopped VM and its disk after name confirmation. `--yes` skips the prompt.
+
+## Processors and memory
+
+**VMs created with v0.1 or v0.2 keep one vCPU** until you change it. Shut down Debian, open **Settings**, and choose **Virtual CPUs** and **Memory (MiB)**. The CLI accepts either setting or both together. Omitted values stay unchanged.
+
+```powershell
+.\bluevm.exe set Debian --cpus 4
+.\bluevm.exe set Debian --cpus 8 --memory 8192
+.\bluevm.exe info Debian --json
+```
+
+Choose 1–8 vCPUs and 2048–16384 MiB of RAM. BlueVM warns if you select more vCPUs than the logical processors available to BlueVM on the host. You can still save the setting. If WHP rejects a configuration, BlueVM keeps your saved count and reports the error. Try a smaller count, or select one vCPU to use the original boot path.
+
+In Debian, run `nproc` to check the available CPU count and `lscpu -e` to see each core. Multi-CPU guests use one virtual socket with one thread per core. CPU changes take effect at the next start.
 
 ## Networking
 
@@ -62,8 +76,9 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 
 ## Limits and troubleshooting
 
-- BlueVM directly boots Linux with one CPU, a fixed 1280×720 software framebuffer, PS/2 input and virtio-pci block devices. The console scales the display to fit its window.
-- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, GPU acceleration, audio, USB, snapshots and saved memory are outside v0.2.
+- BlueVM directly boots Linux with a fixed 1280×720 software framebuffer, PS/2 input and virtio-pci block devices. The console scales the display to fit its window.
+- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, GPU acceleration, audio, USB, snapshots and saved memory are outside v0.3.
+- Multi-CPU guests require WHP local APIC emulation. Debian starts the secondary processors and uses local APICs for timers and interprocessor interrupts. The legacy PIC routes device interrupts to CPU 0. CPU hotplug, affinity controls and an I/O APIC are unavailable.
 - Networking supports IPv4 NAT and local TCP forwards. IPv6 forwarding, UDP port forwards, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside Debian, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.
 - A first boot can take several minutes on slower hosts. If the display stays blank, check `serial.log` and `last-error.txt` in the directory reported by `info`. Set `RUST_LOG=info` before starting for more detail in `runner.log`.
@@ -84,16 +99,18 @@ cargo test --workspace --locked
 .\scripts\package.ps1
 ```
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.2.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.3.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
-On a WHP host with at least 4 GiB free RAM, run the hardware tests separately. The live tests boot with NAT and Off using temporary sparse disks. They check the network adapter, both block devices, framebuffer output and systemd startup.
+On a WHP host with at least 4 GiB free RAM, run the hardware tests separately. The live tests boot all eight CPU counts with NAT and Off using temporary sparse disks. Each boot runs in a child process with a three-minute timeout. Tests check Linux CPU discovery, the network adapter, both block devices, framebuffer output and systemd startup.
 
 ```powershell
 $env:BLUEVM_TEST_ISO = (Resolve-Path .\debian-live-13.8.0-amd64-xfce.iso).Path
 cargo test --locked -p bluevm-vmm --lib -- --include-ignored --test-threads=1
 ```
 
-For release validation, install the reference ISO, close and reopen the console from the other client, and test keyboard and mouse capture. After installation, shut down and make the ISO unavailable. Start from disk, create a file in the guest, shut down again, and verify its contents on the next boot.
+For release validation, install the reference ISO, close and reopen the console from the other client, and test keyboard and mouse capture. After installation, shut down and make the ISO unavailable. Boot the same disk at 1, 2, 4 and 8 vCPUs. Verify `nproc` and the contents of a persistent file after each boot.
+
+Run CPU-bound workers on all eight cores for 30 minutes while verifying disk writes and transferring checksummed data over SSH. Confirm that the workers execute concurrently and check for stalls, kernel errors or mismatched data. Run ten consecutive restarts, then verify graceful shutdown. Test force-off separately on a disposable VM.
 
 With NAT enabled, check DNS, load an HTTPS page, and follow the SSH example above. Restart and reconnect. Run a second VM with a different host port, then check that reusing a busy port fails cleanly. Verify that a v0.1 VM starts offline and that switching a VM to **Off** removes the adapter.
 
@@ -104,4 +121,6 @@ With NAT enabled, check DNS, load an HTTPS page, and follow the SSH example abov
 - `bluevm-runner` owns a single running VM and its independently reopenable iced console.
 - `bluevm-gui` and `bluevm-cli` provide the desktop and command-line controls.
 
-Licensed under [GPLv3](LICENSE).
+## License
+
+BlueVM is licensed under [GPLv3](LICENSE).

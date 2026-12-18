@@ -126,6 +126,14 @@ fn run() -> Result<()> {
             }
             Ok::<(), anyhow::Error>(())
         })();
+        let result = if server.is_finished() {
+            runtime.block_on(server)?.and(result)
+        } else {
+            result
+        };
+        // Close the control pipe before releasing the VM lease, even if
+        // the console is still exiting when the next start arrives.
+        drop(runtime);
         if let Err(ref e) = result {
             tracing::error!(error=?e,"guest stopped");
             let _ = fs::write(dir.join(ERROR), format!("{e:#}"));
@@ -148,9 +156,6 @@ fn run() -> Result<()> {
     let result = thread
         .join()
         .map_err(|_| anyhow::anyhow!("vCPU thread panicked"))?;
-    if server.is_finished() {
-        runtime.block_on(server)??
-    }
     console_result.and(result)
 }
 fn main() -> std::process::ExitCode {
