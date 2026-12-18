@@ -3,11 +3,15 @@ mod block;
 mod boot;
 mod devices;
 mod machine;
+mod net;
+mod pci;
+mod queue;
 use anyhow::{Context, Result, bail, ensure};
 use bluevm_core::{LOG, Lease, verified_iso};
 use devices::Board;
 use machine::Machine;
 pub use machine::{HEIGHT, WIDTH, doctor, smoke_test};
+pub use net::NetworkSession;
 use std::{
     fs::File,
     sync::{
@@ -33,6 +37,7 @@ pub enum Exit {
 
 pub fn run(
     lease: &mut Lease,
+    network: &NetworkSession,
     rx: &Receiver<Input>,
     mut present: impl FnMut(Vec<u8>),
     ready: impl FnOnce(),
@@ -52,7 +57,7 @@ pub fn run(
         let mut f = verified_iso(&lease.vm.iso)?;
         (boot::live(&mut f)?, Some(f))
     };
-    let pci = block::Pci::new(disk, iso)?;
+    let pci = pci::Pci::new(disk, iso, network.adapter()?)?;
     let serial = File::options()
         .create(true)
         .append(true)
@@ -106,7 +111,7 @@ fn execute(
             present(m.ram.frame());
             last = Instant::now()
         }
-        if let Some(irq) = b.next() {
+        if let Some(irq) = b.next(&m.ram)? {
             if !requested {
                 if vp.get_register(R::Rflags)? & 512 != 0
                     && vp.get_register(R::InterruptState)? & 1 == 0
@@ -173,18 +178,29 @@ mod tests {
     #[test]
     #[ignore = "requires WHP and BLUEVM_TEST_ISO"]
     fn live_boot() -> Result<()> {
+        check_boot(bluevm_core::Network::offline())
+    }
+    #[test]
+    #[ignore = "requires WHP and BLUEVM_TEST_ISO"]
+    fn live_boot_nat() -> Result<()> {
+        check_boot(bluevm_core::Network::default())
+    }
+    fn check_boot(config: bluevm_core::Network) -> Result<()> {
+        let expect_nic = config.mode == bluevm_core::NetworkMode::Nat;
         let iso = std::env::var_os("BLUEVM_TEST_ISO").context("BLUEVM_TEST_ISO")?;
         let root = tempfile::tempdir()?;
         let lib = bluevm_core::Library::at(root.path().to_owned())?;
-        let vm = lib.create("Live".into(), iso.into(), 4096, 32)?;
+        let vm = lib.create("Live".into(), iso.into(), 4096, 32, config)?;
         let mut lease = lib.acquire(vm.id)?;
         let (tx, rx) = std::sync::mpsc::channel();
         let mut has_pixels = false;
         let mut check = Instant::now();
         let start = Instant::now();
         let log = lease.dir.join(LOG);
+        let network = NetworkSession::new(&lease.vm)?;
         let result = run(
             &mut lease,
+            &network,
             &rx,
             |data| {
                 if check.elapsed() < Duration::from_millis(500) {
@@ -209,6 +225,8 @@ mod tests {
                 && output.contains("Run /init")
                 && output.contains("[vda]")
                 && output.contains("[vdb]")
+                && output.contains("virtio_net") == expect_nic
+                && output.contains("[1af4:1000]") == expect_nic
                 && output.contains("systemd[1]:")
                 && !output.contains("Kernel panic"),
             "Debian live boot failed. Guest serial output follows\n{output}"

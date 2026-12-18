@@ -1,0 +1,270 @@
+//! Legacy virtio PCI transport. Fixed slots keep device identity stable
+//! when the ISO or the network adapter is absent.
+use super::{
+    block::Block,
+    machine::Ram,
+    net::Nic,
+    queue::{Q, Queue},
+};
+use anyhow::Result;
+use std::fs::File;
+
+const RO: u32 = 1 << 5;
+const FLUSH: u32 = 1 << 9;
+const MAC: u32 = 1 << 5;
+const DRIVER_OK: u8 = 4;
+const NET_IRQ: u8 = 5;
+
+pub struct Pci {
+    address: u32,
+    disk: Function,
+    iso: Option<Function>,
+    net: Option<Function>,
+}
+
+enum Device {
+    Block(Block),
+    Net(Nic),
+}
+
+pub struct Function {
+    device: Device,
+    config: [u8; 256],
+    probing: bool,
+    queues: Vec<Queue>,
+    selected: u16,
+    status: u8,
+    isr: u8,
+    offered: u32,
+    features: u32,
+}
+
+impl Pci {
+    pub fn new(disk: File, iso: Option<File>, net: Option<Nic>) -> Result<Self> {
+        Ok(Self {
+            address: 0,
+            disk: Function::block(disk, false)?,
+            iso: iso.map(|f| Function::block(f, true)).transpose()?,
+            net: net.map(Function::network),
+        })
+    }
+
+    pub fn flush(&self) -> Result<()> {
+        if let Device::Block(block) = &self.disk.device {
+            block.file.sync_all()?;
+        }
+        Ok(())
+    }
+
+    pub fn elcr_low(&self) -> u8 {
+        if self.net.is_some() { 1 << NET_IRQ } else { 0 }
+    }
+
+    pub fn poll_network(&mut self, ram: &Ram) -> Result<Option<u8>> {
+        let Some(f) = self.net.as_mut() else {
+            return Ok(None);
+        };
+        if let Device::Net(nic) = &f.device
+            && f.status & DRIVER_OK != 0
+            && nic.has_rx()
+            && f.queues[0].pfn != 0
+        {
+            let old = f.isr;
+            f.process(ram, 0)?;
+            if f.isr != old {
+                return Ok(Some(f.config[60]));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn access(
+        &mut self,
+        ram: &Ram,
+        port: u16,
+        width: u8,
+        write: Option<u32>,
+    ) -> Result<(u32, Option<u8>)> {
+        if port == 0xcf8 {
+            if let Some(v) = write {
+                self.address = v
+            }
+            return Ok((self.address, None));
+        }
+        if (0xcfc..=0xcff).contains(&port) {
+            let offset = ((self.address & 252) + u32::from(port - 0xcfc)) as usize;
+            let dev = self.address >> 11 & 31;
+            let data = if self.address & 0xffff0700 != 0x80000000 || offset + width as usize > 256 {
+                u32::MAX
+            } else if dev == 0 {
+                let mut cfg = [0u8; 256];
+                cfg[..4].copy_from_slice(&0x12378086u32.to_le_bytes());
+                cfg[11] = 6;
+                extract(&cfg, offset, width)
+            } else {
+                let function = match dev {
+                    1 => Some(&mut self.disk),
+                    2 => self.iso.as_mut(),
+                    3 => self.net.as_mut(),
+                    _ => None,
+                };
+                function.map_or(u32::MAX, |f| f.pci(offset, width, write))
+            };
+            return Ok((data, None));
+        }
+        for f in [Some(&mut self.disk), self.iso.as_mut(), self.net.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            let base = u16::from_le_bytes([f.config[16] & 0xc0, f.config[17]]);
+            if base >= 0x1000 && port >= base && port - base < 64 {
+                let old = f.isr;
+                let ret = f.io(ram, port - base, width, write)?;
+                return Ok((ret, (old == 0 && f.isr != 0).then_some(f.config[60])));
+            }
+        }
+        Ok((u32::MAX, None))
+    }
+}
+
+fn extract(bytes: &[u8], off: usize, n: u8) -> u32 {
+    let mut buf = [0; 4];
+    if let Some(slice) = bytes.get(off..off + n as usize) {
+        buf[..n as usize].copy_from_slice(slice);
+    }
+    u32::from_le_bytes(buf)
+}
+
+impl Function {
+    pub fn block(file: File, ro: bool) -> Result<Self> {
+        let device = Device::Block(Block::new(file, ro)?);
+        Ok(Self::new(
+            device,
+            if ro { 0x11 } else { 0x10 },
+            if ro { 11 } else { 10 },
+        ))
+    }
+    fn network(nic: Nic) -> Self {
+        Self::new(Device::Net(nic), 0x12, NET_IRQ)
+    }
+    fn new(device: Device, bar_high: u8, irq: u8) -> Self {
+        let (id, class, subsystem, count, offered) = match &device {
+            Device::Block(b) => (0x1001u16, 1, 2, 1, if b.ro { RO } else { FLUSH }),
+            Device::Net(_) => (0x1000, 2, 1, 2, MAC),
+        };
+        let mut c = [0; 256];
+        c[..2].copy_from_slice(&0x1af4u16.to_le_bytes());
+        c[2..4].copy_from_slice(&id.to_le_bytes());
+        c[4] = 5;
+        c[11] = class;
+        c[16] = 1;
+        c[17] = bar_high;
+        c[44..46].copy_from_slice(&0x1af4u16.to_le_bytes());
+        c[46] = subsystem;
+        c[60] = irq;
+        c[61] = 1;
+        Self {
+            device,
+            config: c,
+            probing: false,
+            queues: vec![Queue::default(); count],
+            selected: 0,
+            status: 0,
+            isr: 0,
+            offered,
+            features: 0,
+        }
+    }
+    fn pci(&mut self, off: usize, n: u8, val: Option<u32>) -> u32 {
+        if let Some(v) = val {
+            match off {
+                4 => self.config[4] = v as u8,
+                16 if n == 4 => {
+                    self.probing = v & !3 == 0xffff_fffc;
+                    if !self.probing {
+                        self.config[16..20].copy_from_slice(&((v & 0xffc0) | 1).to_le_bytes());
+                    }
+                }
+                60 if (3..16).contains(&v) => self.config[60] = v as u8,
+                _ => (),
+            }
+        }
+        if self.probing && off == 16 {
+            return 0xffff_ffc1;
+        }
+        extract(&self.config, off, n)
+    }
+    pub fn io(&mut self, ram: &Ram, port: u16, width: u8, val: Option<u32>) -> Result<u32> {
+        let queue = self.queues.get_mut(usize::from(self.selected));
+        if let Some(v) = val {
+            match port {
+                4 => self.features = v & self.offered,
+                8 => {
+                    if let Some(q) = queue {
+                        *q = Queue { pfn: v, last: 0 };
+                    }
+                }
+                14 => self.selected = v as u16,
+                16 => self.process(ram, v as usize)?,
+                18 => {
+                    self.status = v as u8;
+                    if self.status == 0 {
+                        self.queues.fill(Queue::default());
+                        self.isr = 0;
+                        self.selected = 0;
+                        self.features = 0;
+                        if let Device::Net(nic) = &mut self.device {
+                            nic.reset();
+                        }
+                    }
+                }
+                _ => (),
+            }
+            return Ok(0);
+        }
+        Ok(match port {
+            0 => self.offered,
+            4 => self.features,
+            8 => queue.map_or(0, |q| q.pfn),
+            12 if queue.is_some() => u32::from(Q),
+            14 => u32::from(self.selected),
+            18 => u32::from(self.status),
+            19 => u32::from(std::mem::take(&mut self.isr)),
+            20.. => {
+                let off = usize::from(port - 20);
+                match &self.device {
+                    Device::Block(b) => extract(&b.capacity.to_le_bytes(), off, width),
+                    Device::Net(n) => extract(&n.mac, off, width),
+                }
+            }
+            _ => 0,
+        })
+    }
+    fn process(&mut self, ram: &Ram, index: usize) -> Result<()> {
+        let Some(queue) = self.queues.get_mut(index) else {
+            return Ok(());
+        };
+        if queue.pfn == 0 {
+            return Ok(());
+        }
+        let old = queue.last;
+        match &mut self.device {
+            Device::Block(b) => b.process(ram, queue)?,
+            Device::Net(n) => {
+                if self.status & DRIVER_OK == 0 {
+                    return Ok(());
+                }
+                if let Err(e) = n.process(ram, queue, index) {
+                    tracing::warn!(queue=index, error=%e, "disabling invalid network queue");
+                    queue.pfn = 0;
+                    self.status |= 64; // DEVICE_NEEDS_RESET
+                    self.isr |= 2;
+                }
+            }
+        }
+        if queue.last != old {
+            self.isr |= 1;
+        }
+        Ok(())
+    }
+}

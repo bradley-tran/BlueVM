@@ -19,7 +19,7 @@ try {
     $writer = [System.IO.StreamWriter]::new($notices, $false, $utf8)
     try {
         $writer.WriteLine("BlueVM $version dependency notices (including build and test tools)")
-        $writer.WriteLine("OpenVMM     https://github.com/microsoft/openvmm")
+        $writer.WriteLine("OpenVMM (WHP, Consomme and supporting libraries)     https://github.com/microsoft/openvmm")
         $writer.WriteLine("Copyright (c) Microsoft Corporation. Licensed under the MIT License.")
         foreach ($package in ($metadata.packages | Where-Object source | Sort-Object name,version)) {
             $writer.WriteLine()
@@ -47,6 +47,7 @@ try {
         (Join-Path $release 'bluevm-gui.exe')
         (Join-Path $release 'bluevm-runner.exe')
         'README.md'
+        'CHANGELOG.md'
         'LICENSE'
         $notices
         'Cargo.toml'

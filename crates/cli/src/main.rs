@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
 use bluevm_core::{
-    ERROR, Library, Vm,
+    ERROR, Forward, Library, Network, NetworkMode, Vm,
     control::{self, Action},
 };
 use clap::{Parser, Subcommand};
@@ -23,7 +23,7 @@ struct Args {
 enum Command {
     /// Check WHP by executing a small test guest.
     Doctor,
-    /// Verify the offline Debian installer and provision an empty VM.
+    /// Verify the Debian installer and provision an empty VM.
     Create {
         name: String,
         #[arg(long)]
@@ -34,6 +34,24 @@ enum Command {
         /// Sparse disk capacity in GiB.
         #[arg(long, default_value_t = 32)]
         disk: u32,
+        /// Use user-mode IPv4 NAT or leave the VM offline.
+        #[arg(long, default_value = "nat", value_name = "nat|off")]
+        network: NetworkMode,
+        /// Forward a localhost TCP port. Repeat for more ports.
+        #[arg(long, value_name = "HOST:GUEST")]
+        forward: Vec<Forward>,
+    },
+    /// Change a stopped VM's network. Omitted forwarding rules are preserved.
+    Network {
+        name: String,
+        #[arg(value_name = "nat|off")]
+        mode: NetworkMode,
+        /// Replace all saved localhost TCP forwards. Repeat for more ports.
+        #[arg(long, value_name = "HOST:GUEST")]
+        forward: Vec<Forward>,
+        /// Remove all saved TCP forwards.
+        #[arg(long, conflicts_with = "forward")]
+        clear_forwards: bool,
     },
     List,
     Info {
@@ -91,6 +109,15 @@ fn show(lib: &Library, vm: &Vm, json: bool) {
         lib.dir(vm.id).display(),
         vm.iso.display()
     );
+    println!("Network    {}", vm.network.mode);
+    for rule in &vm.network.forwards {
+        let status = if vm.network.mode == NetworkMode::Off {
+            " (disabled)"
+        } else {
+            ""
+        };
+        println!("Forward    {rule}{status}");
+    }
     if let Some(e) = item["last_error"].as_str() {
         println!("Last error  {e}")
     }
@@ -114,8 +141,29 @@ async fn execute(args: Args) -> Result<()> {
             iso,
             memory,
             disk,
+            network,
+            forward,
         } => {
-            let vm = lib.create(name, iso, memory, disk)?;
+            let vm = lib.create(
+                name,
+                iso,
+                memory,
+                disk,
+                Network {
+                    mode: network,
+                    forwards: forward,
+                },
+            )?;
+            show(&lib, &vm, json)
+        }
+        Command::Network {
+            name,
+            mode,
+            forward,
+            clear_forwards,
+        } => {
+            let rules = (clear_forwards || !forward.is_empty()).then_some(forward);
+            let vm = lib.configure_network(lib.find(&name)?.id, mode, rules)?;
             show(&lib, &vm, json)
         }
         Command::List => {
@@ -238,4 +286,46 @@ async fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_arguments() {
+        let args = Args::try_parse_from([
+            "bluevm",
+            "create",
+            "vm",
+            "--iso",
+            "foo.iso",
+            "--forward",
+            "2222:22",
+            "--forward",
+            "8080:80",
+        ])
+        .unwrap();
+        assert!(
+            matches!(args.command, Command::Create { network: NetworkMode::Nat, forward, .. } if forward.len()==2)
+        );
+        let args = Args::try_parse_from(["bluevm", "network", "vm", "off"]).unwrap();
+        assert!(
+            matches!(args.command, Command::Network { mode: NetworkMode::Off, clear_forwards:false, forward, .. } if forward.is_empty())
+        );
+        for flags in [
+            &["--forward", "0:22"][..],
+            &["--forward", "2222:22", "--clear-forwards"],
+        ] {
+            assert!(
+                Args::try_parse_from(
+                    ["bluevm", "network", "vm", "nat"]
+                        .into_iter()
+                        .chain(flags.iter().copied())
+                )
+                .is_err()
+            );
+        }
+        assert!(Args::try_parse_from(["bluevm", "network", "vm", "bridge"]).is_err());
+    }
 }

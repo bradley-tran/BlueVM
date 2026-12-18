@@ -293,13 +293,25 @@ impl App {
             row![
                 metric("Processor", "1 vCPU".into()),
                 metric("Memory", format!("{} MiB", vm.memory_mib)),
-                metric("Virtual disk", format!("{} GiB", vm.disk_gib))
+                metric("Virtual disk", format!("{} GiB", vm.disk_gib)),
+                metric("Network", vm.network.mode.to_string())
             ]
             .spacing(12)
         ]
         .spacing(16);
         if let Some(e) = &item.error {
             body = body.push(text(e).style(text::danger).size(15))
+        }
+        if !vm.network.forwards.is_empty() {
+            let title = match vm.network.mode {
+                NetworkMode::Nat => "Local TCP forwards",
+                NetworkMode::Off => "Local TCP forwards · disabled",
+            };
+            let mut rules = column![label(title)].spacing(6);
+            for rule in &vm.network.forwards {
+                rules = rules.push(text(rule.to_string()).size(14));
+            }
+            body = body.push(container(rules).padding(14).width(Fill).style(panel));
         }
         if !vm.installed {
             let instructions = format!(
@@ -340,7 +352,7 @@ impl App {
             } else {
                 "Machine settings"
             }),
-            text("Debian Live Xfce    ·    x86-64    ·    Offline").style(quiet)
+            text("Debian Live Xfce    ·    x86-64").style(quiet)
         ]
         .spacing(15);
         if creating {
@@ -396,21 +408,74 @@ impl App {
             text("The VM uses one virtual CPU. The sparse disk grows as Debian writes data.")
                 .size(15),
         );
-        body.push(
+        let hint = match form.mode {
+            NetworkMode::Nat => {
+                "Shares the host’s IPv4 connection, including reachable LAN services."
+            }
+            NetworkMode::Off => {
+                "No network adapter. Saved forwards stay disabled until you select NAT."
+            }
+        };
+        let mut network = column![
             row![
-                action(
-                    if creating {
-                        "Create VM"
-                    } else {
-                        "Save settings"
-                    },
-                    Msg::Submit
-                ),
-                action("Cancel", Msg::Navigate(Page::Home)).style(outline)
+                label("Network"),
+                pick_list(
+                    [NetworkMode::Nat, NetworkMode::Off],
+                    Some(form.mode),
+                    Msg::Network
+                )
+                .width(100),
+                space().width(Fill),
+                action("Add TCP forward", Msg::AddForward).style(outline),
             ]
-            .spacing(10),
-        )
-        .into()
+            .spacing(12)
+            .align_y(Center),
+            text(hint).size(14).style(quiet),
+        ]
+        .spacing(9);
+        if !form.forwards.is_empty() {
+            network = network.push(
+                row![
+                    container(label("Host port · 127.0.0.1")).width(Fill),
+                    container(label("Guest port")).width(Fill),
+                    space().width(100)
+                ]
+                .spacing(10),
+            );
+        }
+        for (i, (host, guest)) in form.forwards.iter().enumerate() {
+            network = network.push(
+                row![
+                    text_input("2222", host)
+                        .on_input(move |v| Msg::HostPort(i, v))
+                        .padding(9),
+                    text_input("22", guest)
+                        .on_input(move |v| Msg::GuestPort(i, v))
+                        .padding(9),
+                    action("Remove", Msg::RemoveForward(i))
+                        .style(button::text)
+                        .width(100)
+                ]
+                .spacing(10)
+                .align_y(Center),
+            );
+        }
+        body.push(container(network).padding(14).width(Fill).style(panel))
+            .push(
+                row![
+                    action(
+                        if creating {
+                            "Create VM"
+                        } else {
+                            "Save settings"
+                        },
+                        Msg::Submit
+                    ),
+                    action("Cancel", Msg::Navigate(Page::Home)).style(outline)
+                ]
+                .spacing(10),
+            )
+            .into()
     }
     fn confirm(&self) -> Ui<'_> {
         let delete = self.page == Page::Delete;

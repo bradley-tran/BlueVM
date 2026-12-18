@@ -1,6 +1,8 @@
 //! Shared, per-user BlueVM inventory. A file lock, never a saved PID, owns a VM.
 pub mod control;
+mod network;
 use anyhow::{Context, Result, bail, ensure};
+pub use network::{Forward, Network, NetworkMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -35,10 +37,13 @@ pub struct Vm {
     pub disk_gib: u32,
     pub iso: PathBuf,
     pub installed: bool,
+    #[serde(default = "Network::offline")]
+    pub network: Network,
 }
 impl Vm {
     fn validate(&self) -> Result<()> {
         ensure!(self.version == 1, "unsupported VM configuration version");
+        self.network.validate()?;
         ensure!(
             !self.name.trim().is_empty()
                 && self.name.trim() == self.name
@@ -201,7 +206,14 @@ impl Library {
     pub fn busy(&self, id: Uuid) -> bool {
         lock(&self.dir(id).join("run.lock")).is_err()
     }
-    pub fn create(&self, name: String, iso: PathBuf, memory_mib: u32, disk_gib: u32) -> Result<Vm> {
+    pub fn create(
+        &self,
+        name: String,
+        iso: PathBuf,
+        memory_mib: u32,
+        disk_gib: u32,
+        network: Network,
+    ) -> Result<Vm> {
         let vm = Vm {
             version: 1,
             id: Uuid::new_v4(),
@@ -210,6 +222,7 @@ impl Library {
             disk_gib,
             iso: iso.canonicalize().context("locate Debian ISO")?,
             installed: false,
+            network,
         };
         vm.validate()?;
         verified_iso(&vm.iso)?;
@@ -261,8 +274,29 @@ impl Library {
         }
         Ok(vm)
     }
-    pub fn settings(&self, id: Uuid, memory: u32, iso: Option<PathBuf>) -> Result<()> {
+    pub fn configure_network(
+        &self,
+        id: Uuid,
+        mode: NetworkMode,
+        forwards: Option<Vec<Forward>>,
+    ) -> Result<Vm> {
         let mut lease = self.acquire(id)?;
+        lease.vm.network.mode = mode;
+        if let Some(rules) = forwards {
+            lease.vm.network.forwards = rules;
+        }
+        lease.save()?;
+        Ok(lease.vm)
+    }
+    pub fn settings(
+        &self,
+        id: Uuid,
+        memory: u32,
+        iso: Option<PathBuf>,
+        network: Network,
+    ) -> Result<()> {
+        let mut lease = self.acquire(id)?;
+        lease.vm.network = network;
         lease.vm.memory_mib = memory;
         if let Some(path) = iso {
             let path = path.canonicalize()?;
@@ -333,19 +367,43 @@ mod tests {
             disk_gib: 32,
             iso: "missing.iso".into(),
             installed: false,
+            network: Network::default(),
         };
         let id = vm.id;
         vm.validate()?;
+        let mut legacy = serde_json::to_value(&vm)?;
+        legacy.as_object_mut().unwrap().remove("network");
+        assert_eq!(
+            serde_json::from_value::<Vm>(legacy)?.network,
+            Network::offline()
+        );
         lib.insert(vm.clone())?;
         assert!(lib.insert(vm).is_err());
         let lease = lib.acquire(id)?;
         assert!(lib.delete(id).is_err());
         assert!(lib.acquire(id).is_err());
+        assert!(lib.configure_network(id, NetworkMode::Off, None).is_err());
+        assert!(lib.settings(id, 3072, None, Network::offline()).is_err());
         let disk = lease.disk()?;
         assert!(lease.disk().is_err());
         drop(disk);
         drop(lease);
-        lib.settings(id, 3072, None)?;
+        let rule = "2222:22".parse()?;
+        let network = Network {
+            mode: NetworkMode::Nat,
+            forwards: vec![rule],
+        };
+        lib.settings(id, 3072, None, network.clone())?;
+        assert_eq!(lib.get(id)?.network, network);
+        lib.configure_network(id, NetworkMode::Off, None)?;
+        assert_eq!(lib.get(id)?.network.forwards, vec![rule]);
+        assert!(
+            lib.configure_network(id, NetworkMode::Nat, Some(vec![rule, rule]))
+                .is_err()
+        );
+        assert_eq!(lib.get(id)?.network.mode, NetworkMode::Off);
+        lib.configure_network(id, NetworkMode::Nat, Some(vec![]))?;
+        assert_eq!(lib.get(id)?.network, Network::default());
         assert_eq!(lib.find("test")?.memory_mib, 3072);
         lib.delete(id)?;
         assert!(lib.list()?.is_empty());
