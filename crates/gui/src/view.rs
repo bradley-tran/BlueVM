@@ -7,19 +7,21 @@ use iced::{
         text_input,
     },
 };
+
 type Ui<'a> = Element<'a, Msg>;
-const BLUE: Color = Color::from_rgb(0.13, 0.37, 0.88);
-const GREEN: Color = Color::from_rgb(0.09, 0.65, 0.45);
+const BLUE: Color = Color::from_rgb(0.05, 0.36, 0.77);
+
 fn primary(_: &Theme, status: button::Status) -> button::Style {
     let color = match status {
-        button::Status::Hovered => Color::from_rgb8(29, 79, 193),
-        button::Status::Pressed => Color::from_rgb8(23, 63, 150),
+        button::Status::Hovered => Color::from_rgb8(9, 78, 172),
+        button::Status::Pressed => Color::from_rgb8(12, 68, 147),
+        button::Status::Disabled => BLUE.scale_alpha(0.45),
         _ => BLUE,
     };
     button::Style {
         background: Some(color.into()),
         text_color: Color::WHITE,
-        border: border::rounded(8),
+        border: border::rounded(5),
         ..Default::default()
     }
 }
@@ -29,37 +31,18 @@ fn outline(t: &Theme, status: button::Status) -> button::Style {
     if status == button::Status::Active {
         style.background = Some(p.background.base.color.into())
     }
-    style.border = border::rounded(8)
+    style.border = border::rounded(5)
         .width(1)
-        .color(p.background.base.text.scale_alpha(0.19));
+        .color(p.background.base.text.scale_alpha(0.2));
     style
 }
 fn selected(t: &Theme, status: button::Status) -> button::Style {
     let dark = t.extended_palette().is_dark;
     button::Style {
-        background: Some(BLUE.scale_alpha(if dark { 0.26 } else { 0.11 }).into()),
-        text_color: if dark {
-            Color::from_rgb8(182, 211, 255)
-        } else {
-            Color::from_rgb8(19, 64, 152)
-        },
-        border: border::rounded(9).width(1).color(BLUE.scale_alpha(0.24)),
+        background: Some(BLUE.scale_alpha(if dark { 0.34 } else { 0.12 }).into()),
+        border: border::rounded(6),
         ..button::subtle(t, status)
     }
-}
-fn monitor<'a>() -> Ui<'a> {
-    let edge = Color::from_rgb8(141, 186, 255);
-    let screen = container(space().width(56).height(35)).style(move |_| container::Style {
-        border: border::rounded(6).width(2).color(edge),
-        background: Some(BLUE.scale_alpha(0.28).into()),
-        ..Default::default()
-    });
-    let bar = move |w, h| {
-        container(space().width(w).height(h)).style(move |_| container::background(edge))
-    };
-    column![screen, bar(2, 6), bar(22, 2)]
-        .align_x(Center)
-        .into()
 }
 fn strong() -> Font {
     Font {
@@ -70,348 +53,482 @@ fn strong() -> Font {
 fn panel(theme: &Theme) -> container::Style {
     let p = theme.extended_palette();
     container::Style {
-        background: Some(p.background.weakest.color.into()),
-        border: border::rounded(12)
+        background: Some(p.background.base.color.into()),
+        border: border::rounded(8)
             .width(1)
-            .color(p.background.base.text.scale_alpha(0.1)),
+            .color(p.background.base.text.scale_alpha(0.15)),
         ..Default::default()
     }
 }
 fn quiet(t: &Theme) -> text::Style {
     text::Style {
         color: Some(if t.extended_palette().is_dark {
-            Color::from_rgb8(184, 196, 215)
+            Color::from_rgb8(189, 197, 208)
         } else {
-            Color::from_rgb8(83, 99, 121)
+            Color::from_rgb8(82, 95, 115)
         }),
     }
 }
-fn heading<'a>(s: &'a str) -> Ui<'a> {
-    text(s).font(strong()).size(26).into()
+fn accent(t: &Theme) -> text::Style {
+    text::Style {
+        color: Some(if t.extended_palette().is_dark {
+            Color::from_rgb8(143, 195, 255)
+        } else {
+            BLUE
+        }),
+    }
 }
-fn label<'a>(s: &'a str) -> Ui<'a> {
+fn icon<'a>(glyph: char) -> iced::widget::Text<'a> {
+    text(glyph.to_string())
+        .size(16)
+        .font(Font::with_name("Segoe MDL2 Assets"))
+}
+fn heading(s: &str) -> Ui<'_> {
+    text(s).font(strong()).size(25).into()
+}
+fn label(s: &str) -> Ui<'_> {
     text(s).font(strong()).size(14).into()
 }
-fn metric(title: &str, value: String) -> Ui<'_> {
-    container(
-        column![
-            text(title).size(13).style(quiet),
-            text(value).font(strong()).size(19)
-        ]
-        .spacing(5),
-    )
-    .style(panel)
-    .width(Fill)
-    .padding([13, 17])
-    .into()
+fn hint<'a>(s: impl Into<String>) -> Ui<'a> {
+    text(s.into()).size(13).style(quiet).into()
 }
 fn action(s: &str, msg: Msg) -> iced::widget::Button<'_, Msg> {
-    button(text(s).font(strong()).size(15))
+    button(text(s).font(strong()).size(14))
         .style(primary)
-        .padding([10, 16])
+        .padding([8, 15])
         .on_press(msg)
 }
+fn tool(s: &str, glyph: char, msg: Msg) -> iced::widget::Button<'_, Msg> {
+    button(
+        row![icon(glyph).size(14), text(s).font(strong()).size(14)]
+            .spacing(9)
+            .align_y(Center),
+    )
+    .padding([9, 14])
+    .style(primary)
+    .on_press(msg)
+}
+fn status<'a>(running: bool) -> Ui<'a> {
+    let color = if running {
+        Color::from_rgb8(24, 164, 99)
+    } else {
+        Color::from_rgb8(137, 148, 163)
+    };
+    row![
+        container(space().width(8).height(8)).style(move |_| container::Style {
+            background: Some(color.into()),
+            border: border::rounded(4),
+            ..Default::default()
+        }),
+        hint(if running { "Running" } else { "Stopped" })
+    ]
+    .spacing(7)
+    .align_y(Center)
+    .into()
+}
+fn section<'a>(glyph: char, title: &'a str, body: impl Into<Ui<'a>>) -> Ui<'a> {
+    container(
+        column![
+            row![
+                icon(glyph).style(accent),
+                text(title).font(strong()).size(16)
+            ]
+            .align_y(Center)
+            .spacing(10),
+            body.into()
+        ]
+        .spacing(12),
+    )
+    .padding([15, 18])
+    .width(Fill)
+    .style(panel)
+    .into()
+}
+fn value<'a>(title: &'a str, content: impl Into<String>) -> Ui<'a> {
+    row![
+        container(hint(title)).width(128),
+        text(content.into()).size(15).width(Fill)
+    ]
+    .align_y(Center)
+    .into()
+}
+
+fn welcome<'a>() -> Ui<'a> {
+    let defaults =
+        format!("{DEFAULT_CPUS} vCPUs    ·    4 GiB memory    ·    32 GiB disk    ·    1280 × 720");
+    let media = column![text(bluevm_core::ISO_NAME).size(14), hint(defaults)].spacing(7);
+    let actions = row![
+        action("Create a VM", Msg::Navigate(Page::Create)),
+        action("Choose ISO", Msg::Pick).style(outline)
+    ]
+    .spacing(10);
+    let body = column![
+        icon('\u{e968}').size(42).style(accent),
+        heading("Create your first virtual machine"),
+        text("Run Debian Xfce on this PC. Choose the Debian Live image to get started.").size(16),
+        section('\u{e7f4}', "Debian Live Xfce", media),
+        actions,
+        hint("You can also drop an ISO onto this window.")
+    ]
+    .spacing(18)
+    .max_width(500);
+    container(body).center(Fill).into()
+}
+
 impl App {
-    pub(super) fn view(&self) -> Ui<'_> {
-        let mut list = Column::new().spacing(6);
-        for item in &self.items {
+    fn sidebar(&self) -> Ui<'_> {
+        let mut list = Column::new().spacing(4);
+        let mut count = 0;
+        for item in self.matching() {
+            count += 1;
             let active = self.selection == Some(item.vm.id);
-            let indicator = if item.running {
-                GREEN
-            } else {
-                Color::from_rgb8(137, 148, 163)
-            };
-            let content = row![
-                container(space().width(9).height(9)).style(move |_| container::Style {
-                    background: Some(indicator.into()),
-                    border: border::rounded(5),
+            let left =
+                container(space().width(3).height(29)).style(move |t: &Theme| container::Style {
+                    background: active.then_some(
+                        if t.extended_palette().is_dark {
+                            Color::from_rgb8(135, 192, 255)
+                        } else {
+                            BLUE
+                        }
+                        .into(),
+                    ),
+                    border: border::rounded(2),
                     ..Default::default()
-                }),
+                });
+            let content = row![
+                left,
+                icon('\u{e7f4}').size(19).style(quiet),
                 column![
-                    text(&item.vm.name).size(16).font(strong()),
-                    text(if item.running { "Running" } else { "Stopped" }).size(13)
+                    text(&item.vm.name).font(strong()).size(15).width(Fill),
+                    status(item.running)
                 ]
                 .spacing(3)
+                .width(Fill)
             ]
-            .spacing(12)
-            .align_y(Center);
+            .align_y(Center)
+            .spacing(11);
             list = list.push(
                 button(content)
-                    .padding(12)
                     .width(Fill)
+                    .padding([9, 6])
                     .style(if active { selected } else { button::subtle })
                     .on_press(Msg::Select(item.vm.id)),
             );
         }
-        let logo = container(text("B").size(23).font(strong()).color(Color::WHITE))
-            .center(37)
+        if count == 0 {
+            list = list.push(
+                container(hint(if self.items.is_empty() {
+                    "No virtual machines yet"
+                } else {
+                    "No matching VMs"
+                }))
+                .padding(8),
+            )
+        }
+        let mark = container(icon('\u{e7f4}').size(20).color(Color::WHITE))
+            .center(35)
             .style(|_| container::Style {
                 background: Some(BLUE.into()),
-                border: border::rounded(10),
+                border: border::rounded(8),
                 ..Default::default()
             });
-        let sidebar = container(
-            column![
-                row![logo, text("BlueVM").font(strong()).size(26)]
-                    .spacing(11)
-                    .align_y(Center),
-                action("+   New VM", Msg::Navigate(Page::Create)).width(Fill),
-                rule::horizontal(1),
-                text(format!("VIRTUAL MACHINES    {}", self.items.len()))
-                    .size(12)
-                    .font(strong())
-                    .style(quiet),
-                scrollable(list).height(Fill),
-                rule::horizontal(1),
-                row![
-                    label("Theme"),
-                    space().width(Fill),
-                    pick_list(
-                        [Appearance::System, Appearance::Light, Appearance::Dark],
-                        Some(self.appearance),
-                        Msg::Theme
-                    )
-                    .text_size(14)
-                ]
+        let mut search = row![
+            text_input("Search virtual machines", &self.search)
+                .on_input(Msg::Search)
+                .size(14)
+                .padding(9)
+        ]
+        .spacing(4)
+        .align_y(Center);
+        if !self.search.is_empty() {
+            search = search.push(
+                button(icon('\u{e711}').size(12))
+                    .style(button::subtle)
+                    .on_press(Msg::Search(String::new())),
+            )
+        }
+        let sidebar = column![
+            row![mark, text("BlueVM").font(strong()).size(23)]
+                .spacing(11)
                 .align_y(Center),
-                text(concat!("BlueVM  ", env!("CARGO_PKG_VERSION")))
-                    .size(12)
-                    .style(quiet)
+            tool("New VM", '\u{e710}', Msg::Navigate(Page::Create)).width(Fill),
+            search,
+            row![
+                label("Virtual machines"),
+                space().width(Fill),
+                hint(count.to_string())
             ]
-            .spacing(17),
-        )
-        .padding(20)
-        .width(246)
-        .height(Fill)
-        .style(|t: &Theme| container::background(t.extended_palette().background.weakest.color));
-        let mut body = Column::new().spacing(18).width(Fill);
+            .align_y(Center),
+            scrollable(list).height(Fill).width(Fill),
+            rule::horizontal(1),
+            row![
+                icon('\u{e790}').style(quiet),
+                label("Theme"),
+                space().width(Fill),
+                pick_list(
+                    [Appearance::System, Appearance::Light, Appearance::Dark],
+                    Some(self.appearance),
+                    Msg::Theme
+                )
+                .text_size(14)
+                .padding(7)
+            ]
+            .align_y(Center)
+            .spacing(8),
+            hint(concat!("BlueVM  ", env!("CARGO_PKG_VERSION")))
+        ]
+        .spacing(15)
+        .height(Fill);
+        container(sidebar)
+            .width(244)
+            .height(Fill)
+            .padding([21, 16])
+            .style(|t: &Theme| container::background(t.extended_palette().background.weakest.color))
+            .into()
+    }
+    pub(super) fn view(&self) -> Ui<'_> {
+        let mut body = Column::new().spacing(12).width(Fill);
         if let Some(message) = &self.host {
-            body = body.push(text(message).style(text::danger))
+            body = body.push(text(message).size(14).style(text::danger))
         }
         if let Some(message) = self.error.as_ref().or(self.notice.as_ref()) {
-            let msg = text(message).size(14).width(Fill);
-            let msg = if self.error.is_some() {
-                msg.style(text::danger)
-            } else {
-                msg
-            };
-            let mut line = row![msg].align_y(Center);
+            let mut line =
+                row![
+                    text(message)
+                        .size(14)
+                        .width(Fill)
+                        .style(if self.error.is_some() {
+                            text::danger
+                        } else {
+                            quiet
+                        })
+                ]
+                .align_y(Center)
+                .spacing(8);
             if !self.pending {
-                line = line.push(button("Dismiss").on_press(Msg::Dismiss).style(button::text))
+                line = line.push(
+                    button(text("Dismiss").size(13))
+                        .on_press(Msg::Dismiss)
+                        .style(button::text),
+                )
             }
-            body = body.push(container(line).padding([10, 14]).style(panel));
+            body = body.push(container(line).padding([8, 12]).style(panel));
         }
-        let content=match self.page{
-            Page::Create|Page::Edit=>self.form_view(),
-            Page::Delete|Page::Force=>self.confirm(),
-            Page::Home=>match self.selected(){
-                Some(item)=>self.details(item),
-                None=>container(column![
-                    text("Your first virtual machine").font(strong()).size(30),
-                    text("Install Debian Xfce from a local ISO. Your VM and its files stay on this PC.").size(16),
-                    container(column![label("Debian Live Xfce   /   amd64"),text(bluevm_core::ISO_NAME).size(15),
-                        text(format!("{DEFAULT_CPUS} vCPUs    ·    4 GiB memory    ·    32 GiB sparse disk")).size(14).style(quiet)].spacing(9)).style(panel).padding(20).width(Fill),
-                    row![action("Create a VM",Msg::Navigate(Page::Create)),action("Choose ISO",Msg::Pick).style(outline)].spacing(10),
-                    text("You can also drop an ISO onto this window.").size(14).style(quiet)
-                ].spacing(19).max_width(540)).center_x(Fill).padding([80,0]).into()
-            }
+        let content = match self.page {
+            Page::Create | Page::Edit => self.form_view(),
+            Page::Delete | Page::Force => self.confirm(),
+            Page::Home => match self.selected() {
+                Some(item) => self.details(item),
+                None => welcome(),
+            },
         };
         body = body.push(content);
         row![
-            sidebar,
+            self.sidebar(),
             rule::vertical(1),
-            scrollable(container(body).padding(30).width(Fill))
-                .height(Fill)
-                .width(Fill)
+            container(body).padding([22, 26]).width(Fill).height(Fill)
         ]
         .height(Fill)
         .into()
     }
-
     fn details<'a>(&'a self, item: &'a Item) -> Ui<'a> {
         let vm = &item.vm;
-        let mut head = row![heading(&vm.name), space().width(Fill)]
-            .align_y(Center)
-            .spacing(10);
-        if item.running {
-            head = head
-                .push(text("Running").color(GREEN).size(15).font(strong()))
-                .push(action("Open console", Msg::Control(Action::Show)));
-        } else {
-            head = head
-                .push(text("Stopped").style(quiet).size(15))
-                .push(action("Settings", Msg::Navigate(Page::Edit)).style(outline))
-                .push(action("Start VM", Msg::Start));
-        }
-        let display: Ui<'_> = if let Some(handle) = &self.preview {
-            image(handle.clone())
-                .height(Fill)
-                .width(Fill)
-                .content_fit(iced::ContentFit::Contain)
-                .into()
-        } else {
+        let mut head = row![
             column![
-                monitor(),
-                text(if item.running {
-                    "Starting Debian…"
-                } else {
-                    "Debian Xfce"
-                })
-                .color(Color::WHITE)
-                .font(strong())
-                .size(24),
-                text(if item.running {
-                    "Waiting for a frame"
-                } else if vm.installed {
-                    "Ready to boot from disk"
-                } else {
-                    "Ready to install from ISO"
-                })
-                .size(15)
-                .color(Color::from_rgb8(173, 195, 229))
+                text(&vm.name).font(strong()).size(25).width(Fill),
+                status(item.running)
             ]
-            .spacing(7)
-            .align_x(Center)
-            .into()
-        };
-        let screen = container(display)
-            .center_x(Fill)
-            .center_y(255)
-            .style(|_| container::Style {
-                background: Some(
-                    iced::gradient::Linear::new(iced::Radians(2.1))
-                        .add_stop(0., Color::from_rgb8(16, 32, 57))
-                        .add_stop(1., Color::from_rgb8(28, 60, 104))
-                        .into(),
-                ),
-                border: border::rounded(14),
-                ..Default::default()
-            });
-        let mut body = column![
-            head,
-            screen,
-            row![
-                metric(
-                    "Processor",
-                    format!("{} vCPU{}", vm.cpus, if vm.cpus == 1 { "" } else { "s" })
-                ),
-                metric("Memory", format!("{} MiB", vm.memory_mib)),
-                metric("Virtual disk", format!("{} GiB", vm.disk_gib)),
-                metric("Network", vm.network.mode.to_string())
-            ]
-            .spacing(12)
+            .spacing(5)
+            .width(Fill)
         ]
-        .spacing(16);
-        if let Some(warning) = bluevm_core::cpu_warning(vm.cpus) {
-            body = body.push(text(warning).style(text::warning).size(15))
+        .spacing(10)
+        .align_y(Center);
+        if item.running {
+            head = head.push(tool("Open console", '\u{e8a7}', Msg::Control(Action::Show)));
+        } else {
+            head = head
+                .push(tool("Settings", '\u{e713}', Msg::Navigate(Page::Edit)).style(outline))
+                .push(tool("Start VM", '\u{e768}', Msg::Start));
         }
+        let mut body = Column::new().spacing(12).width(Fill);
         if let Some(e) = &item.error {
-            body = body.push(text(e).style(text::danger).size(15))
+            body = body.push(text(e).style(text::danger).size(14))
         }
-        if !vm.network.forwards.is_empty() {
-            let title = match vm.network.mode {
-                NetworkMode::Nat => "Local TCP forwards",
-                NetworkMode::Off => "Local TCP forwards · disabled",
+        if let Some(warning) = bluevm_core::cpu_warning(vm.cpus) {
+            body = body.push(text(warning).style(text::warning).size(14))
+        }
+        if item.running {
+            let display: Ui<'_> = if let Some(handle) = &self.preview {
+                image(handle.clone())
+                    .height(Fill)
+                    .width(Fill)
+                    .content_fit(iced::ContentFit::Contain)
+                    .into()
+            } else {
+                container(
+                    text("Waiting for the guest display…")
+                        .size(15)
+                        .color(Color::WHITE),
+                )
+                .center(Fill)
+                .into()
             };
-            let mut rules = column![label(title)].spacing(6);
-            for rule in &vm.network.forwards {
-                rules = rules.push(text(rule.to_string()).size(14));
-            }
-            body = body.push(container(rules).padding(14).width(Fill).style(panel));
+            body = body.push(
+                button(
+                    container(display)
+                        .center_x(Fill)
+                        .center_y(258)
+                        .style(|_| container::background(Color::BLACK)),
+                )
+                .padding(0)
+                .width(Fill)
+                .style(button::subtle)
+                .on_press(Msg::Control(Action::Show)),
+            );
+            body = body.push(
+                row![
+                    tool("Shut down", '\u{e7e8}', Msg::Control(Action::Shutdown)).style(outline),
+                    tool("Restart", '\u{e777}', Msg::Control(Action::Restart)).style(outline),
+                    space().width(Fill),
+                    action("Force off", Msg::Navigate(Page::Force)).style(button::text)
+                ]
+                .spacing(10)
+                .align_y(Center),
+            );
         }
         if !vm.installed {
             let instructions = format!(
-                "Open Install Debian and choose Erase disk on the {} GiB virtual disk (/dev/vda). Leave encryption off and use the default ext4 layout. Restart when installation finishes.",
+                "Open Install Debian on the live desktop. Choose Erase disk on the {} GiB \
+                 virtual disk (/dev/vda), keep unencrypted ext4, then restart.",
                 vm.disk_gib
             );
             let source = vm.iso.file_name().unwrap_or_default().to_string_lossy();
-            let guide = column![
-                label("Install Debian from the live desktop"),
-                text(instructions).size(14),
-                text(source).size(13).style(quiet)
-            ]
-            .spacing(7);
-            body = body.push(container(guide).padding(16).width(Fill).style(panel));
+            let guide = column![text(instructions).size(14), hint(source)].spacing(7);
+            body = body.push(section('\u{e946}', "Install Debian Xfce", guide));
         }
-        let controls = if item.running {
-            row![
-                action("Shut down", Msg::Control(Action::Shutdown)).style(outline),
-                action("Restart", Msg::Control(Action::Restart)).style(outline),
-                space().width(Fill),
-                action("Force off", Msg::Navigate(Page::Force)).style(button::text)
+        let (w, h) = vm.resolution.dimensions();
+        body = body.push(section(
+            '\u{e7f4}',
+            "Hardware",
+            column![
+                value(
+                    "Processor",
+                    format!("{} vCPU{}", vm.cpus, if vm.cpus == 1 { "" } else { "s" })
+                ),
+                value("Memory", format!("{} MiB", vm.memory_mib)),
+                rule::horizontal(1),
+                value("Display", format!("{w} × {h}    ·    Software framebuffer")),
+                value("Storage", format!("{} GiB    ·    Sparse RAW", vm.disk_gib))
             ]
-        } else {
-            row![
-                text("Windows Hypervisor Platform").size(14).style(quiet),
-                space().width(Fill),
-                action("Delete VM", Msg::Navigate(Page::Delete)).style(button::text)
-            ]
-        };
-        body.push(controls.spacing(10).align_y(Center)).into()
-    }
-    fn form_view(&self) -> Ui<'_> {
-        let creating = self.page == Page::Create;
-        let form = &self.form;
-        let mut body = column![
-            heading(if creating {
-                "New virtual machine"
-            } else {
-                "Machine settings"
-            }),
-            text("Debian Live Xfce    ·    x86-64").style(quiet)
-        ]
-        .spacing(15);
-        if creating {
+            .spacing(10),
+        ));
+        let mut net = column![value(
+            "Adapter",
+            match vm.network.mode {
+                NetworkMode::Nat => "IPv4 NAT",
+                NetworkMode::Off => "Off",
+            }
+        )]
+        .spacing(10);
+        for (i, rule) in vm.network.forwards.iter().enumerate() {
+            net = net.push(value(
+                if i == 0 { "TCP forwards" } else { "" },
+                format!(
+                    "{}{}",
+                    rule,
+                    if vm.network.mode == NetworkMode::Off {
+                        "    (disabled)"
+                    } else {
+                        ""
+                    }
+                ),
+            ))
+        }
+        body = body.push(section('\u{e774}', "Network", net));
+        if !item.running {
             body = body.push(
-                column![
-                    label("Name"),
-                    text_input("Debian", &form.name)
-                        .on_input(Msg::Name)
-                        .padding(11)
+                row![
+                    hint("Windows Hypervisor Platform"),
+                    space().width(Fill),
+                    action("Delete VM", Msg::Navigate(Page::Delete)).style(button::text)
                 ]
-                .spacing(7),
-            );
+                .align_y(Center),
+            )
         }
-        if creating || !self.selected().is_some_and(|i| i.vm.installed) {
-            body = body.push(
-                column![
-                    label("Installation ISO"),
+        column![
+            head,
+            scrollable(container(body).padding(iced::Padding::default().right(16)))
+                .width(Fill)
+                .height(Fill)
+        ]
+        .spacing(20)
+        .into()
+    }
+
+    fn form_view(&self) -> Ui<'_> {
+        let f = &self.form;
+        let creating = self.page == Page::Create;
+        let needs_iso = creating || !self.selected().is_some_and(|i| i.vm.installed);
+        let mut general = Column::new().spacing(8);
+        let mut valid = true;
+        if creating {
+            general = general.push(label("Name")).push(
+                text_input("Debian", &f.name)
+                    .on_input(Msg::Name)
+                    .padding(8)
+                    .size(15),
+            );
+            if let Some(e) = self.name_error() {
+                valid = false;
+                if !f.name.is_empty() {
+                    general = general.push(text(e).size(13).style(text::danger));
+                }
+            }
+        } else {
+            general = general.push(value("Name", &f.name));
+        }
+        if needs_iso {
+            valid &= !f.iso.trim().is_empty();
+            general = general
+                .push(label("Installation ISO"))
+                .push(
                     row![
-                        text_input("Path to ISO", &form.iso)
+                        text_input("Path to ISO", &f.iso)
                             .on_input(Msg::Iso)
-                            .padding(11),
+                            .size(15)
+                            .padding(8),
                         action("Browse…", Msg::Pick).style(outline)
                     ]
-                    .spacing(8)
-                    .align_y(Center),
-                    text(format!("Required image  {}", bluevm_core::ISO_NAME))
-                        .size(13)
-                        .style(quiet)
-                ]
-                .spacing(7),
-            )
+                    .spacing(10),
+                )
+                .push(hint(format!("Required image    {}", bluevm_core::ISO_NAME)));
+        } else {
+            general = general.push(value("Boot source", "Installed Debian Xfce"))
         }
         let mut fields = row![
             column![
                 label("Virtual CPUs"),
                 pick_list(
                     (1..=bluevm_core::MAX_CPUS).collect::<Vec<_>>(),
-                    Some(form.cpus),
+                    Some(f.cpus),
                     Msg::Cpus
                 )
                 .width(Fill)
-                .padding(11),
-                text(format!("1 to {} vCPUs", bluevm_core::MAX_CPUS))
-                    .size(13)
-                    .style(quiet)
+                .text_size(15)
+                .padding(8),
+                hint("1 to 8 vCPUs")
             ]
-            .width(125)
+            .width(122)
             .spacing(7),
             column![
                 label("Memory (MiB)"),
-                text_input("4096", &form.ram).on_input(Msg::Ram).padding(11),
-                text("2048 to 16384 MiB").size(13).style(quiet)
+                text_input("4096", &f.ram)
+                    .on_input(Msg::Ram)
+                    .size(15)
+                    .padding(8),
+                hint("2048 to 16384 MiB")
             ]
+            .width(Fill)
             .spacing(7)
         ]
         .spacing(14);
@@ -419,96 +536,177 @@ impl App {
             fields = fields.push(
                 column![
                     label("Disk (GiB)"),
-                    text_input("32", &form.disk).on_input(Msg::Disk).padding(11),
-                    text("16 to 1024 GiB").size(13).style(quiet)
+                    text_input("32", &f.disk)
+                        .on_input(Msg::Disk)
+                        .size(15)
+                        .padding(8),
+                    hint("16 to 1024 GiB")
                 ]
+                .width(Fill)
                 .spacing(7),
             )
         }
-        body = body.push(fields);
-        if let Some(warning) = bluevm_core::cpu_warning(form.cpus) {
-            body = body.push(text(warning).style(text::warning).size(15));
+        let mut hardware = column![fields].spacing(9);
+        if let Some(w) = bluevm_core::cpu_warning(f.cpus) {
+            hardware = hardware.push(text(w).size(14).style(text::warning))
+        }
+        if let Err(e) = f.resources() {
+            valid = false;
+            hardware = hardware.push(text(e.to_string()).size(13).style(text::danger))
         }
         if creating {
-            body = body.push(text("The sparse disk grows as Debian writes data.").size(15));
+            if let Err(e) = f.disk_size() {
+                valid = false;
+                hardware = hardware.push(text(e.to_string()).size(13).style(text::danger))
+            }
+            hardware = hardware.push(hint("The sparse disk grows as Debian writes data."))
+        } else {
+            hardware = hardware.push(value("Virtual disk", format!("{} GiB", f.disk)))
         }
-        let hint = match form.mode {
-            NetworkMode::Nat => {
-                "Shares the host’s IPv4 connection, including reachable LAN services."
-            }
-            NetworkMode::Off => {
-                "No network adapter. Saved forwards stay disabled until you select NAT."
-            }
-        };
-        let mut network = column![
+        let display = row![
+            column![
+                label("Guest resolution"),
+                hint("Applies on the next start. The console scales to fit its window.")
+            ]
+            .spacing(5)
+            .width(Fill),
+            pick_list(Resolution::ALL, Some(f.resolution), Msg::Resolution)
+                .width(145)
+                .padding(8)
+                .text_size(15)
+        ]
+        .align_y(Center)
+        .spacing(12);
+        let mut net = column![
             row![
-                label("Network"),
+                label("Adapter"),
                 pick_list(
                     [NetworkMode::Nat, NetworkMode::Off],
-                    Some(form.mode),
+                    Some(f.mode),
                     Msg::Network
                 )
-                .width(100),
+                .width(100)
+                .text_size(15)
+                .padding(8),
                 space().width(Fill),
-                action("Add TCP forward", Msg::AddForward).style(outline),
+                action("Add TCP forward", Msg::AddForward).style(outline)
             ]
             .spacing(12)
             .align_y(Center),
-            text(hint).size(14).style(quiet),
+            hint(match f.mode {
+                NetworkMode::Nat =>
+                    "Shares the host’s IPv4 connection, including reachable LAN services.",
+                NetworkMode::Off =>
+                    "No network adapter. Saved forwards stay disabled until you select NAT.",
+            })
         ]
-        .spacing(9);
-        if !form.forwards.is_empty() {
-            network = network.push(
+        .spacing(10);
+        if !f.forwards.is_empty() {
+            net = net.push(
                 row![
                     container(label("Host port · 127.0.0.1")).width(Fill),
                     container(label("Guest port")).width(Fill),
-                    space().width(100)
-                ]
-                .spacing(10),
-            );
-        }
-        for (i, (host, guest)) in form.forwards.iter().enumerate() {
-            network = network.push(
-                row![
-                    text_input("2222", host)
-                        .on_input(move |v| Msg::HostPort(i, v))
-                        .padding(9),
-                    text_input("22", guest)
-                        .on_input(move |v| Msg::GuestPort(i, v))
-                        .padding(9),
-                    action("Remove", Msg::RemoveForward(i))
-                        .style(button::text)
-                        .width(100)
-                ]
-                .spacing(10)
-                .align_y(Center),
-            );
-        }
-        body.push(container(network).padding(14).width(Fill).style(panel))
-            .push(
-                row![
-                    action(
-                        if creating {
-                            "Create VM"
-                        } else {
-                            "Save settings"
-                        },
-                        Msg::Submit
-                    ),
-                    action("Cancel", Msg::Navigate(Page::Home)).style(outline)
+                    space().width(90)
                 ]
                 .spacing(10),
             )
-            .into()
+        }
+        for (i, (host, guest)) in f.forwards.iter().enumerate() {
+            net = net.push(
+                row![
+                    text_input("2222", host)
+                        .on_input(move |v| Msg::HostPort(i, v))
+                        .size(15)
+                        .padding(8),
+                    text_input("22", guest)
+                        .on_input(move |v| Msg::GuestPort(i, v))
+                        .size(15)
+                        .padding(8),
+                    action("Remove", Msg::RemoveForward(i))
+                        .style(button::text)
+                        .width(90)
+                ]
+                .spacing(10)
+                .align_y(Center),
+            )
+        }
+        if let Err(e) = f.network() {
+            valid = false;
+            net = net.push(text(format!("{e:#}")).style(text::danger).size(13));
+        }
+        let body = column![
+            section('\u{e946}', "General", general),
+            section('\u{e950}', "Hardware", hardware),
+            section('\u{e7f4}', "Display", display),
+            section('\u{e774}', "Network", net),
+        ]
+        .spacing(12);
+        let save = button(
+            text(if creating {
+                "Create VM"
+            } else {
+                "Save settings"
+            })
+            .size(14)
+            .font(strong()),
+        )
+        .padding([9, 18])
+        .style(primary)
+        .on_press_maybe((valid && !self.pending).then_some(Msg::Submit));
+        column![
+            heading(if creating {
+                "New virtual machine"
+            } else {
+                "Machine settings"
+            }),
+            scrollable(container(body).padding(iced::Padding::default().right(16)))
+                .width(Fill)
+                .height(Fill),
+            rule::horizontal(1),
+            row![
+                hint("Debian Xfce    ·    x86-64"),
+                space().width(Fill),
+                action("Cancel", Msg::Navigate(Page::Home)).style(outline),
+                save
+            ]
+            .spacing(10)
+            .align_y(Center)
+        ]
+        .spacing(14)
+        .into()
     }
     fn confirm(&self) -> Ui<'_> {
         let delete = self.page == Page::Delete;
         let name = self.selected().map(|v| v.vm.name.as_str()).unwrap_or("");
-        column![heading(if delete{"Delete virtual machine?"}else{"Force power off?"}),
-            text(if delete{format!("This permanently deletes {name} and all files on its virtual disk. The source ISO stays on this PC.")}
-                else{format!("Forcing {name} off may cause data loss. Shut down from Debian when possible.")}),
-            row![action("Cancel",Msg::Navigate(Page::Home)).style(outline),
-                action(if delete{"Delete permanently"}else{"Force off"},Msg::Submit).style(button::danger)].spacing(10)
-        ].spacing(20).into()
+        let (title, message, commit) = if delete {
+            (
+                "Delete virtual machine?",
+                format!(
+                    "This permanently deletes {name} and all files on its virtual disk. \
+                         The source ISO stays on this PC."
+                ),
+                "Delete permanently",
+            )
+        } else {
+            (
+                "Force power off?",
+                format!(
+                    "Forcing {name} off may cause data loss. Shut down from Debian when possible."
+                ),
+                "Force off",
+            )
+        };
+        let actions = row![
+            action("Cancel", Msg::Navigate(Page::Home)).style(outline),
+            action(commit, Msg::Submit).style(button::danger)
+        ]
+        .spacing(10);
+        container(
+            column![heading(title), text(message), actions]
+                .spacing(20)
+                .max_width(505),
+        )
+        .center(Fill)
+        .into()
     }
 }

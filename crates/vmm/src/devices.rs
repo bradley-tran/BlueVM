@@ -319,10 +319,19 @@ impl Board {
             Input::Force => self.exit = Some(Exit::Off),
             Input::Key(scan) => self.ps.send(false, &[scan]),
             Input::Mouse(x, y, buttons) => self.ps.motion(x, y, buttons),
+            Input::Tablet {
+                x,
+                y,
+                buttons,
+                wheel,
+            } => self.pci.tablet.push(x, y, buttons, wheel),
         }
         self.ps.irq(&mut self.pics)
     }
     pub fn next(&mut self, ram: &Ram) -> Result<Option<u8>> {
+        if let Some(irq) = self.pci.tablet.poll(ram) {
+            self.pics.raise(irq);
+        }
         if let Some(irq) = self.pci.poll_network(ram)? {
             self.pics.raise(irq);
         }

@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bluevm-core",
@@ -255,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-gui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bluevm-core",
@@ -284,12 +284,14 @@ dependencies = [
 
 [[package]]
 name = "bluevm-runner"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bluevm-core",
  "bluevm-vmm",
+ "bytes",
  "iced",
+ "iced_test",
  "tokio",
  "tracing",
  "windows-sys 0.61.2",
@@ -297,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-vmm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-channel",

@@ -7,8 +7,8 @@ BlueVM is an experimental virtual machine manager for Windows. Its Rust engine r
 1. Enable CPU virtualization in firmware. Run `optionalfeatures.exe`, select **Windows Hypervisor Platform**, then restart Windows if prompted.
 2. Extract the Windows x64 ZIP. Keep `bluevm-gui.exe`, `bluevm.exe` and `bluevm-runner.exe` together. From PowerShell in that folder, run `.\bluevm.exe doctor`. This executes a tiny guest and checks its serial output.
 3. Download [Debian Live 13.8.0 Xfce amd64](https://cdimage.debian.org/debian-cd/13.8.0-live/amd64/iso-hybrid/debian-live-13.8.0-amd64-xfce.iso) from Debian. Older images may move to the [Debian CD archive](https://cdimage.debian.org/mirror/cdimage/archive/). BlueVM checks the file size and SHA-256 before use. This is the only supported installer.
-4. Open **bluevm-gui.exe**, choose **New VM**, name the VM, and browse to the ISO. The defaults are 2 vCPUs, 4 GiB RAM, a 32 GiB sparse RAW disk on NTFS and IPv4 NAT. Choose **Network → Off** for an offline VM. Leave enough free host space for the disk to grow. Choose **Create VM**, then **Start VM**.
-5. Wait for the live Xfce desktop. Click inside the console to capture input. Press **Right Ctrl** to release it. Double-click **Install Debian**. In the partitioning step, check that the target is the new virtual disk `/dev/vda`. Choose **Erase disk** on that disk. Keep the default unencrypted ext4 layout. The read-only `/dev/vdb` is the installer.
+4. Open **bluevm-gui.exe**, choose **New VM**, name the VM, and browse to the ISO. The defaults are 2 vCPUs, 4 GiB RAM, a 32 GiB sparse RAW disk on NTFS, a 1280×720 desktop and IPv4 NAT. Choose **Network → Off** for an offline VM. Leave enough free host space for the disk to grow. Choose **Create VM**, then **Start VM**.
+5. Wait for the live Xfce desktop. Move the pointer into the guest desktop. Click to focus its keyboard. Press **Right Ctrl** to release input. Double-click **Install Debian**. In the partitioning step, check that the target is the new virtual disk `/dev/vda`. Choose **Erase disk** on that disk. Keep the default unencrypted ext4 layout. The read-only `/dev/vdb` is the installer.
 6. Complete the installer and restart or shut down. On the next start, BlueVM reads the installed kernel and initrd from the root partition. The ISO is no longer needed. A file created in the installed system persists across shutdowns. Files in the live session are temporary.
 
 Expected [SHA-256](https://cdimage.debian.org/debian-cd/13.8.0-live/amd64/iso-hybrid/SHA256SUMS) for `debian-live-13.8.0-amd64-xfce.iso`
@@ -50,6 +50,21 @@ Choose 1–8 vCPUs and 2048–16384 MiB of RAM. BlueVM warns if you select more 
 
 In Debian, run `nproc` to check the available CPU count and `lscpu -e` to see each core. Multi-CPU guests use one virtual socket with one thread per core. CPU changes take effect at the next start.
 
+## Display and input
+
+Choose **Display → Guest resolution** in **New VM** or **Settings**. BlueVM supports 1280×720, 1600×900 and 1920×1080. New and existing VMs default to 1280×720. Changes require a stopped VM and take effect at the next start. Resizing the console scales the image to fit and keeps its proportions.
+
+```powershell
+.\bluevm.exe create Desktop --iso .\debian-live-13.8.0-amd64-xfce.iso --resolution 1600x900
+.\bluevm.exe set Debian --resolution 1920x1080 --cpus 4 --memory 4096
+.\bluevm.exe info Debian --json
+```
+
+- Select **Fullscreen** or press **Right Ctrl + F** to toggle fullscreen. Hold the pointer at the top edge briefly to reveal the toolbar.
+- In **Seamless** mode the pointer moves freely between Windows and Debian. Clicks, dragging, and vertical scrolling work inside the displayed desktop. A click also focuses the guest keyboard. Press **Right Ctrl** to release the keyboard. Changing windows releases held keys and buttons.
+- The mouse mode button switches between automatic and captured input. Automatic mode uses **Auto · PS/2** until the guest activates the virtio tablet. For relative mouse movement, select **Captured**, click the guest, and press **Right Ctrl** when finished. Scrolling requires seamless mode. The reference Debian image includes the tablet driver.
+- The software display targets 30 frames per second with the console open. Higher resolutions increase CPU use. Closing the console reduces sampling to once per second. Click the running VM's preview in the manager to reconnect.
+
 ## Networking
 
 New VMs use **NAT** from the first live boot. **VMs created with v0.1 stay offline** until you enable NAT. Shut down the VM before changing **Settings → Network**. **Off** removes the adapter and disables all saved forwards. You can also select `--network nat` or `--network off` during CLI creation.
@@ -76,8 +91,8 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 
 ## Limits and troubleshooting
 
-- BlueVM directly boots Linux with a fixed 1280×720 software framebuffer, PS/2 input and virtio-pci block devices. The console scales the display to fit its window.
-- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, GPU acceleration, audio, USB, snapshots and saved memory are outside v0.3.
+- BlueVM directly boots Linux with a software framebuffer, PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices. Guest resolution is fixed during each boot.
+- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, GPU acceleration, audio, USB, snapshots and saved memory are outside v0.4.
 - Multi-CPU guests require WHP local APIC emulation. Debian starts the secondary processors and uses local APICs for timers and interprocessor interrupts. The legacy PIC routes device interrupts to CPU 0. CPU hotplug, affinity controls and an I/O APIC are unavailable.
 - Networking supports IPv4 NAT and local TCP forwards. IPv6 forwarding, UDP port forwards, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside Debian, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.
@@ -99,20 +114,24 @@ cargo test --workspace --locked
 .\scripts\package.ps1
 ```
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.3.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.4.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
-On a WHP host with at least 4 GiB free RAM, run the hardware tests separately. The live tests boot all eight CPU counts with NAT and Off using temporary sparse disks. Each boot runs in a child process with a three-minute timeout. Tests check Linux CPU discovery, the network adapter, both block devices, framebuffer output and systemd startup.
+On a WHP host with at least 4 GiB free RAM, run the hardware tests separately. The live tests boot all eight CPU counts with NAT and Off using temporary sparse disks, rotating through all three resolutions. Each boot runs in a child process with a three-minute timeout. Tests check Linux CPU discovery, the network adapter, both block devices, the tablet PCI ID, framebuffer dimensions, visible output and systemd startup.
 
 ```powershell
 $env:BLUEVM_TEST_ISO = (Resolve-Path .\debian-live-13.8.0-amd64-xfce.iso).Path
 cargo test --locked -p bluevm-vmm --lib -- --include-ignored --test-threads=1
 ```
 
-For release validation, install the reference ISO, close and reopen the console from the other client, and test keyboard and mouse capture. After installation, shut down and make the ISO unavailable. Boot the same disk at 1, 2, 4 and 8 vCPUs. Verify `nproc` and the contents of a persistent file after each boot.
+For release validation, test live Xfce and an installed guest at each resolution. Check that the tablet appears in Debian with `xinput list` and verify edge alignment, scrolling, dragging, and clicks near the letterbox bars. Switch between seamless and captured input. Test keyboard focus, Right Ctrl, fullscreen, and moving the console between monitors with different scaling. Close and reopen it from the other client and check the manager preview. Measure frame delivery during continuous movement at 1080p, then check the reduced sampling rate with the console closed.
+
+Install the reference ISO on a disposable VM. After installation, shut down and make the ISO unavailable. Boot the same disk at 1, 2, 4 and 8 vCPUs. Verify `nproc` and the contents of a persistent file after each boot.
 
 Run CPU-bound workers on all eight cores for 30 minutes while verifying disk writes and transferring checksummed data over SSH. Confirm that the workers execute concurrently and check for stalls, kernel errors or mismatched data. Run ten consecutive restarts, then verify graceful shutdown. Test force-off separately on a disposable VM.
 
 With NAT enabled, check DNS, load an HTTPS page, and follow the SSH example above. Restart and reconnect. Run a second VM with a different host port, then check that reusing a busy port fails cleanly. Verify that a v0.1 VM starts offline and that switching a VM to **Off** removes the adapter.
+
+To review the manager at the default and minimum window sizes in both themes, run `cargo test --locked -p bluevm-gui render_views -- --ignored` with the tiny-skia backend. The first run writes snapshots under `target/ui`. Later runs compare against those local files.
 
 ## Code organization
 

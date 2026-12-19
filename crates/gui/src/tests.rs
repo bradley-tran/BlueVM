@@ -3,6 +3,12 @@ use iced_test::Simulator;
 
 fn click(app: &mut App, button: &str) {
     let mut ui = Simulator::new(app.view());
+    if matches!(button, "Add TCP forward" | "Remove") {
+        ui.point_at(iced::Point::new(480., 340.));
+        ui.simulate([iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Lines { x: 0., y: -15. },
+        })]);
+    }
     ui.click(button).unwrap();
     let messages: Vec<_> = ui.into_messages().collect();
     assert!(!messages.is_empty(), "button did not fire: {button}");
@@ -19,6 +25,7 @@ fn library(running: bool) -> App {
         name: "Debian".into(),
         cpus: 1,
         memory_mib: 4096,
+        resolution: Resolution::Hd,
         disk_gib: 32,
         iso: bluevm_core::ISO_NAME.into(),
         installed: false,
@@ -36,6 +43,7 @@ fn library(running: bool) -> App {
 fn creation_and_confirmation_can_be_canceled() {
     let (mut app, _) = App::new();
     click(&mut app, "Create a VM");
+    assert_eq!(app.form.resolution, Resolution::Hd);
     assert_eq!(app.page, Page::Create);
     assert_eq!(app.form.ram, "4096");
     assert_eq!(app.form.cpus, 2);
@@ -86,36 +94,83 @@ fn running_controls() {
 }
 
 #[test]
+fn search_resolution_and_invalid_fields() {
+    let mut app = library(false);
+    app.items[0].vm.resolution = Resolution::FullHd;
+    drop(app.update(Msg::Search("BIA".into())));
+    assert_eq!(app.matching().count(), 1);
+    drop(app.update(Msg::Search("missing".into())));
+    assert_eq!(app.matching().count(), 0);
+    assert!(Simulator::new(app.view()).find("No matching VMs").is_ok());
+    drop(app.update(Msg::Search(String::new())));
+    click(&mut app, "Settings");
+    assert_eq!(app.form.resolution, Resolution::FullHd);
+    drop(app.update(Msg::Resolution(Resolution::HdPlus)));
+    assert_eq!(app.form.resources().unwrap().resolution, Resolution::HdPlus);
+    drop(app.update(Msg::Ram("999".into())));
+    assert!(app.form.resources().is_err());
+    assert!(
+        Simulator::new(app.view())
+            .find("Choose 2048–16384 MiB.")
+            .is_ok()
+    );
+    click(&mut app, "Cancel");
+    assert_eq!(app.selected().unwrap().vm.resolution, Resolution::FullHd);
+    drop(app.update(Msg::Navigate(Page::Create)));
+    drop(app.update(Msg::Name("debian".into())));
+    assert!(app.name_error().is_some());
+    drop(app.update(Msg::Disk("2048".into())));
+    assert!(app.form.disk_size().is_err());
+}
+
+#[test]
 #[ignore = "writes local design review snapshots under target"]
 fn render_views() {
-    let mut app = library(false);
-    app.items[0].vm.network = Network {
-        mode: NetworkMode::Nat,
-        forwards: vec!["2222:22".parse().unwrap()],
-    };
-    for (page, name) in [
-        (Page::Home, "library-v03"),
-        (Page::Create, "create-v03"),
-        (Page::Edit, "settings-v03"),
-    ] {
+    for name in ["empty", "library", "running", "create", "settings"] {
+        let mut app = library(name == "running");
+        app.items[0].vm.network = Network {
+            mode: NetworkMode::Nat,
+            forwards: vec!["2222:22".parse().unwrap()],
+        };
+        app.items[0].vm.resolution = Resolution::FullHd;
+        if name == "empty" {
+            app.items.clear();
+            app.selection = None;
+        } else {
+            let mut second = app.items[0].clone();
+            second.vm.name = "Development".into();
+            second.vm.id = Uuid::new_v4();
+            second.running = name != "running";
+            app.items.push(second);
+        }
+        if name == "running" {
+            app.items[0].vm.installed = true
+        }
+        let page = match name {
+            "create" => Page::Create,
+            "settings" => Page::Edit,
+            _ => Page::Home,
+        };
         drop(app.update(Msg::Navigate(page)));
-        let mut ui = Simulator::with_size(
-            iced::Settings {
-                default_font: iced::Font::with_name("Segoe UI"),
-                ..Default::default()
-            },
-            iced::Size::new(1050., 708.),
-            app.view(),
-        );
-        let snapshot = ui
-            .snapshot(if page == Page::Home {
-                &Theme::Light
-            } else {
-                &Theme::Dark
-            })
-            .unwrap();
-        snapshot
-            .matches_image(format!("../../target/ui/{name}"))
-            .unwrap();
+        for (theme, mode) in [(Theme::Light, "light"), (Theme::Dark, "dark")] {
+            for (size, label) in [
+                (iced::Size::new(1050., 708.), "default"),
+                (iced::Size::new(890., 590.), "min"),
+            ] {
+                let mut ui = Simulator::with_size(
+                    iced::Settings {
+                        default_font: iced::Font::with_name("Segoe UI"),
+                        ..Default::default()
+                    },
+                    size,
+                    app.view(),
+                );
+                let path = format!("../../target/ui/v04-{name}-{mode}-{label}");
+                assert!(
+                    ui.snapshot(&theme).unwrap().matches_image(&path).unwrap(),
+                    "Remove stale snapshot to review changes to {path}"
+                );
+            }
+        }
     }
 }

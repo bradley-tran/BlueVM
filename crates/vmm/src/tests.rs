@@ -19,7 +19,7 @@ fn whp_secondary_exit() -> Result<()> {
         // CPU 0 spins. CPU 1 emits a serial byte then triggers a reboot or
         // an unsupported port instruction. CPU 2 stays in startup suspend.
         for fault in [false, true] {
-            let m = Machine::new(8, cpus)?;
+            let m = Machine::new(8, cpus, Default::default())?;
             m.ram.put(0x10000, &[0xeb, 0xfe])?;
             m.enter(0x10000, 0)?;
             let mut ap = vec![0xba, 0xf8, 3, 0xb0, b'A', 0xee]; // out COM1, 'A'
@@ -41,7 +41,14 @@ fn whp_secondary_exit() -> Result<()> {
             let pci = pci::Pci::new(tempfile::tempfile()?, None, None)?;
             let mut board = Board::new(pci, serial.try_clone()?);
             let (_tx, rx) = std::sync::mpsc::channel();
-            let result = cpu::run(&m, &mut board, &rx, &mut |_| {}, || {});
+            let result = cpu::run(
+                &m,
+                &mut board,
+                &rx,
+                &DisplayState::default(),
+                &mut |_| {},
+                || {},
+            );
             assert_eq!(serial.metadata()?.len(), 1);
             if fault {
                 let error = format!("{:#}", result.unwrap_err());
@@ -121,7 +128,19 @@ fn supervised(
 fn check_boot(config: bluevm_core::Network, lib: bluevm_core::Library, cpus: u32) -> Result<()> {
     let expect_nic = config.mode == bluevm_core::NetworkMode::Nat;
     let iso = std::env::var_os("BLUEVM_TEST_ISO").context("BLUEVM_TEST_ISO")?;
-    let vm = lib.create("Live".into(), iso.into(), cpus, 4096, 32, config)?;
+    let resolution = bluevm_core::Resolution::ALL[(cpus as usize - 1) % 3];
+    let (width, height) = resolution.dimensions();
+    let vm = lib.create(
+        "Live".into(),
+        iso.into(),
+        bluevm_core::Resources {
+            cpus,
+            memory_mib: 4096,
+            resolution,
+        },
+        32,
+        config,
+    )?;
     let mut lease = lib.acquire(vm.id)?;
     let (tx, rx) = std::sync::mpsc::channel();
     let mut has_pixels = false;
@@ -132,7 +151,9 @@ fn check_boot(config: bluevm_core::Network, lib: bluevm_core::Library, cpus: u32
         &mut lease,
         &network,
         &rx,
+        &DisplayState::default(),
         |data| {
+            assert_eq!(data.len(), width * height * 4);
             if check.elapsed() < Duration::from_millis(500) {
                 return;
             }
@@ -164,6 +185,8 @@ fn check_boot(config: bluevm_core::Network, lib: bluevm_core::Library, cpus: u32
                 || (topo("Max. logical packages:", 1)
                     && topo("Max. threads per core:", 1)
                     && topo("Num. cores per package:", cpus)))
+            && output.contains(&format!("vesafb: mode is {width}x{height}x32"))
+            && output.contains("[1af4:1052]")
             && output.contains("Run /init")
             && output.contains("[vda]")
             && output.contains("[vdb]")

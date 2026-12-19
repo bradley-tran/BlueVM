@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "GPL-3.0-only"
 rust-version = "1.97"
@@ -12,6 +12,7 @@ rust-version = "1.97"
 bluevm-core = { path = "crates/core" }
 bluevm-vmm = { path = "crates/vmm" }
 anyhow = "1"
+bytes = "1"
 clap = { version = "4", features = ["derive"] }
 ext4-view = { version = "1", features = ["std"] }
 iced = { version = "0.14", default-features = false, features = ["wgpu", "tokio", "image-without-codecs", "advanced"] }
