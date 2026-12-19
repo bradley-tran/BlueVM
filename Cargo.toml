@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "GPL-3.0-only"
 rust-version = "1.97"
@@ -28,6 +28,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 whp = { git = "https://github.com/microsoft/openvmm", rev = "79aaf2c142d1b933bbdb91af0512593919ce897e" }
 consomme = { git = "https://github.com/microsoft/openvmm", rev = "79aaf2c142d1b933bbdb91af0512593919ce897e" }
 pal_async = { git = "https://github.com/microsoft/openvmm", rev = "79aaf2c142d1b933bbdb91af0512593919ce897e" }
+vhdx = { git = "https://github.com/microsoft/openvmm", rev = "79aaf2c142d1b933bbdb91af0512593919ce897e" }
+guid = { git = "https://github.com/microsoft/openvmm", rev = "79aaf2c142d1b933bbdb91af0512593919ce897e" }
 socket2 = { version = "0.6.7", features = ["all"] }
 async-channel = "2"
 windows-sys = { version = "0.61", features = [

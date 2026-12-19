@@ -25,6 +25,34 @@ pub enum Action {
     Restart,
     Preview,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Stopped,
+    Busy,
+    Running,
+}
+impl State {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::Busy => "busy",
+            Self::Running => "running",
+        }
+    }
+}
+
+/// Snapshot work holds the same lease as a runner. Only offer power and
+/// console controls when a runner actually answers on its control pipe.
+pub async fn state(lib: &Library, id: Uuid) -> State {
+    if !lib.busy(id) {
+        State::Stopped
+    } else if request(id, Action::Status).await.is_ok() {
+        State::Running
+    } else {
+        State::Busy
+    }
+}
 impl Action {
     fn byte(self) -> u8 {
         match self {

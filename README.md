@@ -36,6 +36,33 @@ Closing either window or exiting the CLI leaves the VM running in the current Wi
 
 Use `stop Debian --force` only when necessary. It cuts power and can lose guest data. `delete Debian` permanently removes a stopped VM and its disk after name confirmation. `--yes` skips the prompt.
 
+## Disk snapshots
+
+Use a snapshot to undo changes to an installed Debian system. Boot the installed disk once so BlueVM can recognize it, then shut down Debian cleanly. Open **Snapshots** in the manager, enter a name and choose **Create snapshot**. You can list snapshots while running. Creating, restoring, deleting and consolidating require a stopped VM.
+
+**Before the first snapshot**, upgrade all three executables together. The first snapshot changes this VM to configuration version 2. Older versions of BlueVM can fail to list the entire library if it contains a version 2 VM. VMs without snapshots keep the original RAW format until their first snapshot.
+
+```powershell
+.\bluevm.exe snapshot create Debian clean-install
+.\bluevm.exe snapshot list Debian --json
+.\bluevm.exe snapshot restore Debian clean-install
+.\bluevm.exe snapshot delete Debian clean-install
+```
+
+Select **Restore** to roll back the system disk. **Keep current disk as a snapshot** starts checked. BlueVM saves the previous state as **Before restore** with a UTC timestamp. You can restore that snapshot to undo the rollback. The VM stays stopped. Its processor, RAM, display, network and forward settings stay unchanged. Snapshots do not save RAM or running applications.
+
+Use names or UUIDs. Snapshot names must be unique per VM, ignoring case. Both restore and deletion prompt for confirmation. Supply `--yes` to skip the prompt, which is required with `--json`. Restore still keeps the current state with `--yes`. Clearing the checkbox or passing `--discard-current` **permanently discards changes unique to the current disk**. The CLI returns the automatic snapshot's ID in `kept.id` when using JSON.
+
+### Storage and recovery
+
+BlueVM freezes `disk.raw` as the base and stores changes in copy-on-write layers. Each snapshot starts a new layer. Restoring starts a fresh branch above the chosen snapshot. Deleting a snapshot frees only layers no longer needed by the VM or any other snapshot. Deleting the VM removes all its snapshots. Deleting the last snapshot keeps the VM in version 2.
+
+At eight active layers, choose **Consolidate** or run `bluevm snapshot compact Debian` before saving another snapshot. This combines the active changes into one layer and keeps all snapshots. Allow up to the virtual disk capacity plus metadata in free space for the new layer. Keep the VM stopped until it finishes.
+
+**Back up the entire stopped VM directory** reported by `info`. Keep `vm.json`, `disk.raw` and every `layer-*.vhdx` file together. The layers depend on their parents and BlueVM metadata. Never mount, rename or edit them separately. A local snapshot cannot protect against loss of the host drive.
+
+If an operation is interrupted, reopen the library and check `snapshot list`. BlueVM uses the last published configuration. If a layer is missing or invalid, preserve the directory and recover a matching complete backup. BlueVM refuses to boot an incomplete active chain. An interrupted operation can leave an extra file. BlueVM refuses VM deletion if it finds unexpected files.
+
 ## Processors and memory
 
 **VMs created with v0.1 or v0.2 keep one vCPU** until you change it. Shut down Debian, open **Settings**, and choose **Virtual CPUs** and **Memory (MiB)**. The CLI accepts either setting or both together. Omitted values stay unchanged.
@@ -92,7 +119,7 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 ## Limits and troubleshooting
 
 - BlueVM directly boots Linux with a software framebuffer, PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices. Guest resolution is fixed during each boot.
-- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, GPU acceleration, audio, USB, snapshots and saved memory are outside v0.4.
+- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, GPU acceleration, audio, USB, live snapshots and saved memory are outside v0.5.
 - Multi-CPU guests require WHP local APIC emulation. Debian starts the secondary processors and uses local APICs for timers and interprocessor interrupts. The legacy PIC routes device interrupts to CPU 0. CPU hotplug, affinity controls and an I/O APIC are unavailable.
 - Networking supports IPv4 NAT and local TCP forwards. IPv6 forwarding, UDP port forwards, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside Debian, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.
@@ -114,7 +141,7 @@ cargo test --workspace --locked
 .\scripts\package.ps1
 ```
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.4.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.5.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
 On a WHP host with at least 4 GiB free RAM, run the hardware tests separately. The live tests boot all eight CPU counts with NAT and Off using temporary sparse disks, rotating through all three resolutions. Each boot runs in a child process with a three-minute timeout. Tests check Linux CPU discovery, the network adapter, both block devices, the tablet PCI ID, framebuffer dimensions, visible output and systemd startup.
 
@@ -127,6 +154,8 @@ For release validation, test live Xfce and an installed guest at each resolution
 
 Install the reference ISO on a disposable VM. After installation, shut down and make the ISO unavailable. Boot the same disk at 1, 2, 4 and 8 vCPUs. Verify `nproc` and the contents of a persistent file after each boot.
 
+Snapshot an installed v0.4 VM, change a persistent file and update its initrd. Boot the modified disk, then restore the original snapshot. Verify the original file and boot image. Restore the automatic snapshot and consolidate. Verify the modified system again. Check both clients and confirm that deleting a shared ancestor leaves the remaining branches usable.
+
 Run CPU-bound workers on all eight cores for 30 minutes while verifying disk writes and transferring checksummed data over SSH. Confirm that the workers execute concurrently and check for stalls, kernel errors or mismatched data. Run ten consecutive restarts, then verify graceful shutdown. Test force-off separately on a disposable VM.
 
 With NAT enabled, check DNS, load an HTTPS page, and follow the SSH example above. Restart and reconnect. Run a second VM with a different host port, then check that reusing a busy port fails cleanly. Verify that a v0.1 VM starts offline and that switching a VM to **Off** removes the adapter.
@@ -135,7 +164,7 @@ To review the manager at the default and minimum window sizes in both themes, ru
 
 ## Code organization
 
-- `bluevm-core` manages versioned VM metadata, disk provisioning, file locks, process startup and local named pipes.
+- `bluevm-core` manages versioned VM metadata, RAW and layered disks, snapshots, file locks, process startup and local named pipes. The [OpenVMM VHDX library](https://github.com/microsoft/openvmm/tree/79aaf2c142d1b933bbdb91af0512593919ce897e/vm/devices/storage/vhdx) manages the differencing layers.
 - `bluevm-vmm` owns guest memory, the WHP execution loop, the [Linux x86 boot protocol](https://docs.kernel.org/arch/x86/boot.html) and virtual devices.
 - `bluevm-runner` owns a single running VM and its independently reopenable iced console.
 - `bluevm-gui` and `bluevm-cli` provide the desktop and command-line controls.

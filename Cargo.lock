@@ -197,6 +197,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "bitvec"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ddcec3d12c579d40898fe0a9a358a803c23e9c52ca3c425707f81c9436211837"
+dependencies = [
+ "funty",
+ "radium",
+ "tap",
+ "wyz",
+]
+
+[[package]]
 name = "block"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -244,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bluevm-core",
@@ -255,36 +267,42 @@ dependencies = [
 
 [[package]]
 name = "bluevm-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
+ "futures-executor",
+ "guid",
+ "pal_async",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "vhdx",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "bluevm-gui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bluevm-core",
  "iced",
  "iced_test",
  "rfd",
+ "serde_json",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "bluevm-runner"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bluevm-core",
@@ -299,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-vmm"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -638,6 +656,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
+name = "crc32c"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
+dependencies = [
+ "rustc_version",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -809,7 +836,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -987,6 +1014,12 @@ checksum = "b5c95b673b8f6f7235229ae11c5642d81b04c2e64c1e2fb417bc0cf73ca45f29"
 dependencies = [
  "autocfg",
 ]
+
+[[package]]
+name = "funty"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6d5a32815ae3f33302d95fdcb2ce17862f8c65363dcfd29360480ba1001fc9c"
 
 [[package]]
 name = "futures"
@@ -1201,6 +1234,7 @@ name = "guid"
 version = "0.0.0"
 source = "git+https://github.com/microsoft/openvmm?rev=79aaf2c142d1b933bbdb91af0512593919ce897e#79aaf2c142d1b933bbdb91af0512593919ce897e"
 dependencies = [
+ "getrandom",
  "thiserror 2.0.21",
  "win_etw_provider",
  "windows 0.62.2",
@@ -1859,6 +1893,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "mesh"
+version = "0.0.0"
+source = "git+https://github.com/microsoft/openvmm?rev=79aaf2c142d1b933bbdb91af0512593919ce897e#79aaf2c142d1b933bbdb91af0512593919ce897e"
+dependencies = [
+ "mesh_channel",
+ "mesh_derive",
+ "mesh_node",
+ "mesh_protobuf",
+]
+
+[[package]]
+name = "mesh_channel"
+version = "0.0.0"
+source = "git+https://github.com/microsoft/openvmm?rev=79aaf2c142d1b933bbdb91af0512593919ce897e#79aaf2c142d1b933bbdb91af0512593919ce897e"
+dependencies = [
+ "futures",
+ "mesh_channel_core",
+ "mesh_node",
+ "mesh_protobuf",
+ "parking_lot",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "mesh_channel_core"
 version = "0.0.0"
 source = "git+https://github.com/microsoft/openvmm?rev=79aaf2c142d1b933bbdb91af0512593919ce897e#79aaf2c142d1b933bbdb91af0512593919ce897e"
@@ -1905,6 +1964,8 @@ name = "mesh_protobuf"
 version = "0.0.0"
 source = "git+https://github.com/microsoft/openvmm?rev=79aaf2c142d1b933bbdb91af0512593919ce897e#79aaf2c142d1b933bbdb91af0512593919ce897e"
 dependencies = [
+ "fs-err",
+ "heck",
  "mesh_derive",
  "thiserror 2.0.21",
  "zerocopy",
@@ -2052,7 +2113,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2681,6 +2742,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
+name = "radium"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc33ff2d4973d518d823d61aa239014831e521c75da58e3df4840d3f47749d09"
+
+[[package]]
 name = "range-alloc"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2859,7 +2926,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3203,6 +3270,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "tap"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3212,7 +3285,7 @@ dependencies = [
  "getrandom",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3538,6 +3611,25 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vhdx"
+version = "0.0.0"
+source = "git+https://github.com/microsoft/openvmm?rev=79aaf2c142d1b933bbdb91af0512593919ce897e#79aaf2c142d1b933bbdb91af0512593919ce897e"
+dependencies = [
+ "bitfield-struct",
+ "bitvec",
+ "crc32c",
+ "event-listener",
+ "futures",
+ "guid",
+ "mesh",
+ "pal_async",
+ "parking_lot",
+ "thiserror 2.0.21",
+ "tracing",
+ "zerocopy",
+]
 
 [[package]]
 name = "wasi"
@@ -3905,7 +3997,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4259,6 +4351,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "wyz"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05f360fc0b24296329c78fda852a1e9ae82de9cf7b27dae4b7f62f118f77b9ed"
+dependencies = [
+ "tap",
 ]
 
 [[package]]

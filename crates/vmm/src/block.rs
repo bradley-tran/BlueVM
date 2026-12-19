@@ -4,14 +4,11 @@ use super::{
     queue::{Desc, Q, Queue},
 };
 use anyhow::{Context, Result, bail, ensure};
-use std::{
-    fs::File,
-    io::{Read, Seek, SeekFrom, Write},
-};
+use bluevm_core::Disk;
 
 const MAX_IO: usize = 4 << 20;
 pub struct Block {
-    pub file: File,
+    pub disk: Disk,
     pub capacity: u64,
     pub ro: bool,
 }
@@ -21,12 +18,12 @@ pub struct Block {
 mod tests;
 
 impl Block {
-    pub fn new(file: File, ro: bool) -> Result<Self> {
-        Ok(Self {
-            capacity: file.metadata()?.len() / 512,
-            file,
+    pub fn new(disk: Disk, ro: bool) -> Self {
+        Self {
+            capacity: disk.capacity() / 512,
+            disk,
             ro,
-        })
+        }
     }
     pub fn process(&mut self, r: &Ram, queue: &mut Queue) -> Result<()> {
         for _ in 0..Q {
@@ -57,7 +54,9 @@ impl Block {
         let sector = u64::from_le_bytes(hdr[8..].try_into()?);
         let data = &chain[1..];
         if op == 4 {
-            self.file.sync_data()?;
+            if !self.ro {
+                self.disk.flush()?;
+            }
             return Ok(0);
         }
         if op == 8 {
@@ -81,11 +80,10 @@ impl Block {
                 && (total / 512) as u64 <= self.capacity - sector,
             "block I/O beyond disk"
         );
-        self.file.seek(SeekFrom::Start(sector * 512))?;
         let mut buf = vec![0; total];
         let mut offset = 0;
         if op == 0 {
-            self.file.read_exact(&mut buf)?
+            self.disk.read_at(sector * 512, &mut buf)?
         }
         for d in data {
             ensure!(d.write == (op == 0), "wrong DMA direction");
@@ -98,7 +96,7 @@ impl Block {
             offset += d.len;
         }
         if op == 1 {
-            self.file.write_all(&buf)?;
+            self.disk.write_at(sector * 512, &buf)?;
             Ok(0)
         } else {
             Ok(total as u32)

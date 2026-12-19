@@ -16,3 +16,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 windows-sys.workspace = true
+vhdx.workspace = true
+guid.workspace = true
+pal_async.workspace = true
+futures-executor = "0.3"
+
+[dev-dependencies]
+tempfile = "3"

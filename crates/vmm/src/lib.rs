@@ -18,6 +18,7 @@ pub use net::NetworkSession;
 use std::{
     fs::File,
     sync::{
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc::Receiver,
     },
@@ -65,8 +66,8 @@ pub fn run(
     mut present: impl FnMut(&mut Vec<u8>),
     ready: impl FnOnce(),
 ) -> Result<Exit> {
-    let mut disk = lease.disk()?;
-    let (boot, iso) = if let Some(b) = boot::installed(&mut disk)? {
+    let disk = Arc::new(lease.disk()?);
+    let (boot, iso) = if let Some(b) = boot::installed(&disk)? {
         if !lease.vm.installed {
             lease.vm.installed = true;
             lease.save()?;
@@ -80,6 +81,7 @@ pub fn run(
         let mut f = verified_iso(&lease.vm.iso)?;
         (boot::live(&mut f)?, Some(f))
     };
+    let disk = Arc::into_inner(disk).context("boot reader still holds the disk")?;
     let pci = pci::Pci::new(disk, iso, network.adapter()?)?;
     let serial = File::options()
         .create(true)
@@ -92,7 +94,7 @@ pub fn run(
     tracing::info!(id=%lease.vm.id,installed=lease.vm.installed,cpus=machine.cpus,"starting VM");
     let result = cpu::run(&machine, &mut board, rx, display, &mut present, ready);
     display.tablet_ready.store(false, Ordering::Release);
-    board.pci.flush().context("flush system disk")?;
+    board.pci.close().context("close system disk")?;
     result
 }
 

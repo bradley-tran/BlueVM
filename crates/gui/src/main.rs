@@ -5,7 +5,7 @@ mod view;
 use anyhow::{Context, Result};
 use bluevm_core::{
     DEFAULT_CPUS, Forward, Library, Network, NetworkMode, Resolution, Resources, Uuid, Vm,
-    control::{self, Action},
+    control::{self, Action, State},
 };
 use iced::{Subscription, Task, Theme, widget::image};
 use std::{path::PathBuf, time::Duration};
@@ -57,11 +57,23 @@ enum Page {
     Edit,
     Delete,
     Force,
+    Snapshots,
+    Restore(Uuid),
+    DeleteSnapshot(Uuid),
+    Compact,
+}
+impl Page {
+    fn is_snapshot(self) -> bool {
+        matches!(
+            self,
+            Self::Snapshots | Self::Restore(_) | Self::DeleteSnapshot(_) | Self::Compact
+        )
+    }
 }
 #[derive(Debug, Clone)]
 struct Item {
     vm: Vm,
-    running: bool,
+    state: State,
     error: Option<String>,
 }
 #[derive(Debug, Clone)]
@@ -130,6 +142,8 @@ struct App {
     selection: Option<Uuid>,
     search: String,
     form: Form,
+    snapshot_name: String,
+    keep_current: bool,
     preview: Option<image::Handle>,
     pending: bool,
     loading: bool,
@@ -147,6 +161,8 @@ enum Msg {
     Navigate(Page),
     Theme(Appearance),
     Name(String),
+    SnapshotName(String),
+    KeepCurrent(bool),
     Iso(String),
     Cpus(u32),
     Resolution(Resolution),
@@ -184,6 +200,8 @@ impl App {
             selection: None,
             search: String::new(),
             form: Form::default(),
+            snapshot_name: String::new(),
+            keep_current: true,
             preview: None,
             pending: false,
             loading: false,
@@ -233,21 +251,32 @@ impl App {
             Msg::Refresh if !self.loading => {
                 self.loading = true;
                 return Task::perform(
-                    blocking(|| {
-                        let lib = Library::open()?;
-                        Ok(lib
-                            .list()?
-                            .into_iter()
-                            .map(|vm| {
-                                let running = lib.busy(vm.id);
-                                let error = std::fs::read_to_string(
-                                    lib.dir(vm.id).join(bluevm_core::ERROR),
-                                )
-                                .ok();
-                                Item { vm, running, error }
-                            })
-                            .collect())
-                    }),
+                    async {
+                        let (lib, mut items) = blocking(|| {
+                            let lib = Library::open()?;
+                            let items = lib
+                                .list()?
+                                .into_iter()
+                                .map(|vm| {
+                                    let error = std::fs::read_to_string(
+                                        lib.dir(vm.id).join(bluevm_core::ERROR),
+                                    )
+                                    .ok();
+                                    Item {
+                                        vm,
+                                        state: State::Stopped,
+                                        error,
+                                    }
+                                })
+                                .collect::<Vec<_>>();
+                            Ok((lib, items))
+                        })
+                        .await?;
+                        for item in &mut items {
+                            item.state = control::state(&lib, item.vm.id).await;
+                        }
+                        Ok(items)
+                    },
                     Msg::Loaded,
                 );
             }
@@ -268,7 +297,7 @@ impl App {
                     self.preview = None;
                 }
                 if let Some(item) = self.selected()
-                    && item.running
+                    && item.state == State::Running
                     && self.page == Page::Home
                 {
                     let id = item.vm.id;
@@ -287,7 +316,7 @@ impl App {
             Msg::Preview(id, frame)
                 if self.page == Page::Home
                     && Some(id) == self.selection
-                    && self.selected().is_some_and(|i| i.running) =>
+                    && self.selected().is_some_and(|i| i.state == State::Running) =>
             {
                 self.preview = frame
             }
@@ -299,7 +328,12 @@ impl App {
                             self.search.clear();
                         }
                         self.selection = Some(id);
-                        self.page = Page::Home;
+                        self.page = if self.page.is_snapshot() {
+                            self.snapshot_name.clear();
+                            Page::Snapshots
+                        } else {
+                            Page::Home
+                        };
                         self.notice = Some(note);
                         self.preview = None;
                     }
@@ -313,6 +347,7 @@ impl App {
             _ if self.pending => return Task::none(),
             Msg::Search(s) => self.search = s,
             Msg::Select(id) => {
+                self.snapshot_name.clear();
                 self.selection = Some(id);
                 self.preview = None;
                 self.page = Page::Home;
@@ -322,6 +357,9 @@ impl App {
             }
             Msg::Navigate(page) => {
                 self.page = page;
+                if matches!(page, Page::Restore(_)) {
+                    self.keep_current = true;
+                }
                 self.error = None;
                 self.notice = None;
                 if page == Page::Create {
@@ -349,6 +387,8 @@ impl App {
                 }
             }
             Msg::Name(v) => self.form.name = v,
+            Msg::SnapshotName(v) => self.snapshot_name = v,
+            Msg::KeepCurrent(v) => self.keep_current = v,
             Msg::Iso(v) => self.form.iso = v,
             Msg::Cpus(v) => self.form.cpus = v,
             Msg::Resolution(r) => self.form.resolution = r,
@@ -394,11 +434,14 @@ impl App {
                 let id = self.selection;
                 let page = self.page;
                 let form = self.form.clone();
+                let snapshot_name = self.snapshot_name.clone();
+                let keep = self.keep_current;
                 self.pending = true;
                 self.error = None;
                 self.notice = Some(
                     match msg {
                         Msg::Start => "Starting the VM…",
+                        Msg::Submit if page == Page::Compact => "Consolidating disk layers…",
                         Msg::Submit if page == Page::Create => {
                             "Verifying Debian and creating the disk…"
                         }
@@ -428,6 +471,33 @@ impl App {
                                     ));
                                 }
                                 let id = id.context("select a VM")?;
+                                if page.is_snapshot() {
+                                    let note = match page {
+                                        Page::Snapshots => {
+                                            let s = lib.create_snapshot(id, snapshot_name)?;
+                                            format!("Created snapshot “{}”.", s.name)
+                                        }
+                                        Page::Restore(target) => {
+                                            if let Some(saved) =
+                                                lib.restore_snapshot(id, target, keep)?
+                                            {
+                                                format!("Disk restored. Saved “{}”.", saved.name)
+                                            } else {
+                                                "Disk restored. The VM is stopped.".into()
+                                            }
+                                        }
+                                        Page::DeleteSnapshot(target) => {
+                                            lib.delete_snapshot(id, target)?;
+                                            "Snapshot deleted.".into()
+                                        }
+                                        Page::Compact => {
+                                            lib.compact(id)?;
+                                            "Disk consolidated. All snapshots preserved.".into()
+                                        }
+                                        _ => unreachable!(),
+                                    };
+                                    return Ok((id, note));
+                                }
                                 if page == Page::Delete {
                                     lib.delete(id)?;
                                     Ok((id, "VM and disk deleted.".into()))

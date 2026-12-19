@@ -1,5 +1,9 @@
 //! Shared, per-user BlueVM inventory. A file lock, never a saved PID, owns a VM.
 pub mod control;
+mod disk;
+pub use disk::Disk;
+mod snapshot;
+pub use snapshot::{MAX_DEPTH, SNAPSHOT_WARNING, Snapshot, Storage, validate_snapshot_name};
 mod network;
 use anyhow::{Context, Result, bail, ensure};
 pub use network::{Forward, Network, NetworkMode};
@@ -117,6 +121,8 @@ pub struct Vm {
     pub disk_gib: u32,
     pub iso: PathBuf,
     pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<Storage>,
     #[serde(default = "Network::offline")]
     pub network: Network,
 }
@@ -135,7 +141,11 @@ pub fn validate_name(name: &str) -> Result<()> {
 
 impl Vm {
     fn validate(&self) -> Result<()> {
-        ensure!(self.version == 1, "unsupported VM configuration version");
+        match (self.version, &self.storage) {
+            (1, None) => (),
+            (2, Some(storage)) if self.installed => storage.validate()?,
+            _ => bail!("unsupported VM configuration version or missing storage metadata"),
+        }
         self.network.validate()?;
         validate_name(&self.name)?;
         ensure!(
@@ -203,28 +213,19 @@ pub struct Lease {
     _guard: File,
 }
 impl Lease {
-    pub fn disk(&self) -> Result<File> {
-        let path = self.dir.join(DISK);
-        ensure!(
-            fs::symlink_metadata(&path)?.is_file(),
-            "disk must be a regular file"
-        );
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .open(path)
-            .context("open exclusive virtual disk")?;
-        ensure!(
-            file.metadata()?.len() == u64::from(self.vm.disk_gib) << 30,
-            "disk size mismatch"
-        );
-        Ok(file)
+    pub fn disk(&self) -> Result<Disk> {
+        self.open_disk(self.vm.active(), true, true)
     }
     pub fn save(&self) -> Result<()> {
         self.vm.validate()?;
         let temp = self.dir.join("vm.tmp");
-        let mut f = File::create(&temp)?;
+        // A stale staging file can survive interruption. Never truncate
+        // through a link when preparing a new generation.
+        if temp.try_exists()? {
+            disk::regular(&temp)?;
+            fs::remove_file(&temp)?;
+        }
+        let mut f = File::create_new(&temp)?;
         serde_json::to_writer_pretty(&mut f, &self.vm)?;
         f.flush()?;
         f.sync_all()?;
@@ -313,6 +314,7 @@ impl Library {
             disk_gib,
             iso: iso.canonicalize().context("locate Debian ISO")?,
             installed: false,
+            storage: None,
             network,
         };
         vm.validate()?;
@@ -435,10 +437,14 @@ impl Library {
             "run.lock",
             "runner.log",
         ];
+        lease.check_layers()?;
+        let layers = lease.vm.layer_files();
         for entry in fs::read_dir(dir)? {
             let e = entry?;
-            if !e.file_type()?.is_file()
-                || !OWNED.contains(&e.file_name().to_string_lossy().as_ref())
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if disk::regular(&e.path()).is_err()
+                || !(OWNED.contains(&name.as_ref()) || layers.contains(name.as_ref()))
             {
                 bail!("unexpected file in VM folder, keeping all data")
             }
@@ -492,6 +498,7 @@ mod tests {
             disk_gib: 32,
             iso: "missing.iso".into(),
             installed: false,
+            storage: None,
             network: Network::default(),
         };
         let id = vm.id;

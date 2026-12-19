@@ -1,10 +1,12 @@
 //! Direct Linux boot. Both media readers operate on the already locked files.
 use crate::machine::*;
 use anyhow::{Context, Result, bail, ensure};
+use bluevm_core::Disk;
 use ext4_view::{Ext4, Ext4Read};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
+    sync::Arc,
 };
 
 fn u32_at(d: &[u8], i: usize) -> u32 {
@@ -66,7 +68,7 @@ pub fn live(iso: &mut File) -> Result<Boot> {
     })
 }
 struct Slice {
-    file: File,
+    file: Arc<Disk>,
     start: u64,
     len: u64,
 }
@@ -79,14 +81,14 @@ impl Ext4Read for Slice {
         if offset > self.len || dst.len() as u64 > self.len - offset {
             return Err("read beyond partition".into());
         }
-        self.file.seek(SeekFrom::Start(self.start + offset))?;
-        self.file.read_exact(dst)?;
+        self.file.read_at(self.start + offset, dst)?;
         Ok(())
     }
 }
-fn partitions(disk: &mut File) -> Result<Vec<(u64, u64)>> {
-    let m = read(disk, 0, 1024)?;
-    let sectors = disk.metadata()?.len() / 512;
+fn partitions(disk: &Disk) -> Result<Vec<(u64, u64)>> {
+    let mut m = [0; 1024];
+    disk.read_at(0, &mut m)?;
+    let sectors = disk.capacity() / 512;
     let mut out = vec![];
     if m[510..512] != [0x55, 0xaa] {
         return Ok(out);
@@ -99,7 +101,9 @@ fn partitions(disk: &mut File) -> Result<Vec<(u64, u64)>> {
             start < sectors && (1..=1024).contains(&count) && (128..=1024).contains(&size),
             "invalid GPT"
         );
-        for rec in read(disk, start * 512, count * size)?.chunks_exact(size) {
+        let mut table = vec![0; count * size];
+        disk.read_at(start * 512, &mut table)?;
+        for rec in table.chunks_exact(size) {
             if rec[..16] == [0; 16] {
                 continue;
             }
@@ -124,13 +128,18 @@ fn partitions(disk: &mut File) -> Result<Vec<(u64, u64)>> {
     }
     Ok(out)
 }
-pub fn installed(disk: &mut File) -> Result<Option<Boot>> {
+pub fn installed(disk: &Arc<Disk>) -> Result<Option<Boot>> {
     for (start, len) in partitions(disk)? {
-        if len < 2048 || read(disk, start + 1080, 2)? != [0x53, 0xef] {
+        if len < 2048 {
+            continue;
+        }
+        let mut magic = [0; 2];
+        disk.read_at(start + 1080, &mut magic)?;
+        if magic != [0x53, 0xef] {
             continue;
         }
         let fs = Ext4::load(Box::new(Slice {
-            file: disk.try_clone()?,
+            file: disk.clone(),
             start,
             len,
         }))
