@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use bluevm_core::{
-    AudioMode, DEFAULT_CPUS, ERROR, Forward, Library, MAX_CPUS, Network, NetworkMode, Resolution,
-    Resources, Vm,
+    AudioMode, DEFAULT_CPUS, ERROR, Forward, GUEST_SHARE_ROOT, Library, MAX_CPUS, Network,
+    NetworkMode, Resolution, Resources, SharedFolder, Vm,
     control::{self, Action},
     cpu_warning,
 };
@@ -11,6 +11,7 @@ use std::{
     io::{self, Write},
     path::PathBuf,
 };
+mod share;
 mod snapshot;
 
 #[derive(Parser)]
@@ -29,6 +30,9 @@ enum Command {
     /// Manage offline copy-on-write disk snapshots.
     #[command(subcommand)]
     Snapshot(snapshot::Command),
+    /// Manage host–guest shared folders (mounted at /mnt/shared).
+    #[command(subcommand)]
+    Share(share::Command),
     /// Verify the Debian installer and provision an empty VM.
     Create {
         name: String,
@@ -55,6 +59,12 @@ enum Command {
         /// Forward a localhost TCP port. Repeat for more ports.
         #[arg(long, value_name = "HOST:GUEST")]
         forward: Vec<Forward>,
+        /// Share a Windows directory read-only at /mnt/shared/<NAME>. Repeat for more folders.
+        #[arg(long, value_name = "NAME=PATH")]
+        share: Vec<String>,
+        /// Share a Windows directory read-write at /mnt/shared/<NAME>. Repeat for more folders.
+        #[arg(long = "share-rw", value_name = "NAME=PATH")]
+        share_rw: Vec<String>,
     },
     /// Change CPU count, RAM, display resolution or audio on a stopped VM.
     Set {
@@ -166,6 +176,17 @@ async fn show(lib: &Library, vm: &Vm, json: bool) {
         };
         println!("Forward    {rule}{status}");
     }
+    if vm.shares.is_empty() {
+        println!("Shares     None");
+    } else {
+        println!(
+            "Shares     {} configured  ({GUEST_SHARE_ROOT})",
+            vm.shares.len()
+        );
+        for share in &vm.shares {
+            println!("Share      {share}");
+        }
+    }
     if let Some(e) = item["last_error"].as_str() {
         println!("Last error  {e}")
     }
@@ -185,6 +206,7 @@ async fn execute(args: Args) -> Result<()> {
     match args.command {
         Command::Doctor => unreachable!(),
         Command::Snapshot(command) => snapshot::execute(&lib, command, json)?,
+        Command::Share(command) => share::execute(&lib, command, json)?,
         Command::Create {
             name,
             iso,
@@ -195,7 +217,16 @@ async fn execute(args: Args) -> Result<()> {
             disk,
             network,
             forward,
+            share,
+            share_rw,
         } => {
+            let mut shares = Vec::with_capacity(share.len() + share_rw.len());
+            for spec in share {
+                shares.push(SharedFolder::parse_spec(&spec, true)?);
+            }
+            for spec in share_rw {
+                shares.push(SharedFolder::parse_spec(&spec, false)?);
+            }
             let vm = lib.create(
                 name,
                 iso,
@@ -210,6 +241,7 @@ async fn execute(args: Args) -> Result<()> {
                     mode: network,
                     forwards: forward,
                 },
+                shares,
             )?;
             show(&lib, &vm, json).await
         }
@@ -520,5 +552,68 @@ mod tests {
             );
         }
         assert!(Args::try_parse_from(["bluevm", "network", "vm", "bridge"]).is_err());
+    }
+
+    #[test]
+    fn share_arguments() {
+        let parse = |args: &[&str]| {
+            Args::try_parse_from(["bluevm"].into_iter().chain(args.iter().copied()))
+        };
+        assert!(matches!(
+            parse(&[
+                "create",
+                "vm",
+                "--iso",
+                "foo.iso",
+                "--share",
+                r"docs=C:\Users\me\My Docs",
+                "--share-rw",
+                r"work=D:\work",
+            ])
+            .unwrap()
+            .command,
+            Command::Create { share, share_rw, .. }
+                if share == [r"docs=C:\Users\me\My Docs"] && share_rw == [r"work=D:\work"]
+        ));
+        assert!(matches!(
+            parse(&["share", "list", "Debian"]).unwrap().command,
+            Command::Share(share::Command::List { .. })
+        ));
+        assert!(matches!(
+            parse(&["share", "add", "Debian", "docs", r"C:\Docs"])
+                .unwrap()
+                .command,
+            Command::Share(share::Command::Add {
+                read_write: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["share", "add", "Debian", "work", r"C:\Work", "--rw"])
+                .unwrap()
+                .command,
+            Command::Share(share::Command::Add {
+                read_write: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["share", "set", "Debian", "docs", "--read-write"])
+                .unwrap()
+                .command,
+            Command::Share(share::Command::Set {
+                read_only: false,
+                read_write: true,
+                path: None,
+                ..
+            })
+        ));
+        assert!(parse(&["share", "set", "Debian", "docs", "--ro", "--rw"]).is_err());
+        assert!(matches!(
+            parse(&["share", "remove", "Debian", "docs"])
+                .unwrap()
+                .command,
+            Command::Share(share::Command::Remove { .. })
+        ));
     }
 }

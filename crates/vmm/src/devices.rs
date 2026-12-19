@@ -335,6 +335,9 @@ impl Board {
         if let Some(irq) = self.pci.poll_sound(ram) {
             self.pics.raise(irq);
         }
+        if let Some(irq) = self.pci.poll_fs(ram) {
+            self.pics.raise(irq);
+        }
         if let Some(irq) = self.pci.poll_network(ram)? {
             self.pics.raise(irq);
         }
@@ -504,7 +507,7 @@ impl Board {
             }
             0x92 => 2,
             0x4d0 => self.pci.elcr_low(),
-            0x4d1 => 0x0e,
+            0x4d1 => self.pci.elcr_high(),
             0xcf9 if w && v & 4 != 0 => {
                 self.exit = Some(Exit::Reboot);
                 0

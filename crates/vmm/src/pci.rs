@@ -2,6 +2,7 @@
 //! when the ISO or the network adapter is absent.
 use super::{
     block::Block,
+    fs::{self, Fs},
     machine::Ram,
     net::Nic,
     queue::{Q, Queue},
@@ -25,6 +26,7 @@ pub struct Pci {
     net: Option<Function>,
     pub tablet: Tablet,
     sound: Option<Sound>,
+    fs: Option<Fs>,
 }
 
 enum Device {
@@ -50,6 +52,7 @@ impl Pci {
         iso: Option<File>,
         net: Option<Nic>,
         sound: Option<Sound>,
+        fs: Option<Fs>,
     ) -> Result<Self> {
         Ok(Self {
             address: 0,
@@ -61,6 +64,7 @@ impl Pci {
             net: net.map(Function::network),
             tablet: Tablet::new(),
             sound,
+            fs,
         })
     }
 
@@ -79,6 +83,18 @@ impl Pci {
             } else {
                 0
             }
+    }
+
+    pub fn elcr_high(&self) -> u8 {
+        0x0e | if self.fs.is_some() {
+            1 << (fs::IRQ - 8)
+        } else {
+            0
+        }
+    }
+
+    pub fn poll_fs(&mut self, ram: &Ram) -> Option<u8> {
+        self.fs.as_mut().and_then(|f| f.poll(ram))
     }
 
     pub fn poll_sound(&mut self, ram: &Ram) -> Option<u8> {
@@ -136,6 +152,12 @@ impl Pci {
                         .as_mut()
                         .map_or((u32::MAX, None), |s| s.pci(ram, offset, width, write)));
                 }
+                if dev == 6 {
+                    return Ok(self
+                        .fs
+                        .as_mut()
+                        .map_or((u32::MAX, None), |f| f.pci(ram, offset, width, write)));
+                }
                 let function = match dev {
                     1 => Some(&mut self.disk),
                     2 => self.iso.as_mut(),
@@ -153,6 +175,11 @@ impl Pci {
             && let Some(off) = sound.offset(port)
         {
             return Ok(sound.io(ram, off, width, write));
+        }
+        if let Some(fs) = self.fs.as_mut()
+            && let Some(off) = fs.offset(port)
+        {
+            return Ok(fs.io(ram, off, width, write));
         }
         for f in [Some(&mut self.disk), self.iso.as_mut(), self.net.as_mut()]
             .into_iter()

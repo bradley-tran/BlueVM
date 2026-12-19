@@ -131,16 +131,24 @@ fn pci_id(bus: &mut Pci, ram: &Ram, slot: u32) -> Result<u32> {
 fn pci_slots_and_arp_round_trip() -> Result<()> {
     let ram = Ram::new(8 << 20)?;
     let file = tempfile::tempfile()?;
-    let mut offline = Pci::new(bluevm_core::Disk::raw(file.try_clone()?)?, None, None, None)?;
+    let mut offline = Pci::new(
+        bluevm_core::Disk::raw(file.try_clone()?)?,
+        None,
+        None,
+        None,
+        None,
+    )?;
     assert_eq!(pci_id(&mut offline, &ram, 1)?, 0x10011af4);
     assert_eq!(pci_id(&mut offline, &ram, 3)?, u32::MAX);
     assert_eq!(pci_id(&mut offline, &ram, 5)?, u32::MAX);
+    assert_eq!(pci_id(&mut offline, &ram, 6)?, u32::MAX);
     let session = NetworkSession::bind(Uuid::new_v4(), &Network::default())?;
     let mac = session.mac.unwrap();
     let mut bus = Pci::new(
         bluevm_core::Disk::raw(file)?,
         None,
         session.adapter()?,
+        None,
         None,
     )?;
     assert_eq!(pci_id(&mut bus, &ram, 2)?, u32::MAX);

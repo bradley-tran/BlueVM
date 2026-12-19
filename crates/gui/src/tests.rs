@@ -3,10 +3,10 @@ use iced_test::Simulator;
 
 fn click(app: &mut App, button: &str) {
     let mut ui = Simulator::new(app.view());
-    if matches!(button, "Add TCP forward" | "Remove") {
+    if matches!(button, "Add TCP forward" | "Add shared folder" | "Remove") {
         ui.point_at(iced::Point::new(480., 340.));
         ui.simulate([iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
-            delta: iced::mouse::ScrollDelta::Lines { x: 0., y: -25. },
+            delta: iced::mouse::ScrollDelta::Lines { x: 0., y: -60. },
         })]);
     }
     ui.click(button).unwrap();
@@ -32,6 +32,7 @@ fn library(running: bool) -> App {
         installed: false,
         storage: None,
         network: Network::offline(),
+        shares: Vec::new(),
     };
     drop(app.update(Msg::Loaded(Ok(vec![Item {
         vm,
@@ -90,6 +91,56 @@ fn edit_and_preserve_disabled_forwards() {
     assert_eq!(app.form.network().unwrap(), Network::offline());
     assert_eq!(app.form.cpus, 8);
     assert_eq!(app.form.audio, AudioMode::On);
+}
+
+#[test]
+fn shared_folders_default_read_only_and_validate() {
+    let mut app = library(false);
+    drop(app.update(Msg::Navigate(Page::Edit)));
+    assert!(app.form.shares.is_empty());
+    click(&mut app, "Add shared folder");
+    assert_eq!(app.form.shares.len(), 1);
+    assert!(app.form.shares[0].read_only);
+    assert!(app.form.shares().is_err());
+
+    drop(app.update(Msg::ShareName(0, "Docs".into())));
+    drop(app.update(Msg::SharePath(0, r"C:\Users\me\Docs".into())));
+    assert_eq!(app.form.shares().unwrap().len(), 1);
+    assert!(app.form.shares().unwrap()[0].read_only);
+
+    // Duplicate name (case-insensitive) shows inline validation error.
+    click(&mut app, "Add shared folder");
+    drop(app.update(Msg::ShareName(1, "docs".into())));
+    drop(app.update(Msg::SharePath(1, r"C:\Users\me\Other".into())));
+    assert!(app.form.shares().is_err());
+    assert!(
+        Simulator::new(app.view())
+            .find("duplicate shared folder name 'docs'")
+            .is_ok()
+    );
+
+    // Toggling read-write shows advisory warning.
+    drop(app.update(Msg::ShareName(1, "work".into())));
+    drop(app.update(Msg::ShareAccess(1, ShareAccess::ReadWrite)));
+    assert!(!app.form.shares().unwrap()[1].read_only);
+    assert!(
+        Simulator::new(app.view())
+            .find("Read-write folders allow Debian to modify and delete Windows files directly.")
+            .is_ok()
+    );
+
+    // Picked folder auto-suggests share name when empty.
+    drop(app.update(Msg::ShareName(0, String::new())));
+    drop(app.update(Msg::PickedShare(
+        0,
+        Some(PathBuf::from(r"C:\Projects\Demo")),
+    )));
+    assert_eq!(app.form.shares[0].name, "Demo");
+    assert_eq!(app.form.shares[0].path, r"C:\Projects\Demo");
+
+    drop(app.update(Msg::RemoveShare(1)));
+    drop(app.update(Msg::RemoveShare(0)));
+    assert!(app.form.shares.is_empty());
 }
 
 #[test]
@@ -202,6 +253,11 @@ fn render_views() {
             mode: NetworkMode::Nat,
             forwards: vec!["2222:22".parse().unwrap()],
         };
+        app.items[0].vm.shares = vec![SharedFolder {
+            name: "docs".into(),
+            path: std::env::temp_dir(),
+            read_only: true,
+        }];
         app.items[0].vm.resolution = Resolution::FullHd;
         if name == "empty" {
             app.items.clear();
@@ -248,7 +304,7 @@ fn render_views() {
                     size,
                     app.view(),
                 );
-                let path = format!("../../target/ui/v06-{name}-{mode}-{label}");
+                let path = format!("../../target/ui/v07-{name}-{mode}-{label}");
                 assert!(
                     ui.snapshot(&theme).unwrap().matches_image(&path).unwrap(),
                     "Remove stale snapshot to review changes to {path}"

@@ -5,10 +5,15 @@ pub use disk::Disk;
 mod snapshot;
 pub use snapshot::{MAX_DEPTH, SNAPSHOT_WARNING, Snapshot, Storage, validate_snapshot_name};
 mod network;
+mod share;
 use anyhow::{Context, Result, bail, ensure};
 pub use network::{Forward, Network, NetworkMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+pub use share::{
+    GUEST_SHARE_ROOT, MAX_SHARES, SHARE_TAG, ShareAccess, SharedFolder, suggest_share_name,
+    validate_share_name, validate_shares,
+};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, Write},
@@ -164,6 +169,8 @@ pub struct Vm {
     pub storage: Option<Storage>,
     #[serde(default = "Network::offline")]
     pub network: Network,
+    #[serde(default)]
+    pub shares: Vec<SharedFolder>,
 }
 pub fn validate_name(name: &str) -> Result<()> {
     ensure!(!name.is_empty(), "Enter a VM name.");
@@ -186,6 +193,7 @@ impl Vm {
             _ => bail!("unsupported VM configuration version or missing storage metadata"),
         }
         self.network.validate()?;
+        validate_shares(&self.shares)?;
         validate_name(&self.name)?;
         ensure!(
             (1..=MAX_CPUS).contains(&self.cpus),
@@ -342,10 +350,15 @@ impl Library {
         resources: Resources,
         disk_gib: u32,
         network: Network,
+        shares: Vec<SharedFolder>,
     ) -> Result<Vm> {
+        let id = Uuid::new_v4();
+        let vm_dir = self.dir(id);
+        validate_shares(&shares)?;
+        let shares = share::resolve_all(shares, &vm_dir)?;
         let vm = Vm {
             version: 1,
-            id: Uuid::new_v4(),
+            id,
             name,
             cpus: resources.cpus,
             memory_mib: resources.memory_mib,
@@ -356,6 +369,7 @@ impl Library {
             installed: false,
             storage: None,
             network,
+            shares,
         };
         vm.validate()?;
         verified_iso(&vm.iso)?;
@@ -455,9 +469,13 @@ impl Library {
         resources: Resources,
         iso: Option<PathBuf>,
         network: Network,
+        shares: Vec<SharedFolder>,
     ) -> Result<()> {
         let mut lease = self.acquire(id)?;
+        validate_shares(&shares)?;
+        let shares = share::resolve_all(shares, &lease.dir)?;
         lease.vm.network = network;
+        lease.vm.shares = shares;
         lease.vm.cpus = resources.cpus;
         lease.vm.memory_mib = resources.memory_mib;
         lease.vm.resolution = resources.resolution;
@@ -468,6 +486,78 @@ impl Library {
             lease.vm.iso = path;
         }
         lease.save()
+    }
+    pub fn add_share(&self, id: Uuid, mut share: SharedFolder) -> Result<Vm> {
+        let mut lease = self.acquire(id)?;
+        validate_share_name(&share.name)?;
+        ensure!(
+            lease.vm.shares.len() < MAX_SHARES,
+            "at most {MAX_SHARES} shared folders per VM"
+        );
+        ensure!(
+            !lease
+                .vm
+                .shares
+                .iter()
+                .any(|s| s.name.to_lowercase() == share.name.to_lowercase()),
+            "duplicate shared folder name '{}'",
+            share.name
+        );
+        share.path = share::resolve_host_dir(&share.path, &lease.dir, share.read_only)?;
+        lease.vm.shares.push(share);
+        lease.save()?;
+        Ok(lease.vm)
+    }
+    pub fn update_share(
+        &self,
+        id: Uuid,
+        name: &str,
+        path: Option<PathBuf>,
+        read_only: Option<bool>,
+    ) -> Result<Vm> {
+        ensure!(
+            path.is_some() || read_only.is_some(),
+            "specify --path, --read-only or --read-write"
+        );
+        let mut lease = self.acquire(id)?;
+        let index = lease
+            .vm
+            .shares
+            .iter()
+            .position(|s| s.name.to_lowercase() == name.to_lowercase())
+            .with_context(|| format!("no shared folder named {name}"))?;
+        let target_path = path
+            .clone()
+            .unwrap_or_else(|| lease.vm.shares[index].path.clone());
+        let target_ro = read_only.unwrap_or(lease.vm.shares[index].read_only);
+        let resolved = if path.is_some() || !target_ro {
+            Some(share::resolve_host_dir(
+                &target_path,
+                &lease.dir,
+                target_ro,
+            )?)
+        } else {
+            None
+        };
+        let entry = &mut lease.vm.shares[index];
+        if let Some(p) = resolved {
+            entry.path = p;
+        }
+        entry.read_only = target_ro;
+        lease.save()?;
+        Ok(lease.vm)
+    }
+    pub fn remove_share(&self, id: Uuid, name: &str) -> Result<Vm> {
+        let mut lease = self.acquire(id)?;
+        let index = lease
+            .vm
+            .shares
+            .iter()
+            .position(|s| s.name.to_lowercase() == name.to_lowercase())
+            .with_context(|| format!("no shared folder named {name}"))?;
+        lease.vm.shares.remove(index);
+        lease.save()?;
+        Ok(lease.vm)
     }
     pub fn delete(&self, id: Uuid) -> Result<()> {
         let _guard = lock(&self.0.join("inventory.lock"))?;
@@ -546,6 +636,7 @@ mod tests {
             installed: false,
             storage: None,
             network: Network::default(),
+            shares: Vec::new(),
         };
         let id = vm.id;
         vm.validate()?;
@@ -553,6 +644,10 @@ mod tests {
         assert_eq!(legacy["cpus"], 2);
         assert_eq!(legacy["resolution"], "1920x1080");
         assert_eq!(legacy["audio"], "on");
+        assert_eq!(legacy["shares"], serde_json::json!([]));
+        legacy.as_object_mut().unwrap().remove("shares");
+        let v06: Vm = serde_json::from_value(legacy.clone())?;
+        assert!(v06.shares.is_empty());
         legacy.as_object_mut().unwrap().remove("audio");
         let v05: Vm = serde_json::from_value(legacy.clone())?;
         assert_eq!(v05.audio, AudioMode::Off);
@@ -594,7 +689,8 @@ mod tests {
                     audio: AudioMode::Off,
                 },
                 None,
-                Network::offline()
+                Network::offline(),
+                Vec::new(),
             )
             .is_err()
         );
@@ -626,6 +722,7 @@ mod tests {
             },
             None,
             network.clone(),
+            Vec::new(),
         )?;
         assert_eq!(lib.get(id)?.cpus, 3);
         assert_eq!(lib.get(id)?.audio, AudioMode::On);
@@ -677,6 +774,71 @@ mod tests {
         assert_eq!(lib.get(id)?.network, Network::default());
         assert_eq!(lib.get(id)?.cpus, 5);
         assert_eq!(lib.find("test")?.memory_mib, 3072);
+
+        let share_dir = root.join("share-docs");
+        fs::create_dir(&share_dir)?;
+        let other_dir = root.join("share-other");
+        fs::create_dir(&other_dir)?;
+        let updated = lib.add_share(
+            id,
+            SharedFolder {
+                name: "Docs".into(),
+                path: share_dir.clone(),
+                read_only: true,
+            },
+        )?;
+        assert_eq!(updated.shares.len(), 1);
+        assert!(updated.shares[0].read_only);
+        assert!(
+            lib.add_share(
+                id,
+                SharedFolder {
+                    name: "docs".into(),
+                    path: other_dir.clone(),
+                    read_only: true,
+                },
+            )
+            .is_err()
+        );
+        let updated = lib.update_share(id, "DOCS", Some(other_dir), Some(false))?;
+        assert!(!updated.shares[0].read_only);
+        let updated = lib.update_share(id, "docs", None, Some(true))?;
+        assert!(updated.shares[0].read_only);
+        assert!(lib.update_share(id, "docs", None, None).is_err());
+        assert!(lib.update_share(id, "missing", None, Some(true)).is_err());
+        // Busy lease blocks share mutations.
+        let lease = lib.acquire(id)?;
+        assert!(
+            lib.add_share(
+                id,
+                SharedFolder {
+                    name: "extra".into(),
+                    path: share_dir.clone(),
+                    read_only: true,
+                },
+            )
+            .is_err()
+        );
+        assert!(lib.update_share(id, "docs", None, Some(false)).is_err());
+        assert!(lib.remove_share(id, "docs").is_err());
+        drop(lease);
+        let updated = lib.remove_share(id, "DOCS")?;
+        assert!(updated.shares.is_empty());
+        assert!(lib.remove_share(id, "docs").is_err());
+        // Deleting a shared folder after saving does not break list() or get().
+        lib.add_share(
+            id,
+            SharedFolder {
+                name: "Gone".into(),
+                path: share_dir.clone(),
+                read_only: true,
+            },
+        )?;
+        fs::remove_dir(&share_dir)?;
+        assert_eq!(lib.list()?.len(), 1);
+        assert_eq!(lib.get(id)?.shares.len(), 1);
+        lib.remove_share(id, "Gone")?;
+
         lib.delete(id)?;
         assert!(lib.list()?.is_empty());
         fs::remove_dir_all(root)?;

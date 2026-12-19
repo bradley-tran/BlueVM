@@ -2,7 +2,10 @@ use anyhow::{Context, Result, bail, ensure};
 use bluevm_core::Resolution;
 use std::{
     ptr::NonNull,
-    sync::atomic::{AtomicU8, AtomicU16, AtomicU32, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, AtomicU16, AtomicU32, Ordering},
+    },
 };
 use whp::{
     ExitReason, Partition, PartitionConfig, PartitionProperty, Register64 as R,
@@ -204,9 +207,18 @@ impl Drop for Ram {
 }
 
 pub struct Machine {
-    pub partition: Partition,
+    pub partition: Arc<Partition>,
     pub ram: Ram,
     pub cpus: u32,
+}
+impl Drop for Machine {
+    fn drop(&mut self) {
+        debug_assert_eq!(
+            Arc::strong_count(&self.partition),
+            1,
+            "partition still referenced on Machine drop"
+        );
+    }
 }
 impl Machine {
     pub fn new(mib: u32, cpus: u32, mode: Resolution) -> Result<Self> {
@@ -217,7 +229,7 @@ impl Machine {
         })?;
         ram.map(&partition)?;
         Ok(Self {
-            partition,
+            partition: Arc::new(partition),
             ram,
             cpus,
         })

@@ -168,7 +168,27 @@ const PARAMS: u64 = 0x7000;
 const KERNEL: u64 = 0x100000;
 const CMD: u64 = 0x20000;
 
-pub fn load(m: &Machine, boot: &Boot) -> Result<()> {
+fn cmdline(cpus: u32, boot_args: &str, mount_shares: bool) -> String {
+    let interrupts = if cpus == 1 {
+        "noapic nolapic"
+    } else {
+        "noapic"
+    };
+    let shares = if mount_shares {
+        format!(
+            "systemd.mount-extra={}:{}:virtiofs:defaults,nofail ",
+            bluevm_core::SHARE_TAG,
+            bluevm_core::GUEST_SHARE_ROOT
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 console=tty0 {interrupts} pci=conf1,nocrs,noacpi tsc=reliable clocksource=tsc i8042.nopnp reboot=k nomodeset plymouth.enable=0 {shares}{boot_args} \0"
+    )
+}
+
+pub fn load(m: &Machine, boot: &Boot, mount_shares: bool) -> Result<()> {
     let k = &boot.kernel;
     ensure!(
         k.len() > 0x290 && &k[0x202..0x206] == b"HdrS" && k[0x211] & 1 == 1,
@@ -189,15 +209,7 @@ pub fn load(m: &Machine, boot: &Boot) -> Result<()> {
         initrd > KERNEL as usize + payload.len().max(u32_at(k, 0x260) as usize),
         "insufficient boot memory"
     );
-    let interrupts = if m.cpus == 1 {
-        "noapic nolapic"
-    } else {
-        "noapic"
-    };
-    let cmd = format!(
-        "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 console=tty0 {interrupts} pci=conf1,nocrs,noacpi tsc=reliable clocksource=tsc i8042.nopnp reboot=k nomodeset plymouth.enable=0 {} \0",
-        boot.args
-    );
+    let cmd = cmdline(m.cpus, &boot.args, mount_shares);
     ensure!(
         cmd.len() <= u32_at(k, 0x238) as usize,
         "kernel command line too long"
@@ -320,6 +332,17 @@ fn acpi(r: &Ram, cpus: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cmdline_includes_share_mount_only_when_active() {
+        let without = cmdline(2, "root=UUID=abc ro rootwait", false);
+        assert!(!without.contains("systemd.mount-extra="));
+        assert!(without.ends_with("root=UUID=abc ro rootwait \0"));
+
+        let with = cmdline(2, "root=UUID=abc ro rootwait", true);
+        assert!(with.contains("systemd.mount-extra=bluevm:/mnt/shared:virtiofs:defaults,nofail "));
+        assert!(with.ends_with("root=UUID=abc ro rootwait \0"));
+    }
+
     #[test]
     fn acpi_checksums() {
         let r = Ram::new(8 << 20).unwrap();

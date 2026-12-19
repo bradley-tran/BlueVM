@@ -1,5 +1,12 @@
 # Revision history of BlueVM
 
+## 0.7.0 -- 2026-12-20
+
+- Share Windows host folders with Debian 13.8.0 via an aggregate modern `virtio-fs` PCI device (`1af4:105a`, tag `bluevm`) backed by OpenVMM's `fuse` and `lxutil` crates.
+- Auto-mount configured shares at `/mnt/shared/<name>` using `systemd.mount-extra=bluevm:/mnt/shared:virtiofs:defaults,nofail` with no guest disk or `/etc/fstab` edits required.
+- Default new shared folders to **Read-only** (host-enforced `EROFS`, even for guest `root`), with explicit opt-in **Read-write** access per folder. Up to 16 folders per VM, edited while stopped.
+- Manage shares in **New VM** / **Settings** or with `bluevm share list|add|set|remove` and `create --share` / `--share-rw`. Existing v0.1–v0.6 VMs keep no shared folders until added.
+
 ## 0.6.0 -- 2026-12-20
 
 - Play guest audio through Windows WASAPI using a virtual `virtio-snd` PCI device (`1af4:1059`) supported out of the box by Debian 13.8.0 (`virtio_snd`).

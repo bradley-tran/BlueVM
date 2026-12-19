@@ -19,7 +19,7 @@ try {
     $writer = [System.IO.StreamWriter]::new($notices, $false, $utf8)
     try {
         $writer.WriteLine("BlueVM $version dependency notices (including build and test tools)")
-        $writer.WriteLine("OpenVMM (WHP, Consomme, VHDX and supporting libraries)     https://github.com/microsoft/openvmm")
+        $writer.WriteLine("OpenVMM (WHP, Consomme, VHDX, VirtioFS and supporting libraries)     https://github.com/microsoft/openvmm")
         $writer.WriteLine("Copyright (c) Microsoft Corporation. Licensed under the MIT License.")
         foreach ($package in ($metadata.packages | Where-Object source | Sort-Object name,version)) {
             $writer.WriteLine()

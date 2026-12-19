@@ -108,6 +108,30 @@ New VMs enable **Audio** playback by default using a virtual `virtio-snd` device
 - If no Windows playback device is available (for example on a headless host), BlueVM falls back to silent real-time pacing so the guest still boots and runs cleanly, then re-attaches when an output device returns.
 - Audio is playback-only (mono or stereo PCM). Microphone and audio capture are unavailable.
 
+## Shared folders
+
+Share Windows directories with Debian 13.8.0 using an aggregate `virtio-fs` PCI device (`1af4:105a`, mount tag `bluevm`). **VMs created with v0.1–v0.6 start with no shared folders** until you add them. Changes require a stopped VM and take effect at the next start.
+
+New shared folders default to **Read-only**. Switch a folder to **Read-write** explicitly when Debian needs to modify or delete Windows files. Up to 16 folders can be attached per VM.
+
+In **New VM** or **Settings**, open **Shared folders**, choose **Add shared folder**, browse to a Windows directory, choose **Read-only** or **Read-write**, and save. You can also manage shares from the CLI:
+
+```powershell
+.\bluevm.exe create Debian --iso .\debian-live-13.8.0-amd64-xfce.iso --share docs="C:\Users\me\Docs" --share-rw work="D:\Work"
+.\bluevm.exe share list Debian --json
+.\bluevm.exe share add Debian docs "C:\Users\me\Docs"
+.\bluevm.exe share add Debian work "D:\Work" --read-write
+.\bluevm.exe share set Debian docs --rw
+.\bluevm.exe share set Debian docs --ro --path "D:\Archive\Docs"
+.\bluevm.exe share remove Debian docs
+```
+
+- When a VM has at least one shared folder, BlueVM passes `systemd.mount-extra=bluevm:/mnt/shared:virtiofs:defaults,nofail` to Debian so the share root mounts automatically at `/mnt/shared` without editing `/etc/fstab`. Each folder appears at `/mnt/shared/<name>`.
+- If you need to mount manually inside Debian, run `sudo mkdir -p /mnt/shared && sudo mount -t virtiofs bluevm /mnt/shared`.
+- Read-only folders strip write permission bits and reject writes with `EROFS` on the host, including writes attempted as `root`.
+- Host symlinks and NTFS junctions are exposed as symbolic links and are never traversed outside the anchored share directory on Windows. Sharing a VM's own storage directory is disallowed, and a writable share cannot be an ancestor of the VM's storage directory.
+- Removing a share only removes the VM mapping; host files are never deleted. If a configured Windows folder is moved or deleted while the VM is stopped, `list` and the manager still open cleanly, while starting the VM reports which folder is missing.
+
 ## Networking
 
 New VMs use **NAT** from the first live boot. **VMs created with v0.1 stay offline** until you enable NAT. Shut down the VM before changing **Settings → Network**. **Off** removes the adapter and disables all saved forwards. You can also select `--network nat` or `--network off` during CLI creation.
@@ -135,7 +159,7 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 ## Limits and troubleshooting
 
 - BlueVM directly boots Linux with a software framebuffer, PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices. Guest resolution is fixed during each boot.
-- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, GPU acceleration, microphone/audio capture, per-endpoint host audio selection, USB, live snapshots and saved memory are outside v0.6.
+- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, GPU acceleration, microphone/audio capture, per-endpoint host audio selection, live shared-folder hotplug, USB, live snapshots and saved memory are outside v0.7.
 - Multi-CPU guests require WHP local APIC emulation. Debian starts the secondary processors and uses local APICs for timers and interprocessor interrupts. The legacy PIC routes device interrupts to CPU 0. CPU hotplug, affinity controls and an I/O APIC are unavailable.
 - Networking supports IPv4 NAT and local TCP forwards. IPv6 forwarding, UDP port forwards, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside Debian, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.
@@ -157,9 +181,9 @@ cargo test --workspace --locked
 .\scripts\package.ps1
 ```
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.6.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.7.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
-On a WHP host with at least 4 GiB free RAM, run the hardware tests separately. The live tests boot all eight CPU counts with NAT + audio On and Off + audio Off using temporary sparse disks, rotating through all three resolutions. Each boot runs in a child process with a three-minute timeout. Tests check Linux CPU discovery, the network adapter, audio PCI ID, both block devices, the tablet PCI ID, framebuffer dimensions, visible output and systemd startup.
+On a WHP host with at least 4 GiB free RAM, run the hardware tests separately. The live tests boot all eight CPU counts with NAT + audio On + a temporary shared folder and Off + audio Off + no shares, rotating through all three resolutions. Each boot runs in a child process with a three-minute timeout. Tests check Linux CPU discovery, the network adapter, audio PCI ID, virtio-fs PCI ID, both block devices, the tablet PCI ID, framebuffer dimensions, visible output and systemd startup.
 
 ```powershell
 $env:BLUEVM_TEST_ISO = (Resolve-Path .\debian-live-13.8.0-amd64-xfce.iso).Path
@@ -177,6 +201,8 @@ Run CPU-bound workers on all eight cores for 30 minutes while verifying disk wri
 With NAT enabled, check DNS, load an HTTPS page, and follow the SSH example above. Restart and reconnect. Run a second VM with a different host port, then check that reusing a busy port fails cleanly. Verify that a v0.1 VM starts offline and that switching a VM to **Off** removes the adapter.
 
 With audio enabled on a Debian 13.8.0 VM, confirm `lspci -nn | grep 1059`, `lsmod | grep virtio_snd`, `aplay -l` and `wpctl status` select the VirtIO Sound sink automatically. Run `speaker-test -t sine -f 440 -c 2 -l 1` and play video in Xfce to verify clean stereo playback and A/V sync. Toggle **Mute** / **Unmute** in the toolbar and with **Right Ctrl + M**, close and reopen the console while audio is playing, switch the Windows default playback device mid-stream, and confirm **BlueVM — `<VM name>`** appears in the Windows Volume Mixer. Verify a v0.5 VM starts with audio **Off** and enables cleanly via **Settings** or `bluevm set <vm> --audio on`.
+
+With shared folders attached on a Debian 13.8.0 VM (one read-only and one read-write), confirm `lspci -nn | grep 105a` and `findmnt /mnt/shared` show `bluevm` mounted automatically. Verify the read-only folder refuses writes even as `root`, and that files created, edited, renamed, `mmap`-ed and deleted in the read-write folder appear immediately on Windows. Restart the VM and confirm `/mnt/shared` remounts cleanly. Move a configured Windows folder while stopped and confirm `bluevm list` still succeeds while `bluevm start` reports the missing folder.
 
 To review the manager at the default and minimum window sizes in both themes, run `cargo test --locked -p bluevm-gui render_views -- --ignored` with the tiny-skia backend. The first run writes snapshots under `target/ui`. Later runs compare against those local files.
 
