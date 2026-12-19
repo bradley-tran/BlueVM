@@ -4,7 +4,8 @@ mod tests;
 mod view;
 use anyhow::{Context, Result};
 use bluevm_core::{
-    DEFAULT_CPUS, Forward, Library, Network, NetworkMode, Resolution, Resources, Uuid, Vm,
+    AudioMode, DEFAULT_CPUS, Forward, Library, Network, NetworkMode, Resolution, Resources, Uuid,
+    Vm,
     control::{self, Action, State},
 };
 use iced::{Subscription, Task, Theme, widget::image};
@@ -83,6 +84,7 @@ struct Form {
     cpus: u32,
     ram: String,
     resolution: Resolution,
+    audio: AudioMode,
     disk: String,
     mode: NetworkMode,
     forwards: Vec<(String, String)>,
@@ -98,6 +100,7 @@ impl Form {
             cpus: self.cpus,
             memory_mib,
             resolution: self.resolution,
+            audio: self.audio,
         })
     }
     fn disk_size(&self) -> Result<u32> {
@@ -129,6 +132,7 @@ impl Default for Form {
             cpus: DEFAULT_CPUS,
             ram: "4096".into(),
             resolution: Resolution::default(),
+            audio: AudioMode::default(),
             disk: "32".into(),
             mode: NetworkMode::Nat,
             forwards: vec![],
@@ -166,6 +170,7 @@ enum Msg {
     Iso(String),
     Cpus(u32),
     Resolution(Resolution),
+    Audio(AudioMode),
     Ram(String),
     Disk(String),
     Network(NetworkMode),
@@ -374,6 +379,7 @@ impl App {
                         cpus: i.vm.cpus,
                         ram: i.vm.memory_mib.to_string(),
                         resolution: i.vm.resolution,
+                        audio: i.vm.audio,
                         disk: i.vm.disk_gib.to_string(),
                         mode: i.vm.network.mode,
                         forwards: i
@@ -392,6 +398,7 @@ impl App {
             Msg::Iso(v) => self.form.iso = v,
             Msg::Cpus(v) => self.form.cpus = v,
             Msg::Resolution(r) => self.form.resolution = r,
+            Msg::Audio(a) => self.form.audio = a,
             Msg::Ram(v) => self.form.ram = v,
             Msg::Disk(v) => self.form.disk = v,
             Msg::Network(mode) => self.form.mode = mode,

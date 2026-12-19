@@ -7,7 +7,7 @@ BlueVM is an experimental virtual machine manager for Windows. Its Rust engine r
 1. Enable CPU virtualization in firmware. Run `optionalfeatures.exe`, select **Windows Hypervisor Platform**, then restart Windows if prompted.
 2. Extract the Windows x64 ZIP. Keep `bluevm-gui.exe`, `bluevm.exe` and `bluevm-runner.exe` together. From PowerShell in that folder, run `.\bluevm.exe doctor`. This executes a tiny guest and checks its serial output.
 3. Download [Debian Live 13.8.0 Xfce amd64](https://cdimage.debian.org/debian-cd/13.8.0-live/amd64/iso-hybrid/debian-live-13.8.0-amd64-xfce.iso) from Debian. Older images may move to the [Debian CD archive](https://cdimage.debian.org/mirror/cdimage/archive/). BlueVM checks the file size and SHA-256 before use. This is the only supported installer.
-4. Open **bluevm-gui.exe**, choose **New VM**, name the VM, and browse to the ISO. The defaults are 2 vCPUs, 4 GiB RAM, a 32 GiB sparse RAW disk on NTFS, a 1280×720 desktop and IPv4 NAT. Choose **Network → Off** for an offline VM. Leave enough free host space for the disk to grow. Choose **Create VM**, then **Start VM**.
+4. Open **bluevm-gui.exe**, choose **New VM**, name the VM, and browse to the ISO. The defaults are 2 vCPUs, 4 GiB RAM, a 32 GiB sparse RAW disk on NTFS, a 1280×720 desktop, audio playback on and IPv4 NAT. Choose **Network → Off** for an offline VM or **Audio → Off** for a silent VM. Leave enough free host space for the disk to grow. Choose **Create VM**, then **Start VM**.
 5. Wait for the live Xfce desktop. Move the pointer into the guest desktop. Click to focus its keyboard. Press **Right Ctrl** to release input. Double-click **Install Debian**. In the partitioning step, check that the target is the new virtual disk `/dev/vda`. Choose **Erase disk** on that disk. Keep the default unencrypted ext4 layout. The read-only `/dev/vdb` is the installer.
 6. Complete the installer and restart or shut down. On the next start, BlueVM reads the installed kernel and initrd from the root partition. The ISO is no longer needed. A file created in the installed system persists across shutdowns. Files in the live session are temporary.
 
@@ -92,6 +92,22 @@ Choose **Display → Guest resolution** in **New VM** or **Settings**. BlueVM su
 - The mouse mode button switches between automatic and captured input. Automatic mode uses **Auto · PS/2** until the guest activates the virtio tablet. For relative mouse movement, select **Captured**, click the guest, and press **Right Ctrl** when finished. Scrolling requires seamless mode. The reference Debian image includes the tablet driver.
 - The software display targets 30 frames per second with the console open. Higher resolutions increase CPU use. Closing the console reduces sampling to once per second. Click the running VM's preview in the manager to reconnect.
 
+## Audio
+
+New VMs enable **Audio** playback by default using a virtual `virtio-snd` device (`1af4:1059`). **VMs created with v0.1–v0.5 keep audio off** until you enable it. Shut down Debian, open **Settings → Audio**, and choose **On** or **Off**. The CLI also accepts `--audio on|off` on `create` and `set`.
+
+```powershell
+.\bluevm.exe create Debian --iso .\debian-live-13.8.0-amd64-xfce.iso --audio on
+.\bluevm.exe set Debian --audio off
+.\bluevm.exe set Debian --audio on
+.\bluevm.exe info Debian --json
+```
+
+- Guest audio plays through the Windows default output device over shared-mode WASAPI and appears in the Windows Volume Mixer as **BlueVM — `<VM name>`**. Changing the default Windows output device switches playback automatically.
+- Use **Mute** / **Unmute** in the console toolbar or press **Right Ctrl + M** to mute guest audio at runtime. Closing the console leaves audio playing unless muted, and mute state persists across console close and reopen within a VM session.
+- If no Windows playback device is available (for example on a headless host), BlueVM falls back to silent real-time pacing so the guest still boots and runs cleanly, then re-attaches when an output device returns.
+- Audio is playback-only (mono or stereo PCM). Microphone and audio capture are unavailable.
+
 ## Networking
 
 New VMs use **NAT** from the first live boot. **VMs created with v0.1 stay offline** until you enable NAT. Shut down the VM before changing **Settings → Network**. **Off** removes the adapter and disables all saved forwards. You can also select `--network nat` or `--network off` during CLI creation.
@@ -119,7 +135,7 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 ## Limits and troubleshooting
 
 - BlueVM directly boots Linux with a software framebuffer, PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices. Guest resolution is fixed during each boot.
-- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, GPU acceleration, audio, USB, live snapshots and saved memory are outside v0.5.
+- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, GPU acceleration, microphone/audio capture, per-endpoint host audio selection, USB, live snapshots and saved memory are outside v0.6.
 - Multi-CPU guests require WHP local APIC emulation. Debian starts the secondary processors and uses local APICs for timers and interprocessor interrupts. The legacy PIC routes device interrupts to CPU 0. CPU hotplug, affinity controls and an I/O APIC are unavailable.
 - Networking supports IPv4 NAT and local TCP forwards. IPv6 forwarding, UDP port forwards, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside Debian, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.
@@ -141,9 +157,9 @@ cargo test --workspace --locked
 .\scripts\package.ps1
 ```
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.5.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.6.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
-On a WHP host with at least 4 GiB free RAM, run the hardware tests separately. The live tests boot all eight CPU counts with NAT and Off using temporary sparse disks, rotating through all three resolutions. Each boot runs in a child process with a three-minute timeout. Tests check Linux CPU discovery, the network adapter, both block devices, the tablet PCI ID, framebuffer dimensions, visible output and systemd startup.
+On a WHP host with at least 4 GiB free RAM, run the hardware tests separately. The live tests boot all eight CPU counts with NAT + audio On and Off + audio Off using temporary sparse disks, rotating through all three resolutions. Each boot runs in a child process with a three-minute timeout. Tests check Linux CPU discovery, the network adapter, audio PCI ID, both block devices, the tablet PCI ID, framebuffer dimensions, visible output and systemd startup.
 
 ```powershell
 $env:BLUEVM_TEST_ISO = (Resolve-Path .\debian-live-13.8.0-amd64-xfce.iso).Path
@@ -159,6 +175,8 @@ Snapshot an installed v0.4 VM, change a persistent file and update its initrd. B
 Run CPU-bound workers on all eight cores for 30 minutes while verifying disk writes and transferring checksummed data over SSH. Confirm that the workers execute concurrently and check for stalls, kernel errors or mismatched data. Run ten consecutive restarts, then verify graceful shutdown. Test force-off separately on a disposable VM.
 
 With NAT enabled, check DNS, load an HTTPS page, and follow the SSH example above. Restart and reconnect. Run a second VM with a different host port, then check that reusing a busy port fails cleanly. Verify that a v0.1 VM starts offline and that switching a VM to **Off** removes the adapter.
+
+With audio enabled on a Debian 13.8.0 VM, confirm `lspci -nn | grep 1059`, `lsmod | grep virtio_snd`, `aplay -l` and `wpctl status` select the VirtIO Sound sink automatically. Run `speaker-test -t sine -f 440 -c 2 -l 1` and play video in Xfce to verify clean stereo playback and A/V sync. Toggle **Mute** / **Unmute** in the toolbar and with **Right Ctrl + M**, close and reopen the console while audio is playing, switch the Windows default playback device mid-stream, and confirm **BlueVM — `<VM name>`** appears in the Windows Volume Mixer. Verify a v0.5 VM starts with audio **Off** and enables cleanly via **Settings** or `bluevm set <vm> --audio on`.
 
 To review the manager at the default and minimum window sizes in both themes, run `cargo test --locked -p bluevm-gui render_views -- --ignored` with the tiny-skia backend. The first run writes snapshots under `target/ui`. Later runs compare against those local files.
 

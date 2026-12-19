@@ -1,4 +1,5 @@
 //! Windows Hypervisor Platform backend.
+mod audio;
 mod block;
 mod boot;
 mod cpu;
@@ -7,9 +8,11 @@ mod machine;
 mod net;
 mod pci;
 mod queue;
+mod sound;
 mod tablet;
 mod topology;
 use anyhow::{Context, Result, ensure};
+pub use audio::AudioSession;
 use bluevm_core::{LOG, Lease, verified_iso};
 use devices::Board;
 use machine::Machine;
@@ -61,6 +64,7 @@ pub enum Exit {
 pub fn run(
     lease: &mut Lease,
     network: &NetworkSession,
+    audio: &AudioSession,
     rx: &Receiver<Input>,
     display: &DisplayState,
     mut present: impl FnMut(&mut Vec<u8>),
@@ -82,7 +86,7 @@ pub fn run(
         (boot::live(&mut f)?, Some(f))
     };
     let disk = Arc::into_inner(disk).context("boot reader still holds the disk")?;
-    let pci = pci::Pci::new(disk, iso, network.adapter()?)?;
+    let pci = pci::Pci::new(disk, iso, network.adapter()?, audio.device()?)?;
     let serial = File::options()
         .create(true)
         .append(true)

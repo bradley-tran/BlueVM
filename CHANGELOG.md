@@ -1,5 +1,12 @@
 # Revision history of BlueVM
 
+## 0.6.0 -- 2026-12-20
+
+- Play guest audio through Windows WASAPI using a virtual `virtio-snd` PCI device (`1af4:1059`) supported out of the box by Debian 13.8.0 (`virtio_snd`).
+- Configure **Audio** on or off in **New VM** / **Settings** or with `create --audio` and `set --audio` while stopped. New VMs default to **On**; existing v0.1–v0.5 VMs stay **Off** until enabled.
+- Mute or unmute guest audio live from the console toolbar or with **Right Ctrl + M**. Audio continues playing when the console window is closed unless muted, and mute state persists across console close and reopen.
+- Automatically follow Windows default playback device changes, label sessions in Windows Volume Mixer, and fall back to silent real-time pacing when no host audio device is available. Playback-only (no microphone capture).
+
 ## 0.5.0 -- 2026-12-20
 
 - Save, list, restore and delete disk snapshots from the manager or with `bluevm snapshot`. Shut down the installed VM before changing snapshots.

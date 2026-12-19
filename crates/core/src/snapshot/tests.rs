@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    DISK, Network, Resolution,
+    AudioMode, DISK, Network, Resolution,
     control::{self, State},
 };
 
@@ -15,6 +15,7 @@ fn setup() -> Result<(tempfile::TempDir, Library, Uuid)> {
         cpus: 1,
         memory_mib: 2048,
         resolution: Resolution::Hd,
+        audio: AudioMode::Off,
         disk_gib: 16,
         iso: "unavailable.iso".into(),
         installed: true,
@@ -50,7 +51,13 @@ fn rollback_preserves_branches_and_settings() -> Result<()> {
     write(&lib, id, 2)?;
     let b = lib.create_snapshot(id, "B".into())?;
     write(&lib, id, 3)?;
-    lib.set_resources(id, Some(3), None, Some(Resolution::FullHd))?;
+    lib.set_resources(
+        id,
+        Some(3),
+        None,
+        Some(Resolution::FullHd),
+        Some(AudioMode::On),
+    )?;
     let keep = lib.restore_snapshot(id, a.id, true)?.unwrap();
     check(&lib, id, 1)?;
     write(&lib, id, 4)?;
@@ -58,7 +65,10 @@ fn rollback_preserves_branches_and_settings() -> Result<()> {
     assert_eq!(vm.snapshot("b")?.id, b.id);
     assert_eq!(vm.snapshot(&keep.id.to_string())?.id, keep.id);
     assert_eq!(vm.snapshots()[0].id, keep.id);
-    assert_eq!((vm.cpus, vm.resolution), (3, Resolution::FullHd));
+    assert_eq!(
+        (vm.cpus, vm.resolution, vm.audio),
+        (3, Resolution::FullHd, AudioMode::On)
+    );
     assert!(lib.restore_snapshot(id, b.id, false)?.is_none());
     check(&lib, id, 2)?;
     lib.delete_snapshot(id, b.id)?;

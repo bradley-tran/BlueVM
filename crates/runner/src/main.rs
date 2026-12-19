@@ -2,7 +2,7 @@
 mod console;
 use anyhow::{Context, Result, ensure};
 use bluevm_core::{
-    ERROR, Library, Resolution, Uuid,
+    AudioMode, ERROR, Library, Resolution, Uuid,
     control::{self, Action},
 };
 use bluevm_vmm::{DisplayState, Exit, Input};
@@ -44,6 +44,8 @@ fn preview(mode: Resolution, frame: &[u8]) -> Vec<u8> {
 
 struct Shared {
     resolution: Resolution,
+    audio: AudioMode,
+    muted: Arc<AtomicBool>,
     display: DisplayState,
     boot: AtomicU64,
     frame: Mutex<Option<Bytes>>,
@@ -95,6 +97,8 @@ fn run() -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let state = Arc::new(Shared {
         resolution: lease.vm.resolution,
+        audio: lease.vm.audio,
+        muted: Arc::new(AtomicBool::new(false)),
         display: DisplayState::default(),
         boot: 0.into(),
         frame: Mutex::new(None),
@@ -129,11 +133,13 @@ fn run() -> Result<()> {
         let _completion = Completion(worker.clone());
         let result = (|| {
             let network = bluevm_vmm::NetworkSession::new(&lease.vm)?;
+            let audio = bluevm_vmm::AudioSession::new(&lease.vm, worker.muted.clone());
             let (recycle, pool) = mpsc::sync_channel(3);
             loop {
                 let exit = bluevm_vmm::run(
                     &mut lease,
                     &network,
+                    &audio,
                     &rx,
                     &worker.display,
                     |frame| {

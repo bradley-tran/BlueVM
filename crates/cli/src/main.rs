@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use bluevm_core::{
-    DEFAULT_CPUS, ERROR, Forward, Library, MAX_CPUS, Network, NetworkMode, Resolution, Resources,
-    Vm,
+    AudioMode, DEFAULT_CPUS, ERROR, Forward, Library, MAX_CPUS, Network, NetworkMode, Resolution,
+    Resources, Vm,
     control::{self, Action},
     cpu_warning,
 };
@@ -43,6 +43,9 @@ enum Command {
         /// Guest desktop resolution (1280x720, 1600x900 or 1920x1080).
         #[arg(long, default_value_t = Resolution::default())]
         resolution: Resolution,
+        /// Enable or disable virtual audio playback.
+        #[arg(long, default_value = "on", value_name = "on|off")]
+        audio: AudioMode,
         /// Sparse disk capacity in GiB.
         #[arg(long, default_value_t = 32)]
         disk: u32,
@@ -53,11 +56,11 @@ enum Command {
         #[arg(long, value_name = "HOST:GUEST")]
         forward: Vec<Forward>,
     },
-    /// Change CPU count, RAM or display resolution on a stopped VM.
+    /// Change CPU count, RAM, display resolution or audio on a stopped VM.
     Set {
         name: String,
         /// Number of virtual CPUs (1–8).
-        #[arg(long, required_unless_present_any = ["memory","resolution"], value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
+        #[arg(long, required_unless_present_any = ["memory", "resolution", "audio"], value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
         cpus: Option<u32>,
         /// RAM in MiB.
         #[arg(long)]
@@ -65,6 +68,9 @@ enum Command {
         /// Guest desktop resolution (1280x720, 1600x900 or 1920x1080).
         #[arg(long)]
         resolution: Option<Resolution>,
+        /// Enable or disable virtual audio playback.
+        #[arg(long, value_name = "on|off")]
+        audio: Option<AudioMode>,
     },
     /// Change a stopped VM's network. Omitted forwarding rules are preserved.
     Network {
@@ -145,6 +151,7 @@ async fn show(lib: &Library, vm: &Vm, json: bool) {
         vm.iso.display()
     );
     println!("Display    {}", vm.resolution);
+    println!("Audio      {}", vm.audio);
     println!(
         "Snapshots  {} saved   (layer depth {})",
         vm.snapshots().len(),
@@ -184,6 +191,7 @@ async fn execute(args: Args) -> Result<()> {
             cpus,
             memory,
             resolution,
+            audio,
             disk,
             network,
             forward,
@@ -195,6 +203,7 @@ async fn execute(args: Args) -> Result<()> {
                     cpus,
                     memory_mib: memory,
                     resolution,
+                    audio,
                 },
                 disk,
                 Network {
@@ -209,8 +218,9 @@ async fn execute(args: Args) -> Result<()> {
             cpus,
             memory,
             resolution,
+            audio,
         } => {
-            let vm = lib.set_resources(lib.find(&name)?.id, cpus, memory, resolution)?;
+            let vm = lib.set_resources(lib.find(&name)?.id, cpus, memory, resolution, audio)?;
             show(&lib, &vm, json).await
         }
         Command::Network {
@@ -374,8 +384,37 @@ mod tests {
         };
         assert!(matches!(
             parse(&["create", "vm", "--iso", "x"]).unwrap().command,
-            Command::Create { cpus: 2, .. }
+            Command::Create {
+                cpus: 2,
+                audio: AudioMode::On,
+                ..
+            }
         ));
+        assert!(matches!(
+            parse(&["create", "vm", "--iso", "x", "--audio", "off"])
+                .unwrap()
+                .command,
+            Command::Create {
+                audio: AudioMode::Off,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["set", "vm", "--audio", "on"]).unwrap().command,
+            Command::Set {
+                audio: Some(AudioMode::On),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["set", "vm", "--audio", "off"]).unwrap().command,
+            Command::Set {
+                audio: Some(AudioMode::Off),
+                ..
+            }
+        ));
+        assert!(parse(&["set", "vm", "--audio", "alsa"]).is_err());
+        assert!(parse(&["create", "vm", "--iso", "x", "--audio", "alsa"]).is_err());
         assert!(matches!(
             parse(&["create", "vm", "--iso", "x", "--cpus", "8"])
                 .unwrap()

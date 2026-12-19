@@ -39,6 +39,7 @@ enum Msg {
     Size(Size),
     Fullscreen,
     MouseMode,
+    ToggleMute,
 }
 
 // Iced supplies both the client size and mouse position in logical pixels,
@@ -323,6 +324,9 @@ impl Console {
             if code == Code::KeyF && down && !repeat {
                 return self.update(Msg::Fullscreen);
             }
+            if code == Code::KeyM && down && !repeat && self.shared.audio == AudioMode::On {
+                return self.update(Msg::ToggleMute);
+            }
         } else if self.focused
             && let Some(scan) = keys::scan(code)
         {
@@ -342,6 +346,12 @@ impl Console {
                 self.release();
                 self.manual = !self.manual;
                 self.sync_mode();
+            }
+            Msg::ToggleMute => {
+                if self.shared.audio == AudioMode::On {
+                    let muted = !self.shared.muted.fetch_xor(true, Ordering::AcqRel);
+                    tracing::debug!(muted, "console audio mute toggled");
+                }
             }
             Msg::Fullscreen => {
                 if let Some(id) = self.id {
@@ -467,34 +477,47 @@ impl Console {
         } else {
             "Auto · PS/2"
         };
-        let toolbar = container(
-            row![
-                text(self.shared.resolution.to_string()).size(14),
-                button(text(mode).size(14))
-                    .style(button::secondary)
-                    .on_press(Msg::MouseMode),
-                text(status).size(13),
-                space().width(Fill),
-                button(
-                    text(if self.fullscreen {
-                        "Exit fullscreen"
-                    } else {
-                        "Fullscreen   RCtrl + F"
-                    })
-                    .size(14)
-                )
+        let mut controls = row![
+            text(self.shared.resolution.to_string()).size(14),
+            button(text(mode).size(14))
                 .style(button::secondary)
-                .on_press(Msg::Fullscreen),
-            ]
-            .spacing(12)
-            .align_y(iced::Alignment::Center),
-        )
-        .padding([0, 12])
-        .center_y(TOOLBAR)
-        .width(Fill)
-        .style(|theme: &Theme| {
-            container::background(theme.extended_palette().background.weak.color)
-        });
+                .on_press(Msg::MouseMode),
+            text(status).size(13),
+            space().width(Fill),
+        ]
+        .spacing(12)
+        .align_y(iced::Alignment::Center);
+        if self.shared.audio == AudioMode::On {
+            let label = if self.shared.muted.load(Ordering::Acquire) {
+                "Unmute"
+            } else {
+                "Mute"
+            };
+            controls = controls.push(
+                button(text(label).size(14))
+                    .style(button::secondary)
+                    .on_press(Msg::ToggleMute),
+            );
+        }
+        controls = controls.push(
+            button(
+                text(if self.fullscreen {
+                    "Exit fullscreen"
+                } else {
+                    "Fullscreen   RCtrl + F"
+                })
+                .size(14),
+            )
+            .style(button::secondary)
+            .on_press(Msg::Fullscreen),
+        );
+        let toolbar = container(controls)
+            .padding([0, 12])
+            .center_y(TOOLBAR)
+            .width(Fill)
+            .style(|theme: &Theme| {
+                container::background(theme.extended_palette().background.weak.color)
+            });
         if !self.fullscreen {
             column![toolbar, area].into()
         } else if self.reveal {
@@ -509,9 +532,14 @@ impl Console {
 mod tests {
     use super::*;
     fn console() -> (Console, mpsc::Receiver<Input>) {
+        console_with_audio(AudioMode::On)
+    }
+    fn console_with_audio(audio: AudioMode) -> (Console, mpsc::Receiver<Input>) {
         let (tx, rx) = mpsc::channel();
         let state = Arc::new(Shared {
             resolution: Resolution::HdPlus,
+            audio,
+            muted: Arc::new(AtomicBool::new(false)),
             display: DisplayState::default(),
             boot: 0.into(),
             frame: Mutex::new(None),
@@ -551,14 +579,49 @@ mod tests {
         assert!(ui.manual && !ui.seamless);
         click(&mut ui, "Captured");
         assert!(!ui.manual && ui.seamless);
+        click(&mut ui, "Mute");
+        assert!(ui.shared.muted.load(Ordering::Acquire));
+        click(&mut ui, "Unmute");
+        assert!(!ui.shared.muted.load(Ordering::Acquire));
         click(&mut ui, "Fullscreen   RCtrl + F");
         assert!(ui.fullscreen);
         ui.size = Size::new(1536., 864.);
         ui.moved(Point::new(10., 0.));
         ui.edge = Some(Instant::now() - Duration::from_secs(1));
         drop(ui.tick());
+        click(&mut ui, "Mute");
+        assert!(ui.shared.muted.load(Ordering::Acquire));
         click(&mut ui, "Exit fullscreen");
         assert!(!ui.fullscreen);
+    }
+    #[test]
+    fn mute_shortcut_persists_and_hidden_when_audio_off() {
+        let (mut ui, _) = console();
+        drop(ui.shortcut(Code::ControlRight, true, false));
+        drop(ui.shortcut(Code::KeyM, true, false));
+        assert!(ui.shared.muted.load(Ordering::Acquire));
+        drop(ui.shortcut(Code::KeyM, true, true));
+        assert!(ui.shared.muted.load(Ordering::Acquire));
+        drop(ui.shortcut(Code::ControlRight, false, false));
+        drop(ui.update(Msg::Event(Event::Window(window::Event::Closed))));
+        assert!(ui.shared.muted.load(Ordering::Acquire));
+        drop(ui.open());
+        assert!(ui.shared.muted.load(Ordering::Acquire));
+
+        let (mut offline, _) = console_with_audio(AudioMode::Off);
+        drop(offline.shortcut(Code::ControlRight, true, false));
+        drop(offline.shortcut(Code::KeyM, true, false));
+        assert!(!offline.shared.muted.load(Ordering::Acquire));
+        let mut simulator = iced_test::Simulator::with_size(
+            iced::Settings {
+                default_font: iced::Font::with_name("Segoe UI"),
+                ..Default::default()
+            },
+            offline.size,
+            offline.view(offline.id.unwrap()),
+        );
+        assert!(simulator.find("Mute").is_err());
+        assert!(simulator.find("Unmute").is_err());
     }
 
     #[test]
