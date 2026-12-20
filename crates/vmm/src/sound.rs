@@ -1,11 +1,15 @@
-//! Modern virtio-snd playback device. All PCI capabilities use port I/O so
-//! device accesses follow the same CPU 0 serialization as the rest of the bus.
+//! Modern virtio-snd playback device (`1af4:1059`) with MSI-X and level INTx fallback.
 //! Exposes one playback PCM stream and zero capture streams.
-use crate::{machine::Ram, pci::extract};
+use crate::{
+    ioapic::InterruptSink,
+    machine::Ram,
+    pci::extract,
+    virtio::{DeviceSpec, NO_VECTOR, PciCore, PciStep},
+};
 use anyhow::{Result, bail, ensure};
 use std::collections::VecDeque;
 
-pub const IRQ: u8 = 6;
+pub const SLOT: u8 = 5;
 
 const VERSION_1: u64 = 1 << 32;
 const FEATURES_OK: u8 = 8;
@@ -23,6 +27,7 @@ const NOTIFY: usize = 56;
 const ISR: usize = 64;
 const DEVICE: usize = 68;
 const DEVICE_LEN: usize = 16;
+#[cfg(test)]
 const PCI_CFG: usize = 0x84;
 
 const R_PCM_INFO: u32 = 0x0100;
@@ -484,7 +489,7 @@ impl Transport {
         S_OK
     }
 
-    fn flush_tx(&mut self, ram: &Ram) -> Result<()> {
+    fn flush_tx(&mut self, pci: &mut PciCore, ram: &Ram, sink: &dyn InterruptSink) -> Result<()> {
         if self.pending_tx.is_empty() {
             return Ok(());
         }
@@ -496,13 +501,18 @@ impl Transport {
             q.complete(ram, pending.head, written)?;
         }
         if q.publish(ram)? {
-            self.isr |= 1;
+            pci.signal_queue(TXQ, &mut self.isr, sink);
         }
         self.tx_avail_cursor = q.last;
         Ok(())
     }
 
-    fn handle_control(&mut self, ram: &Ram) -> Result<()> {
+    fn handle_control(
+        &mut self,
+        pci: &mut PciCore,
+        ram: &Ram,
+        sink: &dyn InterruptSink,
+    ) -> Result<()> {
         let count = self.queues[CONTROLQ].available(ram)?;
         if count == 0 {
             return Ok(());
@@ -594,7 +604,7 @@ impl Transport {
                         self.backend.send(AudioCmd::Release {
                             generation: self.generation,
                         });
-                        self.flush_tx(ram)?;
+                        self.flush_tx(pci, ram, sink)?;
                         self.stream_state = StreamState::Idle;
                         S_OK
                     };
@@ -611,12 +621,12 @@ impl Transport {
             q.complete(ram, head, written)?;
         }
         if q.last != start && q.publish(ram)? {
-            self.isr |= 1;
+            pci.signal_queue(CONTROLQ, &mut self.isr, sink);
         }
         Ok(())
     }
 
-    fn handle_tx(&mut self, ram: &Ram) -> Result<()> {
+    fn handle_tx(&mut self, pci: &mut PciCore, ram: &Ram, sink: &dyn InterruptSink) -> Result<()> {
         let avail_idx = ram.load_index(self.queues[TXQ].avail + 2)?;
         let pending_in_ring = avail_idx.wrapping_sub(self.queues[TXQ].last);
         ensure!(
@@ -670,7 +680,7 @@ impl Transport {
                 q.complete(ram, head, written)?;
             }
             if q.last != start && q.publish(ram)? {
-                self.isr |= 1;
+                pci.signal_queue(TXQ, &mut self.isr, sink);
             }
         }
         for (head, status_segs, pcm) in posted {
@@ -690,7 +700,7 @@ impl Transport {
         Ok(())
     }
 
-    fn handle_rx(&mut self, ram: &Ram) -> Result<()> {
+    fn handle_rx(&mut self, pci: &mut PciCore, ram: &Ram, sink: &dyn InterruptSink) -> Result<()> {
         let count = self.queues[RXQ].available(ram)?;
         if count == 0 {
             return Ok(());
@@ -710,12 +720,17 @@ impl Transport {
             q.complete(ram, head, written)?;
         }
         if q.last != start && q.publish(ram)? {
-            self.isr |= 1;
+            pci.signal_queue(RXQ, &mut self.isr, sink);
         }
         Ok(())
     }
 
-    fn poll_completions(&mut self, ram: &Ram) -> Result<()> {
+    fn poll_completions(
+        &mut self,
+        pci: &mut PciCore,
+        ram: &Ram,
+        sink: &dyn InterruptSink,
+    ) -> Result<()> {
         if !self.enabled() {
             while self.backend.try_recv().is_some() {}
             return Ok(());
@@ -742,25 +757,39 @@ impl Transport {
             q.complete(ram, pending.head, written)?;
         }
         if q.last != start && q.publish(ram)? {
-            self.isr |= 1;
+            pci.signal_queue(TXQ, &mut self.isr, sink);
         }
         Ok(())
     }
 
-    fn process(&mut self, ram: &Ram, index: usize) -> Result<()> {
+    fn process(
+        &mut self,
+        pci: &mut PciCore,
+        ram: &Ram,
+        index: usize,
+        sink: &dyn InterruptSink,
+    ) -> Result<()> {
         if !self.enabled() || index >= NUM_QUEUES {
             return Ok(());
         }
         match index {
-            CONTROLQ => self.handle_control(ram),
+            CONTROLQ => self.handle_control(pci, ram, sink),
             EVENTQ => Ok(()),
-            TXQ => self.handle_tx(ram),
-            RXQ => self.handle_rx(ram),
+            TXQ => self.handle_tx(pci, ram, sink),
+            RXQ => self.handle_rx(pci, ram, sink),
             _ => Ok(()),
         }
     }
 
-    fn access(&mut self, ram: &Ram, off: usize, width: u8, write: Option<u32>) -> Result<u32> {
+    fn access(
+        &mut self,
+        pci: &mut PciCore,
+        ram: &Ram,
+        off: usize,
+        width: u8,
+        write: Option<u32>,
+        sink: &dyn InterruptSink,
+    ) -> Result<u32> {
         if off >= DEVICE {
             return Ok(extract(&self.device_config(), off - DEVICE, width));
         }
@@ -773,7 +802,13 @@ impl Transport {
                     self.features =
                         (self.features & !(0xffff_ffffu64 << shift)) | (u64::from(v) << shift);
                 }
-                (20, 1) if v == 0 => self.reset(),
+                (16, 2) => {
+                    pci.set_config_vector(v as u16);
+                }
+                (20, 1) if v == 0 => {
+                    self.reset();
+                    pci.reset_vectors();
+                }
                 (20, 1) => {
                     self.status = v as u8 | (self.status & NEEDS_RESET);
                     if self.features != VERSION_1 {
@@ -781,7 +816,10 @@ impl Transport {
                     }
                 }
                 (22, 2) => self.selected = v as u16,
-                (NOTIFY..ISR, 2) => self.process(ram, v as usize)?,
+                (26, 2) if usize::from(self.selected) < NUM_QUEUES => {
+                    pci.set_queue_vector(usize::from(self.selected), v as u16);
+                }
+                (NOTIFY..ISR, 2) => self.process(pci, ram, v as usize, sink)?,
                 _ => {
                     if let Some(q) = self.queues.get_mut(usize::from(self.selected))
                         && !q.enabled
@@ -818,11 +856,16 @@ impl Transport {
             4 => u32::from(self.feature_select == 1),
             8 => self.driver_select,
             12 if self.driver_select < 2 => (self.features >> (32 * self.driver_select)) as u32,
-            16 | 26 => 0xffff, // no MSI-X
+            16 => u32::from(pci.config_vector),
             18 => NUM_QUEUES as u32,
             20 => self.status.into(),
             22 => self.selected.into(),
             24 => q.map_or(0, |q| q.size.into()),
+            26 => pci
+                .queue_vectors
+                .get(usize::from(self.selected))
+                .copied()
+                .map_or(u32::from(NO_VECTOR), u32::from),
             28 => q.map_or(0, |q| q.enabled.into()),
             30 => self.selected.into(),
             32 | 36 | 40 | 44 | 48 | 52 => q.map_or(0, |q| {
@@ -840,48 +883,46 @@ impl Transport {
 }
 
 pub struct Sound {
-    config: [u8; 256],
-    probing: bool,
+    pci: PciCore,
     state: Transport,
 }
 
 impl Sound {
     pub(crate) fn new(backend: Box<dyn AudioBackend>) -> Self {
-        let mut c = [0u8; 256];
-        c[..4].copy_from_slice(&0x1059_1af4u32.to_le_bytes());
-        c[4] = 5; // I/O space + bus master
-        c[6] = 0x10; // capabilities list
-        c[8] = 1; // revision
-        c[10] = 1; // multimedia audio controller
-        c[11] = 4;
-        c[16..20].copy_from_slice(&0x1401u32.to_le_bytes());
-        c[44..48].copy_from_slice(&0x0019_1af4u32.to_le_bytes());
-        c[52] = 0x40;
-        c[60] = IRQ;
-        c[61] = 1;
-        for (pos, next, kind, offset, len) in [
-            (0x40, 0x50, 1, 0, 56),
-            (0x50, 0x64, 2, NOTIFY, 8),
-            (0x64, 0x74, 3, ISR, 1),
-            (0x74, PCI_CFG as u8, 4, DEVICE, DEVICE_LEN as u8),
-            (PCI_CFG, 0, 5, 0, 0),
-        ] {
-            let size = if kind == 2 || kind == 5 { 20 } else { 16 };
-            c[pos..pos + 4].copy_from_slice(&[9, next, size, kind]);
-            c[pos + 8] = offset as u8;
-            c[pos + 12] = len;
-        }
-        c[0x60] = 2; // queue_notify_off multiplier
+        let pci = PciCore::new(DeviceSpec {
+            slot: SLOT,
+            device_id: 0x1059,
+            subsystem_id: 0x0019,
+            class: 4,
+            subclass: 1,
+            notify_off: NOTIFY,
+            notify_len: 8,
+            isr_off: ISR,
+            device_off: DEVICE,
+            device_len: DEVICE_LEN as u8,
+            num_queues: NUM_QUEUES,
+            num_vectors: 1 + NUM_QUEUES,
+        });
         Self {
-            config: c,
-            probing: false,
+            pci,
             state: Transport::new(backend),
         }
     }
 
+    pub fn intx_asserted(&self) -> bool {
+        self.pci.intx_asserted(self.state.isr)
+    }
+
     pub fn offset(&self, port: u16) -> Option<usize> {
-        (self.config[4] & 1 != 0 && self.config[17] >= 0x10 && (port >> 8) as u8 == self.config[17])
-            .then_some(usize::from(port & 255))
+        self.pci.bar0_offset(port)
+    }
+
+    pub fn bar1_offset(&self, gpa: u64, len: usize) -> Option<u64> {
+        self.pci.bar1_offset(gpa, len)
+    }
+
+    pub fn mmio(&mut self, offset: u64, data: &mut [u8], write: bool, sink: &dyn InterruptSink) {
+        self.pci.mmio(offset, data, write, sink);
     }
 
     pub fn pci(
@@ -890,68 +931,33 @@ impl Sound {
         off: usize,
         width: u8,
         write: Option<u32>,
-    ) -> (u32, Option<u8>) {
-        if off >= PCI_CFG + 16 && off + width as usize <= PCI_CFG + 20 {
-            let bar = self.config[PCI_CFG + 4];
-            let offset = extract(&self.config, PCI_CFG + 8, 4) as usize;
-            let len = extract(&self.config, PCI_CFG + 12, 4) as usize;
-            if bar != 0
-                || !matches!(len, 1 | 2 | 4)
-                || !offset.is_multiple_of(len)
-                || offset + len > DEVICE + DEVICE_LEN
-            {
-                return (u32::MAX, None);
-            }
-            if let Some(v) = write {
-                self.config[off..off + width as usize]
-                    .copy_from_slice(&v.to_le_bytes()[..width as usize]);
-            }
-            let data = write.map(|_| extract(&self.config, PCI_CFG + 16, len as u8));
-            let (value, irq) = self.io(ram, offset, len as u8, data);
-            if write.is_none() {
-                self.config[PCI_CFG + 16..PCI_CFG + 20].copy_from_slice(&value.to_le_bytes());
-            }
-            return (extract(&self.config, off, width), irq);
-        }
-        if let Some(v) = write {
-            match off {
-                4 => self.config[4] = v as u8 & 5,
-                16 if width == 4 => {
-                    self.probing = v & !3 == 0xffff_fffc;
-                    if !self.probing {
-                        self.config[17] = (v >> 8) as u8;
-                    }
-                }
-                _ if (off == PCI_CFG + 4 && width == 1)
-                    || (off >= PCI_CFG + 8 && off + width as usize <= PCI_CFG + 16) =>
-                {
-                    self.config[off..off + width as usize]
-                        .copy_from_slice(&v.to_le_bytes()[..width as usize]);
-                }
-                _ => (),
+        sink: &dyn InterruptSink,
+    ) -> u32 {
+        match self.pci.pci_begin(off, width, write, sink) {
+            PciStep::Done(v) => v,
+            PciStep::Bar0 { offset, len, data } => {
+                let value = self.io(ram, offset, len, data, sink);
+                self.pci.pci_finish(off, width, write.is_some(), value)
             }
         }
-        if off == 16 && self.probing {
-            return (0xffff_ff01, None);
-        }
-        (extract(&self.config, off, width), None)
     }
 
-    fn finish(&mut self, old: u8, result: Result<u32>) -> (u32, Option<u8>) {
-        let value = result.unwrap_or_else(|error| {
+    fn finish(&mut self, result: Result<u32>, sink: &dyn InterruptSink) -> u32 {
+        result.unwrap_or_else(|error| {
             tracing::warn!(%error, "disabling invalid sound queue");
             self.state.status |= NEEDS_RESET;
-            self.state.isr |= 2;
             self.state.pending_tx.clear();
+            self.pci.signal_config(&mut self.state.isr, sink);
             0
-        });
-        (value, (old == 0 && self.state.isr != 0).then_some(IRQ))
+        })
     }
 
-    pub fn poll(&mut self, ram: &Ram) -> Option<u8> {
-        let old = self.state.isr;
-        let result = self.state.poll_completions(ram).map(|_| 0);
-        self.finish(old, result).1
+    pub fn poll(&mut self, ram: &Ram, sink: &dyn InterruptSink) {
+        let result = self
+            .state
+            .poll_completions(&mut self.pci, ram, sink)
+            .map(|_| 0);
+        let _ = self.finish(result, sink);
     }
 
     pub fn io(
@@ -960,10 +966,12 @@ impl Sound {
         off: usize,
         width: u8,
         write: Option<u32>,
-    ) -> (u32, Option<u8>) {
-        let old = self.state.isr;
-        let result = self.state.access(ram, off, width, write);
-        self.finish(old, result)
+        sink: &dyn InterruptSink,
+    ) -> u32 {
+        let result = self
+            .state
+            .access(&mut self.pci, ram, off, width, write, sink);
+        self.finish(result, sink)
     }
 }
 
@@ -997,10 +1005,11 @@ mod tests {
     }
 
     fn setup(ram: &Ram) -> (Sound, Arc<Mutex<MockState>>) {
+        let sink = crate::ioapic::TestSink::new();
         let state = Arc::new(Mutex::new(MockState::default()));
         let mut dev = Sound::new(Box::new(MockBackend(state.clone())));
         for (off, width, v) in [(20, 1, 3), (8, 4, 1), (12, 4, 1), (20, 1, 11)] {
-            dev.io(ram, off, width, Some(v));
+            dev.io(ram, off, width, Some(v), &sink);
         }
         for index in 0..NUM_QUEUES {
             let base = queue_base(index);
@@ -1012,10 +1021,10 @@ mod tests {
                 (48, 4, (base + 0x2000) as u32),
                 (28, 2, 1),
             ] {
-                dev.io(ram, off, width, Some(v));
+                dev.io(ram, off, width, Some(v), &sink);
             }
         }
-        dev.io(ram, 20, 1, Some(15));
+        dev.io(ram, 20, 1, Some(15), &sink);
         (dev, state)
     }
 
@@ -1036,6 +1045,7 @@ mod tests {
     }
 
     fn control_cmd(ram: &Ram, dev: &mut Sound, idx: u16, req: &[u8], resp_len: u32) -> Vec<u8> {
+        let sink = crate::ioapic::TestSink::new();
         let req_addr = 0x50000;
         let resp_addr = 0x51000;
         ram.put(req_addr, req).unwrap();
@@ -1043,7 +1053,7 @@ mod tests {
         put_desc(ram, CONTROLQ, 0, req_addr, req.len() as u32, 1, 1);
         put_desc(ram, CONTROLQ, 1, resp_addr, resp_len, 2, 0);
         post_avail(ram, CONTROLQ, idx, 0);
-        dev.io(ram, NOTIFY, 2, Some(CONTROLQ as u32));
+        dev.io(ram, NOTIFY, 2, Some(CONTROLQ as u32), &sink);
         let mut resp = vec![0u8; resp_len as usize];
         ram.get(resp_addr, &mut resp).unwrap();
         resp
@@ -1052,31 +1062,33 @@ mod tests {
     #[test]
     fn pci_capabilities_and_info_queries() -> Result<()> {
         let ram = Ram::new(8 << 20)?;
+        let sink = crate::ioapic::TestSink::new();
         let (mut dev, _) = setup(&ram);
-        assert_eq!(dev.pci(&ram, 0, 4, None).0, 0x1059_1af4);
-        assert_eq!(dev.pci(&ram, 10, 2, None).0, 0x0401);
-        dev.pci(&ram, 16, 4, Some(u32::MAX));
-        assert_eq!(dev.pci(&ram, 16, 4, None).0, 0xffff_ff01);
-        dev.pci(&ram, 16, 4, Some(0x1501));
+        assert_eq!(dev.pci(&ram, 0, 4, None, &sink), 0x1059_1af4);
+        assert_eq!(dev.pci(&ram, 10, 2, None, &sink), 0x0401);
+        dev.pci(&ram, 16, 4, Some(u32::MAX), &sink);
+        assert_eq!(dev.pci(&ram, 16, 4, None, &sink), 0xffff_ff01);
+        dev.pci(&ram, 16, 4, Some(0x1501), &sink);
         assert_eq!(dev.offset(0x1400), None);
         assert_eq!(dev.offset(0x15ff), Some(255));
-        let mut cap = dev.pci(&ram, 52, 1, None).0 as usize;
+        let mut cap = dev.pci(&ram, 52, 1, None, &sink) as usize;
         for kind in 1..=5 {
-            assert_eq!(dev.pci(&ram, cap, 1, None).0, 9);
-            assert_eq!(dev.pci(&ram, cap + 3, 1, None).0, kind);
-            cap = dev.pci(&ram, cap + 1, 1, None).0 as usize;
+            assert_eq!(dev.pci(&ram, cap, 1, None, &sink), 9);
+            assert_eq!(dev.pci(&ram, cap + 3, 1, None, &sink), kind);
+            cap = dev.pci(&ram, cap + 1, 1, None, &sink) as usize;
         }
-        assert_eq!(cap, 0);
+        assert_eq!(dev.pci(&ram, cap, 1, None, &sink), 0x11);
+        assert_eq!(dev.pci(&ram, cap + 1, 1, None, &sink), 0);
         // Indirect PCI_CFG read of device config (jacks=0, streams=1, chmaps=2, controls=0).
-        dev.pci(&ram, PCI_CFG + 12, 4, Some(4));
+        dev.pci(&ram, PCI_CFG + 12, 4, Some(4), &sink);
         for (off, expected) in [
             (DEVICE, 0),
             (DEVICE + 4, 1),
             (DEVICE + 8, 2),
             (DEVICE + 12, 0),
         ] {
-            dev.pci(&ram, PCI_CFG + 8, 4, Some(off as u32));
-            assert_eq!(dev.pci(&ram, PCI_CFG + 16, 4, None).0, expected);
+            dev.pci(&ram, PCI_CFG + 8, 4, Some(off as u32), &sink);
+            assert_eq!(dev.pci(&ram, PCI_CFG + 16, 4, None, &sink), expected);
         }
 
         // PCM_INFO query
@@ -1162,7 +1174,8 @@ mod tests {
             put_desc(&ram, TXQ, d0 + 3, base + 36, 4, 2, 0);
             post_avail(&ram, TXQ, i, d0);
         }
-        dev.io(&ram, NOTIFY + TXQ * 2, 2, Some(TXQ as u32));
+        let sink = crate::ioapic::TestSink::new();
+        dev.io(&ram, NOTIFY + TXQ * 2, 2, Some(TXQ as u32), &sink);
         assert_eq!(ram.load_index(queue_base(TXQ) + 0x2002)?, 0);
 
         // START
@@ -1175,7 +1188,7 @@ mod tests {
             S_OK
         );
         // Clear pending ISR from control responses.
-        let _ = dev.io(&ram, ISR, 1, None);
+        let _ = dev.io(&ram, ISR, 1, None, &sink);
 
         // Complete first txq buffer via backend.
         mock.lock().unwrap().done.push_back(AudioDone {
@@ -1183,7 +1196,8 @@ mod tests {
             seq: 0,
             latency_bytes: 512,
         });
-        assert_eq!(dev.poll(&ram), Some(IRQ));
+        dev.poll(&ram, &sink);
+        assert!(dev.intx_asserted());
         assert_eq!(ram.load_index(queue_base(TXQ) + 0x2002)?, 1);
         let s0 = ram.read::<8>(0x60020)?;
         assert_eq!(Transport::u32_at(&s0, 0), S_OK);
@@ -1217,26 +1231,29 @@ mod tests {
             seq: 1,
             latency_bytes: 999,
         });
-        let _ = dev.io(&ram, ISR, 1, None);
-        assert_eq!(dev.poll(&ram), None);
+        let _ = dev.io(&ram, ISR, 1, None, &sink);
+        dev.poll(&ram, &sink);
+        assert!(!dev.intx_asserted());
         Ok(())
     }
 
     #[test]
     fn malformed_descriptor_requests_reset() -> Result<()> {
         let ram = Ram::new(8 << 20)?;
+        let sink = crate::ioapic::TestSink::new();
         let (mut dev, _) = setup(&ram);
         // Writable descriptor before readable descriptor triggers NEEDS_RESET.
         put_desc(&ram, CONTROLQ, 0, 0x50000, 4, 3, 1);
         put_desc(&ram, CONTROLQ, 1, 0x50010, 4, 0, 0);
         post_avail(&ram, CONTROLQ, 0, 0);
-        assert_eq!(dev.io(&ram, NOTIFY, 2, Some(CONTROLQ as u32)).1, Some(IRQ));
-        assert_eq!(dev.io(&ram, ISR, 1, None).0, 2);
+        dev.io(&ram, NOTIFY, 2, Some(CONTROLQ as u32), &sink);
+        assert!(dev.intx_asserted());
+        assert_eq!(dev.io(&ram, ISR, 1, None, &sink), 2);
         assert_ne!(dev.state.status & NEEDS_RESET, 0);
         // Reset clears status and rings.
-        dev.io(&ram, 20, 1, Some(0));
-        assert_eq!(dev.io(&ram, 20, 1, None).0, 0);
-        assert_eq!(dev.io(&ram, 28, 2, None).0, 0);
+        dev.io(&ram, 20, 1, Some(0), &sink);
+        assert_eq!(dev.io(&ram, 20, 1, None, &sink), 0);
+        assert_eq!(dev.io(&ram, 28, 2, None, &sink), 0);
         Ok(())
     }
 }

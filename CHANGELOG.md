@@ -1,5 +1,12 @@
 # Revision history of BlueVM
 
+## 0.11.0 -- 2026-12-21
+
+- Replace the legacy 8259A PIC-only interrupt path with an emulated 24-pin Intel `82093AA` **I/O APIC** (`0xfec0_0000`), ACPI `MADT` + `DSDT` `_PRT` PCI interrupt routing (GSIs 16–23), and **MSI-X** on all Virtio PCI devices, lifting the 16-IRQ ceiling and distributing device interrupts across all vCPUs.
+- Unify 1–8 vCPU VMs on WHP **Local APIC** (`xAPIC`) + I/O APIC + MSI-X, removing the 1-vCPU `noapic nolapic` special case and letting all vCPUs handle shared I/O and MMIO directly without forwarding exits through CPU 0.
+- Upgrade `virtio-blk` to modern Virtio 1.0 (`1af4:1042`) with **multi-queue** support (one queue and MSI-X vector per vCPU on the system disk, offloaded to a `bluevm-blk` worker thread) and upgrade `virtio-net` to modern Virtio 1.0 (`1af4:1041`) with split RX/TX MSI-X vectors.
+- Add **`virtio-rng`** (`1af4:1044`) in PCI slot 9 backed by Windows `BCryptGenRandom`, providing host entropy via `/dev/hwrng` and verifying PCI interrupt routing beyond 8 devices.
+
 ## 0.10.0 -- 2026-12-20
 
 - Add host–guest **Shared clipboard** over a modern `virtio-console` (`virtio-serial`) PCI device (`1af4:1043`) exposing `com.redhat.spice.0` with the standard SPICE VDAgent (`qemu-vdagent`) clipboard protocol. Ubuntu Desktop 26.04.1 LTS works out of the box via pre-installed `spice-vdagent`; Debian 13.8.0 Xfce works after `sudo apt install spice-vdagent`.

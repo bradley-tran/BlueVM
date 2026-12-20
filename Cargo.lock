@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-cli"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "bluevm-core",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-core"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "futures-executor",
@@ -288,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-gui"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "bluevm-core",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-runner"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "bluevm-core",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-vmm"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "async-channel",

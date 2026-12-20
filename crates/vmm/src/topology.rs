@@ -19,7 +19,12 @@ fn topology(cpus: u32, id: u32, function: u32, index: u32, mut regs: [u32; 4]) -
         1 => {
             regs[1] = (regs[1] & 0xffff) | (cpus << 16) | (id << 24);
             regs[2] &= !(1 << 21); // xAPIC only
-            regs[3] |= (1 << 9) | (1 << 28); // local APIC, multiple logical CPUs
+            regs[3] |= 1 << 9; // local APIC always present
+            if cpus > 1 {
+                regs[3] |= 1 << 28; // multiple logical CPUs
+            } else {
+                regs[3] &= !(1 << 28);
+            }
         }
         4 | 0x8000001d if regs[0] & 31 != 0 => {
             let shared = if (regs[0] >> 5) & 7 == 3 { cpus } else { 1 };
@@ -73,7 +78,7 @@ mod tests {
 
     #[test]
     fn one_package_without_smt() {
-        for n in 2..=bluevm_core::MAX_CPUS {
+        for n in 1..=bluevm_core::MAX_CPUS {
             for id in 0..n {
                 let query = |f, i| topology(n, id, f, i, [0; 4]);
                 let [_, b, c, d] = query(1, 0);
@@ -81,7 +86,7 @@ mod tests {
                 assert_eq!((b >> 16) & 255, n);
                 assert_eq!(c & (1 << 21), 0);
                 assert_ne!(d & (1 << 9), 0);
-                assert_ne!(d & (1 << 28), 0);
+                assert_eq!(d & (1 << 28) != 0, n > 1);
                 let shift = n.next_power_of_two().ilog2();
                 for leaf in [0xb, 0x1f] {
                     assert_eq!(query(leaf, 0), [0, 1, 0x100, id]);
@@ -111,5 +116,6 @@ mod tests {
         assert_eq!(topology(4, 2, 7, 0, data), data);
         let v = topology(4, 2, 1, 0, [u32::MAX; 4]);
         assert_eq!(v, [u32::MAX, 0x0204ffff, !(1 << 21), u32::MAX]);
+        assert_eq!(topology(1, 0, 1, 0, [u32::MAX; 4])[3], !(1 << 28));
     }
 }

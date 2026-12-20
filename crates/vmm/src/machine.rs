@@ -60,20 +60,18 @@ fn partition(cpus: u32) -> Result<Partition> {
     );
     let mut config = PartitionConfig::new().context("create WHP partition")?;
     config.set_property(PartitionProperty::ProcessorCount(cpus))?;
-    if cpus > 1 {
-        ensure!(
-            whp::capabilities::features()?.0 & WHV_CAPABILITY_FEATURES::LocalApicEmulation.0 != 0,
-            "WHP does not support local APIC emulation"
-        );
-        config.set_property(PartitionProperty::LocalApicEmulationMode(
-            WHvX64LocalApicEmulationModeXApic,
-        ))?;
-        config.set_property(PartitionProperty::ExtendedVmExits(
-            WHV_EXTENDED_VM_EXITS::X64CpuidExit,
-        ))?;
-        let leaves = crate::topology::leaves(whp::capabilities::processor_vendor()?);
-        config.set_property(PartitionProperty::CpuidExitList(leaves))?;
-    }
+    ensure!(
+        whp::capabilities::features()?.0 & WHV_CAPABILITY_FEATURES::LocalApicEmulation.0 != 0,
+        "WHP does not support local APIC emulation"
+    );
+    config.set_property(PartitionProperty::LocalApicEmulationMode(
+        WHvX64LocalApicEmulationModeXApic,
+    ))?;
+    config.set_property(PartitionProperty::ExtendedVmExits(
+        WHV_EXTENDED_VM_EXITS::X64CpuidExit,
+    ))?;
+    let leaves = crate::topology::leaves(whp::capabilities::processor_vendor()?);
+    config.set_property(PartitionProperty::CpuidExitList(leaves))?;
     let p = config.create().context("set up WHP partition")?;
     for i in 0..cpus {
         p.create_vp(i)
@@ -84,13 +82,18 @@ fn partition(cpus: u32) -> Result<Partition> {
 }
 
 /// Guest addresses are always translated and range checked before copying.
-/// Only the boot processor's thread accesses these mappings from Rust.
-/// Other processors may be running guest code concurrently.
+/// Guest RAM `[0..self.len]` host accesses are serialized by `Mutex<Board>`.
+/// `Ram::frame()` reads only the disjoint framebuffer region above `self.len`.
 pub struct Ram {
     base: NonNull<u8>,
     pub len: usize,
     pub display: Framebuffer,
 }
+// SAFETY: Backing storage is allocated once with VirtualAlloc and freed only on
+// Drop after the WHP partition and all vCPU threads have stopped. All guest RAM
+// accesses are atomic and synchronized via `Mutex<Board>`.
+unsafe impl Send for Ram {}
+unsafe impl Sync for Ram {}
 impl Ram {
     #[cfg(test)]
     pub(crate) fn new(len: usize) -> Result<Self> {
@@ -328,9 +331,13 @@ impl Machine {
 pub fn smoke_test() -> Result<()> {
     doctor()?;
     let m = Machine::new(8, 1, Resolution::default())?;
-    // mov dx,COM1 ; mov al,'B' ; out dx,al ; hlt
-    m.ram
-        .put(0x10000, &[0x66, 0xba, 0xf8, 3, 0xb0, b'B', 0xee, 0xf4])?;
+    // mov dx,COM1 ; mov al,'B' ; out dx,al ; mov eax,[0xfec00000]
+    m.ram.put(
+        0x10000,
+        &[
+            0x66, 0xba, 0xf8, 0x03, 0xb0, b'B', 0xee, 0xa1, 0x00, 0x00, 0xc0, 0xfe,
+        ],
+    )?;
     m.enter(0x10000, 0)?;
     let vp = m.partition.vp(0);
     let mut runner = vp.runner();
@@ -344,11 +351,10 @@ pub fn smoke_test() -> Result<()> {
         R::Rip,
         out.vp_context.Rip + u64::from(out.vp_context.InstructionLength()),
     )?;
-    ensure!(
-        matches!(runner.run()?.reason, ExitReason::Halt),
-        "expected guest halt"
-    );
-    Ok(())
+    match runner.run()?.reason {
+        ExitReason::MemoryAccess(mem) if mem.Gpa == crate::ioapic::BASE => Ok(()),
+        other => bail!("expected I/O APIC MMIO exit, received {other:?}"),
+    }
 }
 
 #[cfg(test)]

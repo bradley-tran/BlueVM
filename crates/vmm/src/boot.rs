@@ -271,7 +271,7 @@ const CMD: u64 = 0x20000;
 
 fn cmdline(
     installer: InstallerId,
-    cpus: u32,
+    _cpus: u32,
     display: DisplayMode,
     boot_args: &str,
     mount_shares: bool,
@@ -283,11 +283,6 @@ fn cmdline(
         (DisplayMode::Framebuffer, InstallerId::Debian) => "nomodeset ",
         (DisplayMode::Framebuffer, InstallerId::Ubuntu) => "",
     };
-    let interrupts = if cpus == 1 {
-        "noapic nolapic"
-    } else {
-        "noapic"
-    };
     let shares = if mount_shares {
         format!(
             "systemd.mount-extra={}:{}:virtiofs:defaults,nofail ",
@@ -298,7 +293,7 @@ fn cmdline(
         String::new()
     };
     format!(
-        "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 console=tty0 {interrupts} pci=conf1,nocrs,noacpi tsc=reliable clocksource=tsc i8042.nopnp reboot=k {graphics}plymouth.enable=0 {shares}{boot_args} \0"
+        "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 console=tty0 pci=conf1,nocrs tsc=reliable clocksource=tsc i8042.nopnp reboot=k {graphics}plymouth.enable=0 {shares}{boot_args} \0"
     )
 }
 
@@ -361,12 +356,20 @@ pub fn load(m: &Machine, boot: &Boot, display: DisplayMode, mount_shares: bool) 
         p[28..32].copy_from_slice(&((fb.mapped_len / 65536) as u32).to_le_bytes());
         p[38..46].copy_from_slice(&[8, 16, 8, 8, 8, 0, 8, 24]);
     }
-    for (addr, len, kind) in [
+    let reserve_fb = display == DisplayMode::Framebuffer || boot.installer == InstallerId::Debian;
+    let mut e820 = vec![
         (0usize, 0x9f000, 1u32),
         (0x9f000, 0x61000, 2),
         (0x100000, low - 0x100000, 1),
         (HIGH_BASE, m.ram.len - low, 1),
-    ] {
+    ];
+    if reserve_fb {
+        e820.push((FB_BASE, m.ram.display.mapped_len, 2));
+    }
+    e820.push((crate::ioapic::BASE as usize, 0x1000, 2));
+    e820.push((0xfed8_0000, 0x1000, 2));
+    e820.push((0xfee0_0000, 0x1000, 2));
+    for (addr, len, kind) in e820 {
         if len == 0 {
             continue;
         }
@@ -399,31 +402,33 @@ fn table(sig: &[u8], mut data: Vec<u8>) -> Vec<u8> {
     data[9] = checksum(&data);
     data
 }
+fn aml_pkg_len(body_len: usize) -> Vec<u8> {
+    if body_len < 63 {
+        vec![(body_len + 1) as u8]
+    } else {
+        let total = body_len + 2;
+        assert!(total <= 0x0fff);
+        vec![0x40 | (total & 0x0f) as u8, (total >> 4) as u8]
+    }
+}
+
 fn acpi(r: &Ram, cpus: u32) -> Result<()> {
-    // ACPI 1.0 fixed power button and S5 soft-off. SCI is routed through IRQ9.
+    // ACPI 1.0 with MADT (Local APIC + 24-pin I/O APIC) and DSDT PCI0._PRT.
     let mut rsdp = *b"RSD PTR \0BLUEVM\0\0\0\0\0";
     rsdp[16..20].copy_from_slice(&0xe0100u32.to_le_bytes());
     rsdp[8] = checksum(&rsdp);
     r.put(0xe0000, &rsdp)?;
-    let mut rsdt = vec![0; 40];
-    rsdt[36..].copy_from_slice(&0xe0200u32.to_le_bytes());
-    if cpus > 1 {
-        // The two 8259s feed LINT0 on the boot CPU. No I/O APIC.
-        rsdt.extend_from_slice(&0xe0500u32.to_le_bytes());
-        let mut madt = vec![0; 36];
-        madt.extend_from_slice(&0xfee00000u32.to_le_bytes());
-        madt.extend_from_slice(&1u32.to_le_bytes()); // PCAT_COMPAT
-        for id in 0..cpus as u8 {
-            madt.extend_from_slice(&[0, 8, id, id, 1, 0, 0, 0]);
-        }
-        r.put(0xe0500, &table(b"APIC", madt))?;
-    }
+
+    let mut rsdt = vec![0; 36];
+    rsdt.extend_from_slice(&0xe0200u32.to_le_bytes()); // FACP
+    rsdt.extend_from_slice(&0xe0400u32.to_le_bytes()); // APIC (MADT)
     r.put(0xe0100, &table(b"RSDT", rsdt))?;
+
     let mut fadt = vec![0; 116];
     fadt[46] = 9;
     for (i, v) in [
-        (36, 0xe0300u32),
-        (40, 0xe0400),
+        (36, 0xe0300u32), // FACS
+        (40, 0xe0600),    // DSDT
         (56, 0x600),
         (64, 0x604),
         (76, 0x608),
@@ -436,16 +441,64 @@ fn acpi(r: &Ram, cpus: u32) -> Result<()> {
     fadt[96..100].fill(255);
     r.put(0xe0200, &table(b"FACP", fadt))?;
     r.put(0xe0300, b"FACS\x40\0\0\0")?;
+
+    // MADT at 0xe0400 for all CPU counts (1..=8).
+    let mut madt = vec![0; 36];
+    madt.extend_from_slice(&0xfee0_0000u32.to_le_bytes());
+    madt.extend_from_slice(&1u32.to_le_bytes()); // PCAT_COMPAT
+    for id in 0..cpus as u8 {
+        madt.extend_from_slice(&[0, 8, id, id, 1, 0, 0, 0]);
+    }
+    // Type 1: I/O APIC (id=8, addr=0xfec0_0000, gsi_base=0)
+    madt.extend_from_slice(&[1, 12, crate::ioapic::IO_APIC_ID, 0]);
+    madt.extend_from_slice(&(crate::ioapic::BASE as u32).to_le_bytes());
+    madt.extend_from_slice(&0u32.to_le_bytes());
+    // Type 2: ISO IRQ 0 -> GSI 2 (edge, default polarity)
+    madt.extend_from_slice(&[2, 10, 0, 0, 2, 0, 0, 0, 0, 0]);
+    // Type 2: ISO IRQ 9 -> GSI 9 (active-high, level-triggered ACPI SCI)
+    madt.extend_from_slice(&[2, 10, 0, 9, 9, 0, 0, 0, 0x0d, 0x00]);
+    r.put(0xe0400, &table(b"APIC", madt))?;
+
+    // DSDT at 0xe0600 with _S5_, _PIC, and \_SB.PCI0._PRT (slots 1..=31 -> GSIs 16..=23).
     let mut dsdt = vec![0u8; 36];
     dsdt.extend_from_slice(b"\x08_S5_\x12\x06\x02\x0a\x05\x0a\x05");
-    // Scope (\_SB) { Device (PCI0) { Name (_HID, "PNP0A03") ... } }
-    let mut pci = b"PCI0\x08_HID\x0dPNP0A03\0".to_vec();
-    pci.extend_from_slice(b"\x08_ADR\0\x08_BBN\0\x08_UID\0");
-    dsdt.extend_from_slice(&[0x10, (pci.len() + 9) as u8]);
-    dsdt.extend_from_slice(b"\\_SB_\x5b\x82");
-    dsdt.push((pci.len() + 1) as u8);
-    dsdt.extend_from_slice(&pci);
-    r.put(0xe0400, &table(b"DSDT", dsdt))
+    // Method (_PIC, 1) {}
+    dsdt.extend_from_slice(&[0x14, 0x06, b'_', b'P', b'I', b'C', 0x01]);
+
+    // Build _PRT Package (31)
+    let mut prt_elems = Vec::new();
+    for slot in 1..=31u32 {
+        let gsi = 16 + ((slot - 1) & 7) as u8;
+        let addr = (slot << 16) | 0xffff;
+        let mut entry = Vec::with_capacity(11);
+        entry.push(4); // element count
+        entry.push(0x0c); // DWordPrefix
+        entry.extend_from_slice(&addr.to_le_bytes());
+        entry.push(0x00); // pin 0 (INTA#)
+        entry.push(0x00); // source 0 (hardwired GSI)
+        entry.push(0x0a); // BytePrefix
+        entry.push(gsi);
+        prt_elems.push(0x12); // PackageOp
+        prt_elems.extend_from_slice(&aml_pkg_len(entry.len()));
+        prt_elems.extend_from_slice(&entry);
+    }
+    let mut prt_pkg = Vec::with_capacity(1 + prt_elems.len());
+    prt_pkg.push(31);
+    prt_pkg.extend_from_slice(&prt_elems);
+
+    let mut pci_body = b"PCI0\x08_HID\x0dPNP0A03\0\x08_ADR\0\x08_BBN\0\x08_UID\0".to_vec();
+    pci_body.extend_from_slice(b"\x08_PRT\x12");
+    pci_body.extend_from_slice(&aml_pkg_len(prt_pkg.len()));
+    pci_body.extend_from_slice(&prt_pkg);
+
+    let mut scope_body = b"\\_SB_\x5b\x82".to_vec();
+    scope_body.extend_from_slice(&aml_pkg_len(pci_body.len()));
+    scope_body.extend_from_slice(&pci_body);
+
+    dsdt.push(0x10); // ScopeOp
+    dsdt.extend_from_slice(&aml_pkg_len(scope_body.len()));
+    dsdt.extend_from_slice(&scope_body);
+    r.put(0xe0600, &table(b"DSDT", dsdt))
 }
 #[cfg(test)]
 mod tests {
@@ -581,27 +634,59 @@ mod tests {
     #[test]
     fn acpi_checksums() {
         let r = Ram::new(8 << 20).unwrap();
-        acpi(&r, 1).unwrap();
-        assert_eq!(checksum(&r.read::<20>(0xe0000).unwrap()), 0);
-        assert_eq!(checksum(&r.read::<40>(0xe0100).unwrap()), 0);
-        assert_eq!(checksum(&r.read::<116>(0xe0200).unwrap()), 0);
-        assert_eq!(r.read::<4>(0xe0500).unwrap(), [0; 4]);
-        for n in 2..=bluevm_core::MAX_CPUS {
+        for n in 1..=bluevm_core::MAX_CPUS {
             acpi(&r, n).unwrap();
+            assert_eq!(checksum(&r.read::<20>(0xe0000).unwrap()), 0);
             let rsdt = r.read::<44>(0xe0100).unwrap();
             assert_eq!(u32_at(&rsdt, 4), 44);
             assert_eq!(checksum(&rsdt), 0);
             assert_eq!(u32_at(&rsdt, 36), 0xe0200);
-            let mut madt = vec![0; 44 + n as usize * 8];
-            r.get(u32_at(&rsdt, 40).into(), &mut madt).unwrap();
+            assert_eq!(u32_at(&rsdt, 40), 0xe0400);
+
+            let fadt = r.read::<116>(0xe0200).unwrap();
+            assert_eq!(checksum(&fadt), 0);
+            assert_eq!(u32_at(&fadt, 40), 0xe0600);
+
+            let madt_len = 44 + n as usize * 8 + 12 + 10 + 10;
+            let mut madt = vec![0; madt_len];
+            r.get(0xe0400, &mut madt).unwrap();
             assert_eq!(&madt[..4], b"APIC");
             assert_eq!(u32_at(&madt, 4) as usize, madt.len());
             assert_eq!(checksum(&madt), 0);
-            assert_eq!(u32_at(&madt, 36), 0xfee00000);
+            assert_eq!(u32_at(&madt, 36), 0xfee0_0000);
             assert_eq!(u32_at(&madt, 40), 1);
-            for (id, entry) in madt[44..].as_chunks::<8>().0.iter().enumerate() {
+            for (id, entry) in madt[44..44 + n as usize * 8]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .enumerate()
+            {
                 assert_eq!(*entry, [0, 8, id as u8, id as u8, 1, 0, 0, 0]);
             }
+            let ioapic_off = 44 + n as usize * 8;
+            assert_eq!(madt[ioapic_off], 1);
+            assert_eq!(madt[ioapic_off + 2], crate::ioapic::IO_APIC_ID);
+            assert_eq!(u32_at(&madt, ioapic_off + 4), crate::ioapic::BASE as u32);
+            // ISO IRQ0 -> GSI2 and IRQ9 -> GSI9 level active-high.
+            assert_eq!(
+                &madt[ioapic_off + 12..ioapic_off + 22],
+                &[2, 10, 0, 0, 2, 0, 0, 0, 0, 0]
+            );
+            assert_eq!(
+                &madt[ioapic_off + 22..ioapic_off + 32],
+                &[2, 10, 0, 9, 9, 0, 0, 0, 0x0d, 0x00]
+            );
+
+            // DSDT checksum and no overlap with MADT.
+            let dsdt_hdr = r.read::<8>(0xe0600).unwrap();
+            assert_eq!(&dsdt_hdr[..4], b"DSDT");
+            let dsdt_len = u32_at(&dsdt_hdr, 4) as usize;
+            let mut dsdt = vec![0; dsdt_len];
+            r.get(0xe0600, &mut dsdt).unwrap();
+            assert_eq!(checksum(&dsdt), 0);
+            assert!(0xe0400 + madt_len <= 0xe0600);
+            assert!(dsdt.windows(4).any(|w| w == b"_PRT"));
+            assert!(dsdt.windows(4).any(|w| w == b"_PIC"));
         }
     }
 }
