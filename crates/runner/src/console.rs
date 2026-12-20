@@ -20,11 +20,18 @@ use std::{collections::HashSet, time::Instant};
 use windows_sys::Win32::{
     Foundation::POINT,
     System::Threading::GetCurrentThreadId,
-    UI::WindowsAndMessaging::{GetCursorPos, PostThreadMessageW, SetCursorPos, WM_NULL},
+    UI::{
+        HiDpi::GetDpiForSystem,
+        WindowsAndMessaging::{
+            GetCursorPos, GetSystemMetrics, PostThreadMessageW, SM_CXFULLSCREEN, SM_CYFULLSCREEN,
+            SetCursorPos, WM_NULL,
+        },
+    },
 };
 
 const TOOLBAR: f32 = 44.;
-const INITIAL: Size = Size::new(1024., 576. + TOOLBAR);
+const MIN_WINDOW: Size = Size::new(840., 380.);
+const FRAMEBUFFER_WINDOW: Size = Size::new(1024., 576. + TOOLBAR);
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(250);
 pub fn run(name: String, shared: Arc<Shared>) -> iced::Result {
     iced::daemon(
@@ -129,14 +136,36 @@ impl<'a> From<Screen> for Element<'a, Msg> {
     }
 }
 
-fn target_resolution(size: Size, fullscreen: bool) -> Option<(u32, u32)> {
+fn primary_client_size() -> (Size, f32) {
+    // Iced centers the new window on the primary monitor in logical pixels.
+    // SAFETY: These Win32 queries take no pointers or handles.
+    unsafe {
+        let scale = GetDpiForSystem() as f32 / 96.;
+        let size = Size::new(
+            GetSystemMetrics(SM_CXFULLSCREEN) as f32,
+            GetSystemMetrics(SM_CYFULLSCREEN) as f32,
+        );
+        (size / scale, scale)
+    }
+}
+
+// The frame is in physical pixels. Iced sizes the client and toolbar in logical pixels.
+fn gpu_window_size(frame: (u32, u32), available: Size, scale_factor: f32) -> Size {
+    let content = iced::ContentFit::ScaleDown.fit(
+        Size::from(frame) / scale_factor,
+        Size::new(available.width, available.height - TOOLBAR),
+    );
+    Size::new(content.width, content.height + TOOLBAR)
+}
+
+fn target_resolution(size: Size, fullscreen: bool, scale_factor: f32) -> Option<(u32, u32)> {
     let top = if fullscreen { 0. } else { TOOLBAR };
     let content_h = size.height - top;
     if size.width <= 0. || content_h <= 0. {
         return None;
     }
-    let w = (size.width.round() as u32).clamp(640, 3840) & !7;
-    let h = (content_h.round() as u32).clamp(480, 2160) & !1;
+    let w = ((size.width * scale_factor).round() as u32).clamp(640, 3840) & !7;
+    let h = ((content_h * scale_factor).round() as u32).clamp(480, 2160) & !1;
     Some((w, h))
 }
 
@@ -177,6 +206,7 @@ struct Console {
     last_requested: (u32, u32),
     pending_resize: Option<(u32, u32, Instant)>,
     size: Size,
+    scale_factor: f32,
     boot: u64,
     fullscreen: bool,
     reveal: bool,
@@ -212,7 +242,8 @@ impl Console {
             auto_resize,
             last_requested: initial_dims,
             pending_resize: None,
-            size: INITIAL,
+            size: Size::ZERO,
+            scale_factor: 1.,
             boot: 0,
             fullscreen: false,
             reveal: false,
@@ -236,15 +267,37 @@ impl Console {
         if let Some(id) = self.id {
             return Task::batch([window::minimize(id, false), window::gain_focus(id)]);
         }
+        self.size = match self.shared.display_mode {
+            DisplayMode::Gpu => {
+                let (available, scale_factor) = primary_client_size();
+                self.scale_factor = scale_factor;
+                // The guest may have changed modes while the console was closed.
+                let frame = self.shared.frame.lock().unwrap();
+                let (w, h) = self.shared.resolution.dimensions();
+                let pixels = frame
+                    .as_ref()
+                    .map_or((w as u32, h as u32), |f| (f.width, f.height));
+                gpu_window_size(pixels, available, scale_factor)
+            }
+            DisplayMode::Framebuffer => FRAMEBUFFER_WINDOW,
+        };
         let (id, task) = window::open(window::Settings {
-            size: INITIAL,
-            min_size: Some(Size::new(840., 380.)),
+            size: self.size,
+            min_size: Some(MIN_WINDOW.min(self.size)),
             position: window::Position::Centered,
             ..Default::default()
         });
         self.id = Some(id);
         self.shared.display.visible.store(true, Ordering::Release);
         task.discard()
+    }
+    fn schedule_resize(&mut self, since: Instant) {
+        self.pending_resize = if self.auto_resize {
+            target_resolution(self.size, self.fullscreen, self.scale_factor)
+                .map(|(w, h)| (w, h, since))
+        } else {
+            None
+        };
     }
     fn subscription(&self) -> Subscription<Msg> {
         Subscription::batch([
@@ -521,12 +574,7 @@ impl Console {
             Msg::AutoResize => {
                 if self.shared.display_mode == DisplayMode::Gpu {
                     self.auto_resize = !self.auto_resize;
-                    if self.auto_resize {
-                        self.pending_resize = target_resolution(self.size, self.fullscreen)
-                            .map(|(w, h)| (w, h, Instant::now() - RESIZE_DEBOUNCE));
-                    } else {
-                        self.pending_resize = None;
-                    }
+                    self.schedule_resize(Instant::now() - RESIZE_DEBOUNCE);
                     tracing::debug!(
                         auto_resize = self.auto_resize,
                         "console auto-resize toggled"
@@ -556,10 +604,7 @@ impl Console {
                     self.pointer = None;
                     self.edge = None;
                     self.reveal = false;
-                    if self.auto_resize {
-                        self.pending_resize = target_resolution(self.size, self.fullscreen)
-                            .map(|(w, h)| (w, h, Instant::now()));
-                    }
+                    self.schedule_resize(Instant::now());
                     return window::set_mode(
                         id,
                         if self.fullscreen {
@@ -576,6 +621,7 @@ impl Console {
                 self.pointer = None;
                 self.edge = None;
                 self.reveal = false;
+                self.pending_resize = None;
                 self.fullscreen = false;
                 self.id = None;
                 self.frame = None;
@@ -594,17 +640,24 @@ impl Console {
                 self.release_buttons();
             }
             Msg::Event(Event::Window(window::Event::Resized(size))) | Msg::Size(size) => {
+                // Windows can echo the opening size several times. Only an actual
+                // change should replace the guest's configured initial resolution.
+                if size == self.size || size.width <= 0. || size.height <= 0. {
+                    return Task::none();
+                }
                 tracing::debug!(?size, "console resized");
                 self.size = size;
                 self.pointer = None;
                 self.release_buttons();
-                if self.auto_resize {
-                    self.pending_resize = target_resolution(size, self.fullscreen)
-                        .map(|(w, h)| (w, h, Instant::now()));
-                }
+                self.schedule_resize(Instant::now());
             }
-            Msg::Event(Event::Window(window::Event::Rescaled(_))) => {
+            Msg::Event(Event::Window(window::Event::Rescaled(scale_factor))) => {
                 if let Some(id) = self.id {
+                    // Moving monitors can change the pixel count at the same logical size.
+                    if self.scale_factor != scale_factor {
+                        self.scale_factor = scale_factor;
+                        self.schedule_resize(Instant::now());
+                    }
                     return window::size(id).map(Msg::Size);
                 }
             }
@@ -698,16 +751,19 @@ impl Console {
         } else {
             "Auto · PS/2"
         };
+        let compact = self.size.width < MIN_WINDOW.width;
         let mut controls = row![
             text(format!("{}×{}", self.frame_size.0, self.frame_size.1)).size(14),
             button(text(mode).size(14))
                 .style(button::secondary)
                 .on_press(Msg::MouseMode),
-            text(status).size(13),
-            space().width(Fill),
         ]
-        .spacing(8)
+        .spacing(if compact { 4 } else { 8 })
         .align_y(iced::Alignment::Center);
+        if !compact {
+            controls = controls.push(text(status).size(13));
+        }
+        controls = controls.push(space().width(Fill));
         if self.shared.display_mode == DisplayMode::Gpu {
             let label = if self.auto_resize {
                 "Auto-resize"
@@ -748,6 +804,8 @@ impl Console {
             button(
                 text(if self.fullscreen {
                     "Exit fullscreen"
+                } else if compact {
+                    "Fullscreen"
                 } else {
                     "Fullscreen   RCtrl + F"
                 })
@@ -779,19 +837,21 @@ mod tests {
     fn console() -> (Console, mpsc::Receiver<Input>) {
         console_with(
             DisplayMode::Gpu,
+            Resolution::HdPlus,
             AudioMode::On,
             ClipboardMode::Bidirectional,
         )
     }
     fn console_with(
         display_mode: DisplayMode,
+        resolution: Resolution,
         audio: AudioMode,
         clipboard: ClipboardMode,
     ) -> (Console, mpsc::Receiver<Input>) {
         let (tx, rx) = mpsc::channel();
         let state = Arc::new(Shared {
             display_mode,
-            resolution: Resolution::HdPlus,
+            resolution,
             audio,
             muted: Arc::new(AtomicBool::new(false)),
             clipboard,
@@ -807,6 +867,8 @@ mod tests {
             tx,
         });
         let (mut ui, _) = Console::new(state);
+        // Keep event tests independent of the host monitor's DPI.
+        ui.scale_factor = 1.;
         ui.shared
             .display
             .tablet_ready
@@ -860,6 +922,13 @@ mod tests {
         assert!(ui.shared.muted.load(Ordering::Acquire));
         click(&mut ui, "Exit fullscreen");
         assert!(!ui.fullscreen);
+        // A 720p guest at 200% scaling still needs all the toolbar buttons.
+        ui.size = Size::new(640., 360. + TOOLBAR);
+        click(&mut ui, "Clipboard paused");
+        click(&mut ui, "Unmute");
+        click(&mut ui, "Auto-resize");
+        click(&mut ui, "Fullscreen");
+        assert!(ui.fullscreen);
     }
     #[test]
     fn mute_shortcut_persists_and_hidden_when_audio_off() {
@@ -881,8 +950,12 @@ mod tests {
         assert!(ui.shared.muted.load(Ordering::Acquire));
         assert!(ui.shared.clipboard_paused.load(Ordering::Acquire));
 
-        let (mut offline, _) =
-            console_with(DisplayMode::Framebuffer, AudioMode::Off, ClipboardMode::Off);
+        let (mut offline, _) = console_with(
+            DisplayMode::Framebuffer,
+            Resolution::HdPlus,
+            AudioMode::Off,
+            ClipboardMode::Off,
+        );
         drop(offline.shortcut(Code::ControlRight, true, false));
         drop(offline.shortcut(Code::KeyM, true, false));
         drop(offline.shortcut(Code::KeyB, true, false));
@@ -918,15 +991,20 @@ mod tests {
                 assert_eq!(position(dims, size, true, Point::new(10., 10.)), None);
             }
             assert_eq!(
-                position(dims, INITIAL, false, Point::new(0., TOOLBAR)),
+                position(dims, FRAMEBUFFER_WINDOW, false, Point::new(0., TOOLBAR)),
                 Some((0, 0))
             );
             assert_eq!(
-                position(dims, INITIAL, false, Point::new(14., TOOLBAR - 1.)),
+                position(
+                    dims,
+                    FRAMEBUFFER_WINDOW,
+                    false,
+                    Point::new(14., TOOLBAR - 1.)
+                ),
                 None
             );
             assert_eq!(
-                position(dims, INITIAL, false, Point::new(1024., 200.)),
+                position(dims, FRAMEBUFFER_WINDOW, false, Point::new(1024., 200.)),
                 None
             );
             assert_eq!(
@@ -969,20 +1047,109 @@ mod tests {
     }
 
     #[test]
+    fn startup_size_notifications_preserve_gpu_resolution() {
+        for resolution in Resolution::ALL {
+            let (mut ui, rx) = console_with(
+                DisplayMode::Gpu,
+                resolution,
+                AudioMode::Off,
+                ClipboardMode::Off,
+            );
+            let (w, h) = resolution.dimensions();
+            assert_eq!(ui.frame_size, (w as u32, h as u32));
+            for scale in [1., 1.25, 1.5, 1.75, 2.] {
+                let size = gpu_window_size(ui.frame_size, Size::new(2560., 1440.), scale);
+                assert_eq!(
+                    size,
+                    Size::new(w as f32 / scale, h as f32 / scale + TOOLBAR)
+                );
+                assert_eq!(target_resolution(size, false, scale), Some(ui.frame_size));
+            }
+            // A smaller host window can report its opening size more than once.
+            ui.scale_factor = 1.25;
+            let size = gpu_window_size(
+                ui.frame_size,
+                Size::new(1200., 450. + TOOLBAR),
+                ui.scale_factor,
+            );
+            assert_eq!(size, Size::new(800., 450. + TOOLBAR));
+            drop(ui.update(Msg::Event(Event::Window(window::Event::Opened {
+                position: None,
+                size,
+            }))));
+            for _ in 0..2 {
+                drop(ui.update(Msg::Event(Event::Window(window::Event::Resized(size)))));
+            }
+            drop(ui.update(Msg::Size(Size::ZERO)));
+            drop(ui.update(Msg::Size(size)));
+            assert!(ui.pending_resize.is_none());
+            ui.shared.display.gpu_ready.store(true, Ordering::Release);
+            drop(ui.tick());
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn reopening_gpu_console_fits_the_current_frame() {
+        let (mut ui, rx) = console();
+        drop(ui.update(Msg::Event(Event::Window(window::Event::Closed))));
+        *ui.shared.frame.lock().unwrap() = Some(Frame {
+            width: 800,
+            height: 600,
+            pixels: Bytes::from(vec![0; 800 * 600 * 4]),
+        });
+        drop(ui.open());
+        let (available, scale) = primary_client_size();
+        assert_eq!(ui.size, gpu_window_size((800, 600), available, scale));
+        assert!(ui.pending_resize.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn gpu_resize_tracks_physical_pixels_across_monitors() {
+        let (mut ui, rx) = console();
+        ui.shared.display.gpu_ready.store(true, Ordering::Release);
+        let size = Size::new(1024., 576. + TOOLBAR);
+        drop(ui.update(Msg::Event(Event::Window(window::Event::Opened {
+            position: None,
+            size,
+        }))));
+        drop(ui.update(Msg::Event(Event::Window(window::Event::Rescaled(1.25)))));
+        drop(ui.update(Msg::Size(size)));
+        assert!(matches!(ui.pending_resize, Some((1280, 720, _))));
+        drop(ui.update(Msg::AutoResize));
+        drop(ui.update(Msg::Event(Event::Window(window::Event::Rescaled(1.5)))));
+        assert!(ui.pending_resize.is_none());
+        drop(ui.update(Msg::AutoResize));
+        drop(ui.tick());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Input::Resize {
+                width: 1536,
+                height: 864
+            })
+        ));
+
+        drop(ui.update(Msg::Fullscreen));
+        drop(ui.update(Msg::Size(Size::new(1280., 720.))));
+        assert!(matches!(ui.pending_resize, Some((1920, 1080, _))));
+    }
+
+    #[test]
     fn debounced_resize_and_screen_cursor_overlay() {
         assert_eq!(
-            target_resolution(Size::new(1366., 769. + TOOLBAR), false),
+            target_resolution(Size::new(1366., 769. + TOOLBAR), false, 1.),
             Some((1360, 768))
         );
         assert_eq!(
-            target_resolution(Size::new(300., 200.), true),
+            target_resolution(Size::new(300., 200.), true, 1.),
             Some((640, 480))
         );
         assert_eq!(
-            target_resolution(Size::new(5000., 3000.), true),
+            target_resolution(Size::new(5000., 3000.), true, 1.),
             Some((3840, 2160))
         );
-        assert_eq!(target_resolution(Size::new(800., TOOLBAR), false), None);
+        assert_eq!(target_resolution(Size::new(800., TOOLBAR), false, 1.), None);
 
         let (mut ui, rx) = console();
         // Window opened does NOT trigger resize.
@@ -1043,7 +1210,10 @@ mod tests {
     #[test]
     fn seamless_click_keyboard_and_release() {
         let (mut ui, rx) = console();
-        ui.moved(Point::new(512., 288. + TOOLBAR));
+        ui.moved(Point::new(
+            ui.size.width / 2.,
+            (ui.size.height + TOOLBAR) / 2.,
+        ));
         drop(ui.shortcut(Code::KeyA, true, false));
         assert!(rx.try_recv().is_err());
         ui.click(mouse::Button::Left, true);

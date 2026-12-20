@@ -13,7 +13,7 @@ bluevm-vmm.workspace = true
 iced.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_UI_HiDpi"] }
 
 [dev-dependencies]
 iced_test = "0.14"
