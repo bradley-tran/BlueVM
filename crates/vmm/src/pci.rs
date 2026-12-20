@@ -7,6 +7,7 @@ use super::{
     machine::Ram,
     net::Nic,
     queue::{Q, Queue},
+    serial::{self, Serial},
     sound::{self, Sound},
     tablet::{IRQ, Tablet},
 };
@@ -30,6 +31,7 @@ pub struct Pci {
     sound: Option<Sound>,
     fs: Option<Fs>,
     pub gpu: Option<Gpu>,
+    pub serial: Option<Serial>,
 }
 
 enum Device {
@@ -50,6 +52,7 @@ pub struct Function {
 }
 
 impl Pci {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         disk: Disk,
         iso: Option<File>,
@@ -57,6 +60,7 @@ impl Pci {
         sound: Option<Sound>,
         fs: Option<Fs>,
         gpu: Option<Gpu>,
+        serial: Option<Serial>,
     ) -> Result<Self> {
         Ok(Self {
             address: 0,
@@ -70,6 +74,7 @@ impl Pci {
             sound,
             fs,
             gpu,
+            serial,
         })
     }
 
@@ -85,6 +90,11 @@ impl Pci {
             | if self.net.is_some() { 1 << NET_IRQ } else { 0 }
             | if self.sound.is_some() {
                 1 << sound::IRQ
+            } else {
+                0
+            }
+            | if self.serial.is_some() {
+                1 << serial::IRQ
             } else {
                 0
             }
@@ -104,6 +114,16 @@ impl Pci {
 
     pub fn poll_fs(&mut self, ram: &Ram) -> Option<u8> {
         self.fs.as_mut().and_then(|f| f.poll(ram))
+    }
+
+    pub fn poll_serial(&mut self, ram: &Ram) -> Option<u8> {
+        self.serial.as_mut().and_then(|s| s.poll(ram))
+    }
+
+    pub fn sync_clipboard(&mut self, visible: bool) {
+        if let Some(s) = self.serial.as_mut() {
+            s.sync_active(visible);
+        }
     }
 
     pub fn poll_sound(&mut self, ram: &Ram) -> Option<u8> {
@@ -173,6 +193,12 @@ impl Pci {
                         .as_mut()
                         .map_or((u32::MAX, None), |g| g.pci(ram, offset, width, write)));
                 }
+                if dev == 8 {
+                    return Ok(self
+                        .serial
+                        .as_mut()
+                        .map_or((u32::MAX, None), |s| s.pci(ram, offset, width, write)));
+                }
                 let function = match dev {
                     1 => Some(&mut self.disk),
                     2 => self.iso.as_mut(),
@@ -200,6 +226,11 @@ impl Pci {
             && let Some(off) = gpu.offset(port)
         {
             return Ok(gpu.io(ram, off, width, write));
+        }
+        if let Some(serial) = self.serial.as_mut()
+            && let Some(off) = serial.offset(port)
+        {
+            return Ok(serial.io(ram, off, width, write));
         }
         for f in [Some(&mut self.disk), self.iso.as_mut(), self.net.as_mut()]
             .into_iter()

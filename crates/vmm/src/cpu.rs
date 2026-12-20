@@ -174,7 +174,14 @@ fn primary(
         if display.gpu_ready.load(Ordering::Relaxed) != gpu_active {
             display.gpu_ready.store(gpu_active, Ordering::Release);
         }
+        let clip_active = b.pci.serial.as_ref().is_some_and(|s| s.ready());
+        if display.clipboard_ready.load(Ordering::Relaxed) != clip_active {
+            display
+                .clipboard_ready
+                .store(clip_active, Ordering::Release);
+        }
         let active = display.visible.load(Ordering::Relaxed);
+        b.pci.sync_clipboard(active);
         if let Some(gpu) = b.pci.gpu.as_mut()
             && gpu.activated()
         {

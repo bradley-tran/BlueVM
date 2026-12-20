@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use bluevm_core::{
-    AudioMode, DEFAULT_CPUS, DisplayMode, ERROR, Forward, GUEST_SHARE_ROOT, INSTALLERS, Library,
-    MAX_CPUS, Network, NetworkMode, Resolution, Resources, SharedFolder, Vm,
+    AudioMode, ClipboardMode, DEFAULT_CPUS, DisplayMode, ERROR, Forward, GUEST_SHARE_ROOT,
+    INSTALLERS, Library, MAX_CPUS, Network, NetworkMode, Resolution, Resources, SharedFolder, Vm,
     control::{self, Action},
     cpu_warning,
 };
@@ -55,6 +55,13 @@ enum Command {
         /// Enable or disable virtual audio playback.
         #[arg(long, default_value = "on", value_name = "on|off")]
         audio: AudioMode,
+        /// Shared clipboard mode between Windows and the guest.
+        #[arg(
+            long,
+            default_value = "bidirectional",
+            value_name = "bidirectional|host-to-guest|guest-to-host|off"
+        )]
+        clipboard: ClipboardMode,
         /// Sparse disk capacity in GiB.
         #[arg(long, default_value_t = 32)]
         disk: u32,
@@ -71,11 +78,11 @@ enum Command {
         #[arg(long = "share-rw", value_name = "NAME=PATH")]
         share_rw: Vec<String>,
     },
-    /// Change CPU count, RAM, display adapter, resolution or audio on a stopped VM.
+    /// Change CPU count, RAM, display adapter, resolution, audio or clipboard on a stopped VM.
     Set {
         name: String,
         /// Number of virtual CPUs (1–8).
-        #[arg(long, required_unless_present_any = ["memory", "display", "resolution", "audio"], value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
+        #[arg(long, required_unless_present_any = ["memory", "display", "resolution", "audio", "clipboard"], value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
         cpus: Option<u32>,
         /// RAM in MiB.
         #[arg(long)]
@@ -89,6 +96,9 @@ enum Command {
         /// Enable or disable virtual audio playback.
         #[arg(long, value_name = "on|off")]
         audio: Option<AudioMode>,
+        /// Shared clipboard mode between Windows and the guest.
+        #[arg(long, value_name = "bidirectional|host-to-guest|guest-to-host|off")]
+        clipboard: Option<ClipboardMode>,
     },
     /// Change a stopped VM's network. Omitted forwarding rules are preserved.
     Network {
@@ -179,6 +189,7 @@ async fn show(lib: &Library, vm: &Vm, json: bool) {
     println!("Guest      {}", vm.installer_id.image().name);
     println!("Display    {}  ({})", vm.resolution, vm.display);
     println!("Audio      {}", vm.audio);
+    println!("Clipboard  {}", vm.clipboard);
     println!(
         "Snapshots  {} saved   (layer depth {})",
         vm.snapshots().len(),
@@ -245,6 +256,7 @@ async fn execute(args: Args) -> Result<()> {
             display,
             resolution,
             audio,
+            clipboard,
             disk,
             network,
             forward,
@@ -267,6 +279,7 @@ async fn execute(args: Args) -> Result<()> {
                     display,
                     resolution,
                     audio,
+                    clipboard,
                 },
                 disk,
                 Network {
@@ -284,6 +297,7 @@ async fn execute(args: Args) -> Result<()> {
             display,
             resolution,
             audio,
+            clipboard,
         } => {
             let vm = lib.set_resources(
                 lib.find(&name)?.id,
@@ -292,6 +306,7 @@ async fn execute(args: Args) -> Result<()> {
                 display,
                 resolution,
                 audio,
+                clipboard,
             )?;
             show(&lib, &vm, json).await
         }
@@ -479,6 +494,7 @@ mod tests {
                 memory: None,
                 display: DisplayMode::Gpu,
                 audio: AudioMode::On,
+                clipboard: ClipboardMode::Bidirectional,
                 ..
             }
         ));
@@ -534,6 +550,25 @@ mod tests {
         ));
         assert!(parse(&["set", "vm", "--audio", "alsa"]).is_err());
         assert!(parse(&["create", "vm", "--iso", "x", "--audio", "alsa"]).is_err());
+        for (wire, expected) in [
+            ("bidirectional", ClipboardMode::Bidirectional),
+            ("host-to-guest", ClipboardMode::HostToGuest),
+            ("guest-to-host", ClipboardMode::GuestToHost),
+            ("off", ClipboardMode::Off),
+        ] {
+            assert!(matches!(
+                parse(&["create", "vm", "--iso", "x", "--clipboard", wire])
+                    .unwrap()
+                    .command,
+                Command::Create { clipboard, .. } if clipboard == expected
+            ));
+            assert!(matches!(
+                parse(&["set", "vm", "--clipboard", wire]).unwrap().command,
+                Command::Set { clipboard: Some(clipboard), .. } if clipboard == expected
+            ));
+        }
+        assert!(parse(&["create", "vm", "--iso", "x", "--clipboard", "spice"]).is_err());
+        assert!(parse(&["set", "vm", "--clipboard", "on"]).is_err());
         assert!(matches!(
             parse(&["create", "vm", "--iso", "x", "--cpus", "8"])
                 .unwrap()

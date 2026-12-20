@@ -2,6 +2,7 @@
 mod audio;
 mod block;
 mod boot;
+mod clipboard;
 mod cpu;
 mod devices;
 mod fs;
@@ -10,14 +11,17 @@ mod machine;
 mod net;
 mod pci;
 mod queue;
+mod serial;
 mod share;
 mod share_fs;
 mod sound;
 mod tablet;
 mod topology;
+mod vdagent;
 use anyhow::{Context, Result, ensure};
 pub use audio::AudioSession;
 use bluevm_core::{DisplayMode, LOG, Lease};
+pub use clipboard::ClipboardSession;
 use devices::Board;
 use machine::Machine;
 pub use machine::{doctor, smoke_test};
@@ -37,6 +41,7 @@ pub struct DisplayState {
     pub visible: AtomicBool,
     pub tablet_ready: AtomicBool,
     pub gpu_ready: AtomicBool,
+    pub clipboard_ready: AtomicBool,
 }
 impl Default for DisplayState {
     fn default() -> Self {
@@ -44,6 +49,7 @@ impl Default for DisplayState {
             visible: true.into(),
             tablet_ready: false.into(),
             gpu_ready: false.into(),
+            clipboard_ready: false.into(),
         }
     }
 }
@@ -94,6 +100,7 @@ pub fn run(
     network: &NetworkSession,
     audio: &AudioSession,
     shares: &ShareSession,
+    clipboard: &ClipboardSession,
     rx: &Receiver<Input>,
     display: &DisplayState,
     mut present: impl FnMut(u32, u32, &mut Vec<u8>),
@@ -131,8 +138,9 @@ pub fn run(
         iso,
         network.adapter()?,
         audio.device()?,
-        shares.device(wake)?,
+        shares.device(wake.clone())?,
         gpu,
+        clipboard.device(wake)?,
     )?;
     let serial = File::options()
         .create(true)
@@ -141,7 +149,7 @@ pub fn run(
     let mut board = Board::new(pci, serial);
     boot::load(&machine, &boot, lease.vm.display, shares.is_active())?;
     drop(boot);
-    tracing::info!(id=%lease.vm.id,installed=lease.vm.installed,cpus=machine.cpus,display=?lease.vm.display,shares=shares.is_active(),"starting VM");
+    tracing::info!(id=%lease.vm.id,installed=lease.vm.installed,cpus=machine.cpus,display=?lease.vm.display,shares=shares.is_active(),clipboard=?lease.vm.clipboard,"starting VM");
     let result = cpu::run(
         &machine,
         &mut board,
@@ -153,6 +161,7 @@ pub fn run(
     );
     display.tablet_ready.store(false, Ordering::Release);
     display.gpu_ready.store(false, Ordering::Release);
+    display.clipboard_ready.store(false, Ordering::Release);
     board.pci.close().context("close system disk")?;
     result
 }

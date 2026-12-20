@@ -46,6 +46,7 @@ fn whp_secondary_exit() -> Result<()> {
                 None,
                 None,
                 None,
+                None,
             )?;
             let mut board = Board::new(pci, serial.try_clone()?);
             let (_tx, rx) = std::sync::mpsc::channel();
@@ -82,6 +83,7 @@ fn live_boot() -> Result<()> {
         bluevm_core::Network::offline(),
         bluevm_core::DisplayMode::Framebuffer,
         bluevm_core::AudioMode::Off,
+        bluevm_core::ClipboardMode::Off,
     )
 }
 
@@ -94,6 +96,7 @@ fn live_boot_nat() -> Result<()> {
         bluevm_core::Network::default(),
         bluevm_core::DisplayMode::Gpu,
         bluevm_core::AudioMode::On,
+        bluevm_core::ClipboardMode::Bidirectional,
     )
 }
 
@@ -106,6 +109,7 @@ fn ubuntu_live_boot() -> Result<()> {
         bluevm_core::Network::offline(),
         bluevm_core::DisplayMode::Framebuffer,
         bluevm_core::AudioMode::Off,
+        bluevm_core::ClipboardMode::Off,
     )
 }
 
@@ -118,6 +122,7 @@ fn ubuntu_live_boot_nat() -> Result<()> {
         bluevm_core::Network::default(),
         bluevm_core::DisplayMode::Gpu,
         bluevm_core::AudioMode::On,
+        bluevm_core::ClipboardMode::Bidirectional,
     )
 }
 
@@ -127,6 +132,7 @@ fn boot_matrix(
     config: bluevm_core::Network,
     display: bluevm_core::DisplayMode,
     audio: bluevm_core::AudioMode,
+    clipboard: bluevm_core::ClipboardMode,
 ) -> Result<()> {
     supervised(
         test,
@@ -142,6 +148,7 @@ fn boot_matrix(
                 config,
                 display,
                 audio,
+                clipboard,
                 bluevm_core::Library::at(dir.to_owned())?,
                 cpus,
             )
@@ -197,12 +204,14 @@ fn check_boot(
     config: bluevm_core::Network,
     display_mode: bluevm_core::DisplayMode,
     audio_mode: bluevm_core::AudioMode,
+    clipboard_mode: bluevm_core::ClipboardMode,
     lib: bluevm_core::Library,
     cpus: u32,
 ) -> Result<()> {
     let expect_nic = config.mode == bluevm_core::NetworkMode::Nat;
     let expect_gpu = display_mode == bluevm_core::DisplayMode::Gpu;
     let expect_audio = audio_mode == bluevm_core::AudioMode::On;
+    let expect_clipboard = clipboard_mode.is_enabled();
     let expect_shares = expect_nic;
     let share_dir = if expect_shares {
         let dir = tempfile::tempdir()?;
@@ -237,6 +246,7 @@ fn check_boot(
             display: display_mode,
             resolution,
             audio: audio_mode,
+            clipboard: clipboard_mode,
         },
         32,
         config,
@@ -252,11 +262,13 @@ fn check_boot(
     let network = NetworkSession::new(&lease.vm)?;
     let audio = AudioSession::new(&lease.vm, Arc::new(AtomicBool::new(false)));
     let shares = ShareSession::new(&lease.vm)?;
+    let clipboard = ClipboardSession::new(&lease.vm, Arc::new(AtomicBool::new(false)));
     let result = run(
         &mut lease,
         &network,
         &audio,
         &shares,
+        &clipboard,
         &rx,
         &DisplayState::default(),
         |w, h, data| {
@@ -316,6 +328,7 @@ fn check_boot(
             && output.contains("[1af4:1052]")
             && output.contains("[1af4:1059]") == expect_audio
             && output.contains("[1af4:105a]") == expect_shares
+            && output.contains("[1af4:1043]") == expect_clipboard
             && output.contains("Run /init")
             && output.contains("[vda]")
             && output.contains("[vdb]")

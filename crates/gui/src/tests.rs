@@ -28,6 +28,7 @@ fn library(running: bool) -> App {
         display: DisplayMode::Framebuffer,
         resolution: Resolution::Hd,
         audio: AudioMode::Off,
+        clipboard: ClipboardMode::Off,
         disk_gib: 32,
         installer_id: Default::default(),
         iso: bluevm_core::INSTALLERS[0].filename.into(),
@@ -55,6 +56,7 @@ fn creation_and_confirmation_can_be_canceled() {
     assert_eq!(app.form.display, DisplayMode::Gpu);
     assert_eq!(app.form.resolution, Resolution::Hd);
     assert_eq!(app.form.audio, AudioMode::On);
+    assert_eq!(app.form.clipboard, ClipboardMode::Bidirectional);
     assert_eq!(app.page, Page::Create);
     assert_eq!(app.form.ram, "4096");
     assert_eq!(app.form.cpus, 2);
@@ -77,11 +79,17 @@ fn edit_and_preserve_disabled_forwards() {
     assert_eq!(app.form.cpus, 1);
     assert_eq!(app.form.display, DisplayMode::Framebuffer);
     assert_eq!(app.form.audio, AudioMode::Off);
+    assert_eq!(app.form.clipboard, ClipboardMode::Off);
     drop(app.update(Msg::Cpus(8)));
     drop(app.update(Msg::Display(DisplayMode::Gpu)));
     drop(app.update(Msg::Audio(AudioMode::On)));
+    drop(app.update(Msg::Clipboard(ClipboardMode::HostToGuest)));
     assert_eq!(app.form.resources().unwrap().display, DisplayMode::Gpu);
     assert_eq!(app.form.resources().unwrap().audio, AudioMode::On);
+    assert_eq!(
+        app.form.resources().unwrap().clipboard,
+        ClipboardMode::HostToGuest
+    );
     assert_eq!(app.form.mode, NetworkMode::Off);
     drop(app.update(Msg::Network(NetworkMode::Nat)));
     click(&mut app, "Add TCP forward");
@@ -97,6 +105,7 @@ fn edit_and_preserve_disabled_forwards() {
     assert_eq!(app.form.network().unwrap(), Network::offline());
     assert_eq!(app.form.cpus, 8);
     assert_eq!(app.form.audio, AudioMode::On);
+    assert_eq!(app.form.clipboard, ClipboardMode::HostToGuest);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    AudioMode, DISK, DisplayMode, InstallerId, Network, Resolution,
+    AudioMode, ClipboardMode, DISK, DisplayMode, InstallerId, Network, Resolution,
     control::{self, State},
 };
 
@@ -17,6 +17,7 @@ fn setup() -> Result<(tempfile::TempDir, Library, Uuid)> {
         display: DisplayMode::Framebuffer,
         resolution: Resolution::Hd,
         audio: AudioMode::Off,
+        clipboard: ClipboardMode::Off,
         disk_gib: 16,
         installer_id: Default::default(),
         iso: "unavailable.iso".into(),
@@ -61,6 +62,7 @@ fn rollback_preserves_branches_and_settings() -> Result<()> {
         Some(DisplayMode::Gpu),
         Some(Resolution::FullHd),
         Some(AudioMode::On),
+        Some(ClipboardMode::Bidirectional),
     )?;
     let keep = lib.restore_snapshot(id, a.id, true)?.unwrap();
     check(&lib, id, 1)?;
@@ -70,8 +72,14 @@ fn rollback_preserves_branches_and_settings() -> Result<()> {
     assert_eq!(vm.snapshot(&keep.id.to_string())?.id, keep.id);
     assert_eq!(vm.snapshots()[0].id, keep.id);
     assert_eq!(
-        (vm.cpus, vm.display, vm.resolution, vm.audio),
-        (3, DisplayMode::Gpu, Resolution::FullHd, AudioMode::On)
+        (vm.cpus, vm.display, vm.resolution, vm.audio, vm.clipboard),
+        (
+            3,
+            DisplayMode::Gpu,
+            Resolution::FullHd,
+            AudioMode::On,
+            ClipboardMode::Bidirectional,
+        )
     );
     assert!(lib.restore_snapshot(id, b.id, false)?.is_none());
     check(&lib, id, 2)?;

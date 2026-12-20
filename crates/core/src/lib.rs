@@ -140,6 +140,62 @@ impl std::str::FromStr for AudioMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClipboardMode {
+    #[default]
+    Bidirectional,
+    HostToGuest,
+    GuestToHost,
+    Off,
+}
+
+impl ClipboardMode {
+    pub const ALL: [Self; 4] = [
+        Self::Bidirectional,
+        Self::HostToGuest,
+        Self::GuestToHost,
+        Self::Off,
+    ];
+    // v0.1–v0.9 VMs had no virtio-serial clipboard device. Only new v0.10+ VMs default to Bidirectional.
+    pub fn off() -> Self {
+        Self::Off
+    }
+    pub fn is_enabled(self) -> bool {
+        self != Self::Off
+    }
+    pub fn allows_host_to_guest(self) -> bool {
+        matches!(self, Self::Bidirectional | Self::HostToGuest)
+    }
+    pub fn allows_guest_to_host(self) -> bool {
+        matches!(self, Self::Bidirectional | Self::GuestToHost)
+    }
+}
+
+impl std::fmt::Display for ClipboardMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Bidirectional => "Bidirectional",
+            Self::HostToGuest => "Host to guest",
+            Self::GuestToHost => "Guest to host",
+            Self::Off => "Off",
+        })
+    }
+}
+
+impl std::str::FromStr for ClipboardMode {
+    type Err = &'static str;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "bidirectional" => Ok(Self::Bidirectional),
+            "host-to-guest" => Ok(Self::HostToGuest),
+            "guest-to-host" => Ok(Self::GuestToHost),
+            "off" => Ok(Self::Off),
+            _ => Err("expected bidirectional, host-to-guest, guest-to-host or off"),
+        }
+    }
+}
+
 /// Creation can omit memory to use the verified installer default. Settings
 /// always carry an explicit amount of memory.
 #[derive(Debug, Clone, Copy)]
@@ -149,6 +205,7 @@ pub struct Resources<M = u32> {
     pub display: DisplayMode,
     pub resolution: Resolution,
     pub audio: AudioMode,
+    pub clipboard: ClipboardMode,
 }
 
 pub const DEFAULT_CPUS: u32 = 2;
@@ -202,6 +259,8 @@ pub struct Vm {
     pub resolution: Resolution,
     #[serde(default = "AudioMode::off")]
     pub audio: AudioMode,
+    #[serde(default = "ClipboardMode::off")]
+    pub clipboard: ClipboardMode,
     pub disk_gib: u32,
     pub iso: PathBuf,
     #[serde(default)]
@@ -385,6 +444,7 @@ impl Library {
             display: resources.display,
             resolution: resources.resolution,
             audio: resources.audio,
+            clipboard: resources.clipboard,
             disk_gib,
             iso,
             installer_id,
@@ -456,6 +516,7 @@ impl Library {
         lease.save()?;
         Ok(lease.vm)
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn set_resources(
         &self,
         id: Uuid,
@@ -464,14 +525,16 @@ impl Library {
         display: Option<DisplayMode>,
         resolution: Option<Resolution>,
         audio: Option<AudioMode>,
+        clipboard: Option<ClipboardMode>,
     ) -> Result<Vm> {
         ensure!(
             cpus.is_some()
                 || memory.is_some()
                 || display.is_some()
                 || resolution.is_some()
-                || audio.is_some(),
-            "specify CPU count, memory, display, resolution or audio"
+                || audio.is_some()
+                || clipboard.is_some(),
+            "specify CPU count, memory, display, resolution, audio or clipboard"
         );
         let mut lease = self.acquire(id)?;
         if let Some(n) = cpus {
@@ -488,6 +551,9 @@ impl Library {
         }
         if let Some(a) = audio {
             lease.vm.audio = a;
+        }
+        if let Some(c) = clipboard {
+            lease.vm.clipboard = c;
         }
         lease.save()?;
         Ok(lease.vm)
@@ -510,6 +576,7 @@ impl Library {
         lease.vm.display = resources.display;
         lease.vm.resolution = resources.resolution;
         lease.vm.audio = resources.audio;
+        lease.vm.clipboard = resources.clipboard;
         if let Some(path) = iso {
             let path = path.canonicalize()?;
             ensure!(
@@ -666,6 +733,7 @@ mod tests {
             display: DisplayMode::default(),
             resolution: Resolution::FullHd,
             audio: AudioMode::default(),
+            clipboard: ClipboardMode::default(),
             disk_gib: 32,
             installer_id: InstallerId::Debian,
             iso: "missing.iso".into(),
@@ -681,7 +749,22 @@ mod tests {
         assert_eq!(legacy["display"], "gpu");
         assert_eq!(legacy["resolution"], "1920x1080");
         assert_eq!(legacy["audio"], "on");
+        assert_eq!(legacy["clipboard"], "bidirectional");
         assert_eq!(legacy["shares"], serde_json::json!([]));
+        legacy.as_object_mut().unwrap().remove("clipboard");
+        let v09: Vm = serde_json::from_value(legacy.clone())?;
+        assert_eq!(v09.clipboard, ClipboardMode::Off);
+        for c in ClipboardMode::ALL {
+            let wire = match c {
+                ClipboardMode::Bidirectional => "bidirectional",
+                ClipboardMode::HostToGuest => "host-to-guest",
+                ClipboardMode::GuestToHost => "guest-to-host",
+                ClipboardMode::Off => "off",
+            };
+            assert_eq!(wire.parse::<ClipboardMode>(), Ok(c));
+            assert_eq!(serde_json::to_value(c)?, wire);
+        }
+        assert!(serde_json::from_str::<ClipboardMode>(r#""spice""#).is_err());
         legacy.as_object_mut().unwrap().remove("display");
         let v08: Vm = serde_json::from_value(legacy.clone())?;
         assert_eq!(v08.display, DisplayMode::Framebuffer);
@@ -742,6 +825,7 @@ mod tests {
                     display: DisplayMode::Framebuffer,
                     resolution: Resolution::HdPlus,
                     audio: AudioMode::Off,
+                    clipboard: ClipboardMode::Off,
                 },
                 None,
                 Network::offline(),
@@ -750,19 +834,31 @@ mod tests {
             .is_err()
         );
         assert!(
-            lib.set_resources(id, Some(1), None, None, None, None)
+            lib.set_resources(id, Some(1), None, None, None, None, None)
                 .is_err()
         );
         assert!(
-            lib.set_resources(id, None, None, Some(DisplayMode::Framebuffer), None, None)
+            lib.set_resources(
+                id,
+                None,
+                None,
+                Some(DisplayMode::Framebuffer),
+                None,
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            lib.set_resources(id, None, None, None, Some(Resolution::Hd), None, None)
                 .is_err()
         );
         assert!(
-            lib.set_resources(id, None, None, None, Some(Resolution::Hd), None)
+            lib.set_resources(id, None, None, None, None, Some(AudioMode::Off), None)
                 .is_err()
         );
         assert!(
-            lib.set_resources(id, None, None, None, None, Some(AudioMode::Off))
+            lib.set_resources(id, None, None, None, None, None, Some(ClipboardMode::Off))
                 .is_err()
         );
         let disk = lease.disk()?;
@@ -782,6 +878,7 @@ mod tests {
                 display: DisplayMode::Framebuffer,
                 resolution: Resolution::HdPlus,
                 audio: AudioMode::On,
+                clipboard: ClipboardMode::HostToGuest,
             },
             None,
             network.clone(),
@@ -790,56 +887,74 @@ mod tests {
         assert_eq!(lib.get(id)?.cpus, 3);
         assert_eq!(lib.get(id)?.display, DisplayMode::Framebuffer);
         assert_eq!(lib.get(id)?.audio, AudioMode::On);
-        assert!(lib.set_resources(id, None, None, None, None, None).is_err());
+        assert_eq!(lib.get(id)?.clipboard, ClipboardMode::HostToGuest);
+        assert!(
+            lib.set_resources(id, None, None, None, None, None, None)
+                .is_err()
+        );
         for n in [0, 9, u32::MAX] {
             assert!(
-                lib.set_resources(id, Some(n), Some(4096), None, None, None)
+                lib.set_resources(id, Some(n), Some(4096), None, None, None, None)
                     .is_err()
             );
         }
         assert!(
-            lib.set_resources(id, Some(8), Some(1024), None, None, None)
+            lib.set_resources(id, Some(8), Some(1024), None, None, None, None)
                 .is_err()
         );
         let unchanged = lib.get(id)?;
         assert_eq!((unchanged.cpus, unchanged.memory_mib), (3, 3072));
         for n in 1..=8 {
-            let updated = lib.set_resources(id, Some(n), None, None, None, None)?;
+            let updated = lib.set_resources(id, Some(n), None, None, None, None, None)?;
             assert_eq!((updated.cpus, updated.memory_mib), (n, 3072));
         }
         assert_eq!(
-            lib.set_resources(id, None, Some(8192), None, None, None)?
+            lib.set_resources(id, None, Some(8192), None, None, None, None)?
                 .cpus,
             8
         );
-        let updated = lib.set_resources(id, Some(5), Some(3072), None, None, None)?;
+        let updated = lib.set_resources(id, Some(5), Some(3072), None, None, None, None)?;
         assert_eq!((updated.cpus, updated.memory_mib), (5, 3072));
         assert_eq!(updated.display, DisplayMode::Framebuffer);
         assert_eq!(updated.resolution, Resolution::HdPlus);
-        let updated = lib.set_resources(id, None, None, Some(DisplayMode::Gpu), None, None)?;
+        let updated =
+            lib.set_resources(id, None, None, Some(DisplayMode::Gpu), None, None, None)?;
         assert_eq!(updated.display, DisplayMode::Gpu);
-        let updated = lib.set_resources(id, None, None, None, Some(Resolution::FullHd), None)?;
+        let updated =
+            lib.set_resources(id, None, None, None, Some(Resolution::FullHd), None, None)?;
         assert_eq!(
             (updated.cpus, updated.memory_mib, updated.resolution),
             (5, 3072, Resolution::FullHd)
         );
-        let updated = lib.set_resources(id, None, None, None, None, Some(AudioMode::Off))?;
+        let updated = lib.set_resources(id, None, None, None, None, Some(AudioMode::Off), None)?;
         assert_eq!(
             (
                 updated.cpus,
                 updated.memory_mib,
                 updated.display,
                 updated.resolution,
-                updated.audio
+                updated.audio,
+                updated.clipboard,
             ),
             (
                 5,
                 3072,
                 DisplayMode::Gpu,
                 Resolution::FullHd,
-                AudioMode::Off
+                AudioMode::Off,
+                ClipboardMode::HostToGuest,
             )
         );
+        let updated = lib.set_resources(
+            id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(ClipboardMode::GuestToHost),
+        )?;
+        assert_eq!(updated.clipboard, ClipboardMode::GuestToHost);
         assert_eq!(lib.get(id)?.network, network);
         lib.configure_network(id, NetworkMode::Off, None)?;
         assert_eq!(lib.get(id)?.network.forwards, vec![rule]);

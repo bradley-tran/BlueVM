@@ -1,5 +1,12 @@
 # Revision history of BlueVM
 
+## 0.10.0 -- 2026-12-20
+
+- Add host–guest **Shared clipboard** over a modern `virtio-console` (`virtio-serial`) PCI device (`1af4:1043`) exposing `com.redhat.spice.0` with the standard SPICE VDAgent (`qemu-vdagent`) clipboard protocol. Ubuntu Desktop 26.04.1 LTS works out of the box via pre-installed `spice-vdagent`; Debian 13.8.0 Xfce works after `sudo apt install spice-vdagent`.
+- Synchronize plain UTF-8 text (Windows CRLF ↔ Linux LF) and images (PNG and BMP ↔ Windows registered `PNG`, `CF_DIB`, and `CF_DIBV5`) up to 16 MiB, ignoring X11 `PRIMARY` / `SECONDARY` selections.
+- Automatically pause clipboard sync when the console window is closed and resume when reopened, plus a live **Clipboard** / **Clipboard paused** toolbar toggle (**Right Ctrl + B**) that persists across close/reopen and guest reboots within a VM session.
+- Add `--clipboard <bidirectional|host-to-guest|guest-to-host|off>` to `bluevm create` / `set` and a **Clipboard** section in **New VM** / **Settings**. New VMs default to **Bidirectional**; existing v0.1–v0.9 VMs keep clipboard **Off** until enabled.
+
 ## 0.9.0 -- 2026-12-20
 
 - Add a modern `virtio-gpu` 2D PCI display device (`1af4:1050`) with synthesized EDID 1.4, unifying Debian 13.8.0 Xfce and Ubuntu 26.04.1 LTS on Linux DRM/KMS with no guest packages required.
