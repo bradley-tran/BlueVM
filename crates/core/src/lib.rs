@@ -4,20 +4,21 @@ mod disk;
 pub use disk::Disk;
 mod snapshot;
 pub use snapshot::{MAX_DEPTH, SNAPSHOT_WARNING, Snapshot, Storage, validate_snapshot_name};
+mod installer;
 mod network;
 mod share;
 use anyhow::{Context, Result, bail, ensure};
+pub use installer::{INSTALLERS, Installer, InstallerId, verified_iso};
 pub use network::{Forward, Network, NetworkMode};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 pub use share::{
     GUEST_SHARE_ROOT, MAX_SHARES, SHARE_TAG, ShareAccess, SharedFolder, suggest_share_name,
     validate_share_name, validate_shares,
 };
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, Write},
-    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    io::Write,
+    os::windows::io::AsRawHandle,
     path::{Path, PathBuf},
 };
 pub use uuid::Uuid;
@@ -26,8 +27,6 @@ use windows_sys::Win32::System::{
     Ioctl::FSCTL_SET_SPARSE,
     Threading::{GetCurrentProcess, GetProcessAffinityMask},
 };
-pub const ISO_NAME: &str = "debian-live-13.8.0-amd64-xfce.iso";
-const HASH: &str = "99e40aa5a1602454f28042a1199852e90c283182f29ba3736cb4f3f0fe174dae";
 pub const DISK: &str = "disk.raw";
 pub const LOG: &str = "serial.log";
 pub const ERROR: &str = "last-error.txt";
@@ -105,10 +104,12 @@ impl std::str::FromStr for AudioMode {
     }
 }
 
+/// Creation can omit memory to use the verified installer default. Settings
+/// always carry an explicit amount of memory.
 #[derive(Debug, Clone, Copy)]
-pub struct Resources {
+pub struct Resources<M = u32> {
     pub cpus: u32,
-    pub memory_mib: u32,
+    pub memory_mib: M,
     pub resolution: Resolution,
     pub audio: AudioMode,
 }
@@ -164,6 +165,8 @@ pub struct Vm {
     pub audio: AudioMode,
     pub disk_gib: u32,
     pub iso: PathBuf,
+    #[serde(default)]
+    pub installer_id: InstallerId,
     pub installed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<Storage>,
@@ -209,33 +212,6 @@ impl Vm {
         );
         Ok(())
     }
-}
-
-pub fn verified_iso(path: &Path) -> Result<File> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .share_mode(1)
-        .open(path)
-        .with_context(|| format!("open installer {}", path.display()))?;
-    ensure!(
-        file.metadata()?.len() == 3847454720,
-        "expected {ISO_NAME} (incorrect size)"
-    );
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0; 1024 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    ensure!(
-        format!("{:x}", hasher.finalize()) == HASH,
-        "installer SHA-256 mismatch. Use the official {ISO_NAME}"
-    );
-    file.rewind()?;
-    Ok(file)
 }
 
 #[derive(Clone, Debug)]
@@ -347,7 +323,7 @@ impl Library {
         &self,
         name: String,
         iso: PathBuf,
-        resources: Resources,
+        resources: Resources<impl Into<Option<u32>>>,
         disk_gib: u32,
         network: Network,
         shares: Vec<SharedFolder>,
@@ -356,23 +332,28 @@ impl Library {
         let vm_dir = self.dir(id);
         validate_shares(&shares)?;
         let shares = share::resolve_all(shares, &vm_dir)?;
+        let iso = iso.canonicalize().context("locate installation ISO")?;
+        let (installer_id, _file) = verified_iso(&iso)?;
         let vm = Vm {
             version: 1,
             id,
             name,
             cpus: resources.cpus,
-            memory_mib: resources.memory_mib,
+            memory_mib: resources
+                .memory_mib
+                .into()
+                .unwrap_or(installer_id.image().default_memory_mib),
             resolution: resources.resolution,
             audio: resources.audio,
             disk_gib,
-            iso: iso.canonicalize().context("locate Debian ISO")?,
+            iso,
+            installer_id,
             installed: false,
             storage: None,
             network,
             shares,
         };
         vm.validate()?;
-        verified_iso(&vm.iso)?;
         self.insert(vm)
     }
     fn insert(&self, vm: Vm) -> Result<Vm> {
@@ -482,7 +463,11 @@ impl Library {
         lease.vm.audio = resources.audio;
         if let Some(path) = iso {
             let path = path.canonicalize()?;
-            verified_iso(&path)?;
+            ensure!(
+                !lease.vm.installed,
+                "cannot replace the ISO of an installed VM"
+            );
+            lease.vm.installer_id.open(&path)?;
             lease.vm.iso = path;
         }
         lease.save()
@@ -632,6 +617,7 @@ mod tests {
             resolution: Resolution::FullHd,
             audio: AudioMode::default(),
             disk_gib: 32,
+            installer_id: InstallerId::Debian,
             iso: "missing.iso".into(),
             installed: false,
             storage: None,
@@ -645,6 +631,11 @@ mod tests {
         assert_eq!(legacy["resolution"], "1920x1080");
         assert_eq!(legacy["audio"], "on");
         assert_eq!(legacy["shares"], serde_json::json!([]));
+        legacy.as_object_mut().unwrap().remove("installer_id");
+        assert_eq!(
+            serde_json::from_value::<Vm>(legacy.clone())?.installer_id,
+            InstallerId::Debian
+        );
         legacy.as_object_mut().unwrap().remove("shares");
         let v06: Vm = serde_json::from_value(legacy.clone())?;
         assert!(v06.shares.is_empty());

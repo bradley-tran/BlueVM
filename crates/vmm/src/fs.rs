@@ -765,6 +765,7 @@ mod tests {
             resolution: Resolution::Hd,
             audio: AudioMode::Off,
             disk_gib: 16,
+            installer_id: Default::default(),
             iso: "unused.iso".into(),
             installed: true,
             storage: None,

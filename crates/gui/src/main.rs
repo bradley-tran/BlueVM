@@ -4,8 +4,8 @@ mod tests;
 mod view;
 use anyhow::{Context, Result};
 use bluevm_core::{
-    AudioMode, DEFAULT_CPUS, Forward, GUEST_SHARE_ROOT, Library, MAX_SHARES, Network, NetworkMode,
-    Resolution, Resources, ShareAccess, SharedFolder, Uuid, Vm,
+    AudioMode, DEFAULT_CPUS, Forward, GUEST_SHARE_ROOT, INSTALLERS, InstallerId, Library,
+    MAX_SHARES, Network, NetworkMode, Resolution, Resources, ShareAccess, SharedFolder, Uuid, Vm,
     control::{self, Action, State},
     suggest_share_name, validate_shares,
 };
@@ -97,6 +97,8 @@ impl Default for ShareDraft {
 struct Form {
     name: String,
     iso: String,
+    candidate: Option<InstallerId>,
+    ram_edited: bool,
     cpus: u32,
     ram: String,
     resolution: Resolution,
@@ -159,8 +161,13 @@ impl Default for Form {
         Self {
             name: String::new(),
             iso: String::new(),
+            candidate: None,
+            ram_edited: false,
             cpus: DEFAULT_CPUS,
-            ram: "4096".into(),
+            ram: InstallerId::default()
+                .image()
+                .default_memory_mib
+                .to_string(),
             resolution: Resolution::default(),
             audio: AudioMode::default(),
             disk: "32".into(),
@@ -199,6 +206,8 @@ enum Msg {
     SnapshotName(String),
     KeepCurrent(bool),
     Iso(String),
+    Detected(String, Option<InstallerId>),
+    Download(InstallerId),
     Cpus(u32),
     Resolution(Resolution),
     Audio(AudioMode),
@@ -263,9 +272,15 @@ impl App {
     }
     fn matching(&self) -> impl Iterator<Item = &Item> {
         let needle = self.search.trim().to_lowercase();
-        self.items
-            .iter()
-            .filter(move |i| i.vm.name.to_lowercase().contains(&needle))
+        self.items.iter().filter(move |i| {
+            i.vm.name.to_lowercase().contains(&needle)
+                || i.vm
+                    .installer_id
+                    .image()
+                    .name
+                    .to_lowercase()
+                    .contains(&needle)
+        })
     }
     fn name_error(&self) -> Option<String> {
         if let Err(e) = bluevm_core::validate_name(&self.form.name) {
@@ -414,6 +429,8 @@ impl App {
                     self.form = Form {
                         name: i.vm.name.clone(),
                         iso: i.vm.iso.display().to_string(),
+                        candidate: Some(i.vm.installer_id),
+                        ram_edited: true,
                         cpus: i.vm.cpus,
                         ram: i.vm.memory_mib.to_string(),
                         resolution: i.vm.resolution,
@@ -443,11 +460,71 @@ impl App {
             Msg::Name(v) => self.form.name = v,
             Msg::SnapshotName(v) => self.snapshot_name = v,
             Msg::KeepCurrent(v) => self.keep_current = v,
-            Msg::Iso(v) => self.form.iso = v,
+            Msg::Download(id) => {
+                use windows_sys::Win32::UI::{
+                    Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL,
+                };
+                let url: Vec<u16> = id.image().download_url.encode_utf16().chain([0]).collect();
+                // SAFETY: only a static, NUL-terminated catalog HTTPS URL is passed.
+                let result = unsafe {
+                    ShellExecuteW(
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        url.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        SW_SHOWNORMAL,
+                    )
+                };
+                if result as isize <= 32 {
+                    self.error = Some(format!(
+                        "Could not open your browser. Download from {}",
+                        id.image().download_url
+                    ));
+                }
+            }
+            Msg::Iso(path) => {
+                self.form.iso = path.clone();
+                if self.page == Page::Create {
+                    self.form.candidate = None;
+                    if !self.form.ram_edited {
+                        self.form.ram = InstallerId::default()
+                            .image()
+                            .default_memory_mib
+                            .to_string();
+                    }
+                    if !path.is_empty() {
+                        return Task::perform(
+                            async move {
+                                let p = path.clone();
+                                let id = blocking(move || {
+                                    Ok(InstallerId::candidate(std::fs::metadata(p)?.len()))
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                (path, id)
+                            },
+                            |(path, id)| Msg::Detected(path, id),
+                        );
+                    }
+                }
+            }
+            Msg::Detected(path, id) if self.page == Page::Create && self.form.iso == path => {
+                self.form.candidate = id;
+                if !self.form.ram_edited
+                    && let Some(id) = id
+                {
+                    self.form.ram = id.image().default_memory_mib.to_string();
+                }
+            }
             Msg::Cpus(v) => self.form.cpus = v,
             Msg::Resolution(r) => self.form.resolution = r,
             Msg::Audio(a) => self.form.audio = a,
-            Msg::Ram(v) => self.form.ram = v,
+            Msg::Ram(v) => {
+                self.form.ram_edited = true;
+                self.form.ram = v
+            }
             Msg::Disk(v) => self.form.disk = v,
             Msg::Network(mode) => self.form.mode = mode,
             Msg::AddForward => self.form.forwards.push(Default::default()),
@@ -523,7 +600,7 @@ impl App {
                     self.page = Page::Create
                 }
                 if self.page == Page::Create || self.selected().is_some_and(|i| !i.vm.installed) {
-                    self.form.iso = path.display().to_string();
+                    return self.update(Msg::Iso(path.display().to_string()));
                 }
             }
             Msg::Submit | Msg::Control(_) | Msg::Start => {
@@ -539,7 +616,7 @@ impl App {
                         Msg::Start => "Starting the VM…",
                         Msg::Submit if page == Page::Compact => "Consolidating disk layers…",
                         Msg::Submit if page == Page::Create => {
-                            "Verifying Debian and creating the disk…"
+                            "Verifying the installation image and creating the disk…"
                         }
                         _ => "Working…",
                     }
@@ -558,14 +635,24 @@ impl App {
                                     let vm = lib.create(
                                         form.name,
                                         form.iso.into(),
-                                        resources,
+                                        Resources {
+                                            memory_mib: form
+                                                .ram_edited
+                                                .then_some(resources.memory_mib),
+                                            cpus: resources.cpus,
+                                            resolution: resources.resolution,
+                                            audio: resources.audio,
+                                        },
                                         disk,
                                         network,
                                         shares,
                                     )?;
                                     return Ok((
                                         vm.id,
-                                        "VM created. Start it to install Debian.".into(),
+                                        format!(
+                                            "VM created. Start it to install {}.",
+                                            vm.installer_id.image().name
+                                        ),
                                     ));
                                 }
                                 let id = id.context("select a VM")?;
@@ -639,9 +726,9 @@ impl App {
                                 Action::Show => "Console opened.",
                                 Action::Force => "Power off requested.",
                                 Action::Restart => {
-                                    "Restart requested. Confirm shutdown in Debian if prompted."
+                                    "Restart requested. Confirm shutdown in the guest if prompted."
                                 }
-                                _ => "Shutdown requested. Confirm in Debian if prompted.",
+                                _ => "Shutdown requested. Confirm in the guest if prompted.",
                             }
                             .into(),
                         ))

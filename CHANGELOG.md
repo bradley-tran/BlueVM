@@ -1,5 +1,12 @@
 # Revision history of BlueVM
 
+## 0.8.0 -- 2026-12-20
+
+- Add Ubuntu Desktop 26.04.1 LTS amd64 alongside Debian Live 13.8.0 Xfce. Boot Ubuntu through Casper and use the Linux simpledrm driver for GNOME on the software framebuffer.
+- Discover supported images and publisher links in the manager or with `bluevm images [--json]`. Identify local ISOs by size and SHA-256, including renamed files.
+- Default Ubuntu to 6144 MiB RAM. Warn when Ubuntu has fewer than 2 vCPUs, less than 6144 MiB RAM or a disk under 25 GiB. Explicit settings are preserved.
+- Record `installer_id` in VM metadata and CLI JSON. Existing RAW and snapshot-backed VMs default to Debian. Follow installed kernel links and recover matching versioned kernel and initrd pairs when the links are absent.
+
 ## 0.7.0 -- 2026-12-20
 
 - Share Windows host folders with Debian 13.8.0 via an aggregate modern `virtio-fs` PCI device (`1af4:105a`, tag `bluevm`) backed by OpenVMM's `fuse` and `lxutil` crates.

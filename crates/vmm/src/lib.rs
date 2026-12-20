@@ -16,7 +16,7 @@ mod tablet;
 mod topology;
 use anyhow::{Context, Result, ensure};
 pub use audio::AudioSession;
-use bluevm_core::{LOG, Lease, verified_iso};
+use bluevm_core::{LOG, Lease};
 use devices::Board;
 use machine::Machine;
 pub use machine::{doctor, smoke_test};
@@ -77,7 +77,7 @@ pub fn run(
     ready: impl FnOnce(),
 ) -> Result<Exit> {
     let disk = Arc::new(lease.disk()?);
-    let (boot, iso) = if let Some(b) = boot::installed(&disk)? {
+    let (boot, iso) = if let Some(b) = boot::installed(&disk, lease.vm.installer_id)? {
         if !lease.vm.installed {
             lease.vm.installed = true;
             lease.save()?;
@@ -86,10 +86,10 @@ pub fn run(
     } else {
         ensure!(
             !lease.vm.installed,
-            "cannot find installed Debian root. Refusing to boot the installer over an installed disk"
+            "cannot find installed Linux root. Refusing to boot the installer over an installed disk"
         );
-        let mut f = verified_iso(&lease.vm.iso)?;
-        (boot::live(&mut f)?, Some(f))
+        let mut f = lease.vm.installer_id.open(&lease.vm.iso)?;
+        (boot::live(&mut f, lease.vm.installer_id)?, Some(f))
     };
     let disk = Arc::into_inner(disk).context("boot reader still holds the disk")?;
     let machine = Machine::new(lease.vm.memory_mib, lease.vm.cpus, lease.vm.resolution)?;

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    AudioMode, DISK, Network, Resolution,
+    AudioMode, DISK, InstallerId, Network, Resolution,
     control::{self, State},
 };
 
@@ -17,6 +17,7 @@ fn setup() -> Result<(tempfile::TempDir, Library, Uuid)> {
         resolution: Resolution::Hd,
         audio: AudioMode::Off,
         disk_gib: 16,
+        installer_id: Default::default(),
         iso: "unavailable.iso".into(),
         installed: true,
         network: Network::offline(),
@@ -162,5 +163,26 @@ fn depth_limit_and_missing_parent() -> Result<()> {
     fs::remove_file(&path)?;
     assert!(lib.acquire(id)?.disk().is_err());
     assert!(!path.exists());
+    Ok(())
+}
+
+#[test]
+fn installer_survives_snapshot_operations_and_legacy_v2_defaults_to_debian() -> Result<()> {
+    let (_temp, lib, id) = setup()?;
+    let mut lease = lib.acquire(id)?;
+    lease.vm.installer_id = InstallerId::Ubuntu;
+    lease.save()?;
+    drop(lease);
+    let snap = lib.create_snapshot(id, "before update".into())?;
+    lib.restore_snapshot(id, snap.id, true)?;
+    let vm = lib.get(id)?;
+    assert_eq!(vm.version, 2);
+    assert_eq!(vm.installer_id, InstallerId::Ubuntu);
+    let mut legacy = serde_json::to_value(&vm)?;
+    legacy.as_object_mut().unwrap().remove("installer_id");
+    let vm: Vm = serde_json::from_value(legacy)?;
+    vm.validate()?;
+    assert_eq!(vm.installer_id, InstallerId::Debian);
+    assert_eq!(vm.snapshots().len(), 2);
     Ok(())
 }

@@ -46,6 +46,44 @@ fn virtqueue_write_flush_read_and_interrupt() -> Result<()> {
 }
 
 #[test]
+fn maximum_advertised_read_leaves_room_for_header_and_status() -> Result<()> {
+    let ram = Ram::new(8 << 20)?;
+    for ro in [true, false] {
+        let file = tempfile::tempfile()?;
+        file.set_len(MAX_IO as u64)?;
+        let mut block = Function::block(Disk::raw(file)?, ro);
+        let flags = block.io(&ram, 0, 4, None)?;
+        assert_eq!(flags & 6, 6);
+        block.io(&ram, 4, 4, Some(flags))?;
+        assert_eq!(block.io(&ram, 28, 4, None)?, SIZE_MAX);
+        assert_eq!(block.io(&ram, 32, 4, None)?, SEG_MAX);
+        block.io(&ram, 8, 4, Some(1))?;
+        descriptor(&ram, 0, 0x3000, 16, 1, 1)?;
+        for i in 0..SEG_MAX as u16 {
+            descriptor(
+                &ram,
+                i + 1,
+                0x5000 + u64::from(i) * u64::from(SIZE_MAX),
+                SIZE_MAX,
+                3,
+                i + 2,
+            )?;
+        }
+        descriptor(&ram, SEG_MAX as u16 + 1, 0x4000, 1, 2, 0)?;
+        ram.put(0x4000, &[0xff])?;
+        let avail = PAGE + u64::from(Q) * 16;
+        ram.put(avail + 2, &1u16.to_le_bytes())?;
+        block.io(&ram, 16, 2, Some(0))?;
+        assert_eq!(ram.read::<1>(0x4000)?, [0]);
+        assert_eq!(
+            u32::from_le_bytes(ram.read(2 * PAGE + 8)?),
+            MAX_IO as u32 + 1
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn reject_invalid_io_and_cycles() -> Result<()> {
     let file = tempfile::tempfile()?;
     file.set_len(512)?;

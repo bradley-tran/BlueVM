@@ -157,10 +157,40 @@ fn value<'a>(title: &'a str, content: impl Into<String>) -> Ui<'a> {
     .into()
 }
 
+fn download_link<'a>(id: InstallerId, title: &'a str) -> Ui<'a> {
+    button(
+        row![
+            text(title).size(14).style(accent),
+            icon('\u{e8a7}').size(12).style(accent)
+        ]
+        .spacing(7)
+        .align_y(Center),
+    )
+    .on_press(Msg::Download(id))
+    .style(button::text)
+    .into()
+}
+
+fn downloads<'a>() -> Ui<'a> {
+    let mut images = Column::new().spacing(10);
+    for image in &INSTALLERS {
+        let info = column![
+            text(image.name).size(15).font(strong()),
+            hint(format!(
+                "{} GiB RAM    ·    {:.1} GB ISO",
+                image.default_memory_mib / 1024,
+                image.size_bytes as f64 / 1e9
+            ))
+        ]
+        .spacing(2)
+        .width(Fill);
+        images = images
+            .push(row![info, download_link(image.installer_id, "Download ISO")].align_y(Center));
+    }
+    images.into()
+}
+
 fn welcome<'a>() -> Ui<'a> {
-    let defaults =
-        format!("{DEFAULT_CPUS} vCPUs    ·    4 GiB memory    ·    32 GiB disk    ·    1280 × 720");
-    let media = column![text(bluevm_core::ISO_NAME).size(14), hint(defaults)].spacing(7);
     let actions = row![
         action("Create a VM", Msg::Navigate(Page::Create)),
         action("Choose ISO", Msg::Pick).style(outline)
@@ -169,8 +199,8 @@ fn welcome<'a>() -> Ui<'a> {
     let body = column![
         icon('\u{e968}').size(42).style(accent),
         heading("Create your first virtual machine"),
-        text("Run Debian Xfce on this PC. Choose the Debian Live image to get started.").size(16),
-        section('\u{e7f4}', "Debian Live Xfce", media),
+        text("Choose a local ISO or download one from the publisher.").size(16),
+        section('\u{e7f4}', "Supported installers", downloads()),
         actions,
         hint("You can also drop an ISO onto this window.")
     ]
@@ -204,6 +234,10 @@ impl App {
                 icon('\u{e7f4}').size(19).style(quiet),
                 column![
                     text(&item.vm.name).font(strong()).size(15).width(Fill),
+                    hint(match item.vm.installer_id {
+                        InstallerId::Debian => "Debian 13.8.0 Xfce",
+                        InstallerId::Ubuntu => "Ubuntu 26.04.1 LTS",
+                    }),
                     status(item.state)
                 ]
                 .spacing(3)
@@ -343,7 +377,9 @@ impl App {
         let mut head = row![
             column![
                 text(&vm.name).font(strong()).size(25).width(Fill),
-                status(item.state)
+                row![status(item.state), hint(vm.installer_id.image().name)]
+                    .spacing(12)
+                    .align_y(Center)
             ]
             .spacing(5)
             .width(Fill)
@@ -363,6 +399,9 @@ impl App {
         }
         if let Some(warning) = bluevm_core::cpu_warning(vm.cpus) {
             body = body.push(text(warning).style(text::warning).size(14))
+        }
+        if let Some(warning) = vm.installer_id.warning(vm.cpus, vm.memory_mib, vm.disk_gib) {
+            body = body.push(text(warning).style(text::warning).size(14));
         }
         if item.state == State::Running {
             let display: Ui<'_> = if let Some(handle) = &self.preview {
@@ -404,14 +443,23 @@ impl App {
             );
         }
         if !vm.installed {
+            let (title, action) = match vm.installer_id {
+                InstallerId::Debian => (
+                    "Install Debian Xfce",
+                    "Open Install Debian on the live desktop. Choose Erase disk",
+                ),
+                InstallerId::Ubuntu => (
+                    "Install Ubuntu Desktop",
+                    "Choose Install Ubuntu and Interactive installation. Choose Erase disk and install Ubuntu",
+                ),
+            };
             let instructions = format!(
-                "Open Install Debian on the live desktop. Choose Erase disk on the {} GiB \
-                 virtual disk (/dev/vda), keep unencrypted ext4, then restart.",
+                "{action} on the {} GiB virtual disk (/dev/vda). Keep unencrypted ext4 without LVM, then restart.",
                 vm.disk_gib
             );
             let source = vm.iso.file_name().unwrap_or_default().to_string_lossy();
             let guide = column![text(instructions).size(14), hint(source)].spacing(7);
-            body = body.push(section('\u{e946}', "Install Debian Xfce", guide));
+            body = body.push(section('\u{e946}', title, guide));
         }
         let (w, h) = vm.resolution.dimensions();
         body = body.push(section(
@@ -728,7 +776,7 @@ impl App {
         let mut valid = true;
         if creating {
             general = general.push(label("Name")).push(
-                text_input("Debian", &f.name)
+                text_input("VM name", &f.name)
                     .on_input(Msg::Name)
                     .padding(8)
                     .size(15),
@@ -756,9 +804,34 @@ impl App {
                     ]
                     .spacing(10),
                 )
-                .push(hint(format!("Required image    {}", bluevm_core::ISO_NAME)));
+                .push(hint(if !creating {
+                    format!(
+                        "Required image    {}",
+                        f.candidate.unwrap_or_default().image().filename
+                    )
+                } else if let Some(id) = f.candidate {
+                    format!("{}    ·    SHA-256 checked on creation", id.image().name)
+                } else {
+                    "Choose a supported image. BlueVM checks its size and SHA-256.".into()
+                }));
+            if creating {
+                general = general
+                    .push(rule::horizontal(1))
+                    .push(label("Supported installers"))
+                    .push(
+                        iced::widget::Row::with_children(
+                            INSTALLERS
+                                .iter()
+                                .map(|image| download_link(image.installer_id, image.name)),
+                        )
+                        .spacing(8),
+                    );
+            }
         } else {
-            general = general.push(value("Boot source", "Installed Debian Xfce"))
+            general = general.push(value(
+                "Boot source",
+                format!("Installed {}", f.candidate.unwrap_or_default().image().name),
+            ))
         }
         let mut fields = row![
             column![
@@ -805,6 +878,12 @@ impl App {
         if let Some(w) = bluevm_core::cpu_warning(f.cpus) {
             hardware = hardware.push(text(w).size(14).style(text::warning))
         }
+        if let Some(id) = f.candidate
+            && let (Ok(resources), Ok(disk)) = (f.resources(), f.disk_size())
+            && let Some(warning) = id.warning(f.cpus, resources.memory_mib, disk)
+        {
+            hardware = hardware.push(text(warning).size(13).style(text::warning));
+        }
         if let Err(e) = f.resources() {
             valid = false;
             hardware = hardware.push(text(e.to_string()).size(13).style(text::danger))
@@ -814,7 +893,7 @@ impl App {
                 valid = false;
                 hardware = hardware.push(text(e.to_string()).size(13).style(text::danger))
             }
-            hardware = hardware.push(hint("The sparse disk grows as Debian writes data."))
+            hardware = hardware.push(hint("The sparse disk grows as the guest writes data."))
         } else {
             hardware = hardware.push(value("Virtual disk", format!("{} GiB", f.disk)))
         }
@@ -910,7 +989,7 @@ impl App {
         let mut shared = column![
             row![
                 container(hint(
-                    "Exposed under /mnt/shared/<name> inside Debian. New folders start read-only."
+                    "Exposed under /mnt/shared/<name> inside the guest. New folders start read-only."
                 ))
                 .width(Fill),
                 add_share
@@ -971,7 +1050,7 @@ impl App {
         if has_rw {
             shared = shared.push(
                 text(
-                    "Read-write folders allow Debian to modify and delete Windows files directly.",
+                    "Read-write folders allow the guest to modify and delete Windows files directly.",
                 )
                 .size(13)
                 .style(text::warning),
@@ -1013,7 +1092,10 @@ impl App {
                 .height(Fill),
             rule::horizontal(1),
             row![
-                hint("Debian Xfce    ·    x86-64"),
+                hint(format!(
+                    "{}    ·    x86-64",
+                    f.candidate.map_or("Linux", |id| id.image().name)
+                )),
                 space().width(Fill),
                 action("Cancel", Msg::Navigate(Page::Home)).style(outline),
                 save
@@ -1041,7 +1123,7 @@ impl App {
             (
                 "Force power off?",
                 format!(
-                    "Forcing {name} off may cause data loss. Shut down from Debian when possible."
+                    "Forcing {name} off may cause data loss. Shut down from the guest when possible."
                 ),
                 "Force off",
             )

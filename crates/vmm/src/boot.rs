@@ -1,7 +1,7 @@
 //! Direct Linux boot. Both media readers operate on the already locked files.
 use crate::machine::*;
 use anyhow::{Context, Result, bail, ensure};
-use bluevm_core::Disk;
+use bluevm_core::{Disk, InstallerId};
 use ext4_view::{Ext4, Ext4Read};
 use std::{
     fs::File,
@@ -52,19 +52,33 @@ pub struct Boot {
     pub kernel: Vec<u8>,
     pub initrd: Vec<u8>,
     pub args: String,
+    pub installer: InstallerId,
 }
-pub fn live(iso: &mut File) -> Result<Boot> {
+pub fn live(iso: &mut File, installer: InstallerId) -> Result<Boot> {
     let pvd = read(iso, 16 * 2048, 2048)?;
     ensure!(
         &pvd[..6] == b"\x01CD001",
         "invalid ISO9660 primary descriptor"
     );
     let root = extent(iso, &pvd[156..])?;
-    let dir = iso_entry(iso, &root, "LIVE")?;
+    let (directory, initrd, args) = match installer {
+        InstallerId::Debian => (
+            "LIVE",
+            "INITRD.IMG",
+            "boot=live components live-media=/dev/vdb noeject",
+        ),
+        InstallerId::Ubuntu => (
+            "CASPER",
+            "INITRD",
+            "boot=casper live-media=/dev/vdb noprompt",
+        ),
+    };
+    let dir = iso_entry(iso, &root, directory)?;
     Ok(Boot {
+        installer,
         kernel: iso_entry(iso, &dir, "VMLINUZ")?,
-        initrd: iso_entry(iso, &dir, "INITRD.IMG")?,
-        args: "boot=live components live-media=/dev/vdb noeject".into(),
+        initrd: iso_entry(iso, &dir, initrd)?,
+        args: args.into(),
     })
 }
 struct Slice {
@@ -128,7 +142,97 @@ fn partitions(disk: &Disk) -> Result<Vec<(u64, u64)>> {
     }
     Ok(out)
 }
-pub fn installed(disk: &Arc<Disk>) -> Result<Option<Boot>> {
+fn os_id(release: &str) -> Option<&str> {
+    release.lines().find_map(|line| {
+        line.strip_prefix("ID=")
+            .map(|v| v.trim().trim_matches(['\'', '"']))
+    })
+}
+
+fn matches_guest(fs: &Ext4, installer: InstallerId) -> Result<bool> {
+    let release = "/etc/os-release";
+    if fs.exists(release)? {
+        ensure!(
+            fs.metadata(release)?.len() <= 64 * 1024,
+            "oversized os-release"
+        );
+        let contents = fs.read_to_string(release)?;
+        if let Some(id) = os_id(&contents) {
+            let expected = match installer {
+                InstallerId::Debian => "debian",
+                InstallerId::Ubuntu => "ubuntu",
+            };
+            if matches!(id, "debian" | "ubuntu") {
+                ensure!(
+                    id == expected,
+                    "Installed {id} root does not match the configured {expected} image"
+                );
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+    }
+    // Preserve older Debian disks. Ubuntu also ships debian_version.
+    Ok(installer == InstallerId::Debian && fs.exists("/etc/debian_version")?)
+}
+
+// Compare numeric components so 6.10 wins over 6.9 and -101 over -99.
+fn version_key(s: &str) -> Vec<u32> {
+    s.split(|c: char| !c.is_ascii_digit())
+        .filter_map(|n| n.parse().ok())
+        .collect()
+}
+
+fn pair_versions(kernel: &str, initrd: &str) -> bool {
+    let k = kernel.rsplit('/').next().unwrap().strip_prefix("vmlinuz-");
+    let i = initrd
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .strip_prefix("initrd.img-");
+    k == i
+}
+
+fn boot_pair(fs: &Ext4) -> Result<(String, String)> {
+    // Respect the distribution's active links, including deliberate rollbacks.
+    for dir in ["", "/boot"] {
+        let k = format!("{dir}/vmlinuz");
+        let i = format!("{dir}/initrd.img");
+        if fs.exists(&k)? && fs.exists(&i)? {
+            let kernel = fs.canonicalize(&k)?;
+            let initrd = fs.canonicalize(&i)?;
+            if pair_versions(kernel.to_str()?, initrd.to_str()?) {
+                return Ok((k, i));
+            }
+        }
+    }
+    let mut best = None;
+    for entry in fs.read_dir("/boot")? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Ok(name) = name.as_str() else { continue };
+        let Some(version) = name.strip_prefix("vmlinuz-") else {
+            continue;
+        };
+        if !version.starts_with(|c: char| c.is_ascii_digit()) || version.ends_with(".old") {
+            continue;
+        }
+        let initrd = format!("/boot/initrd.img-{version}");
+        let kernel = format!("/boot/{name}");
+        let key = version_key(version);
+        if fs.exists(&initrd)?
+            && fs.exists(&kernel)?
+            && best.as_ref().is_none_or(|(previous, _, _)| key > *previous)
+        {
+            best = Some((key, kernel, initrd));
+        }
+    }
+    best.map(|(_, k, i)| (k, i)).context(
+        "missing matching kernel and initrd on the ext4 root. Keep /boot on the root partition",
+    )
+}
+
+pub fn installed(disk: &Arc<Disk>, installer: InstallerId) -> Result<Option<Boot>> {
     for (start, len) in partitions(disk)? {
         if len < 2048 {
             continue;
@@ -144,21 +248,18 @@ pub fn installed(disk: &Arc<Disk>) -> Result<Option<Boot>> {
             len,
         }))
         .context("read ext4")?;
-        if !fs.exists("/etc/debian_version")? {
+        if !matches_guest(&fs, installer)? {
             continue;
         }
-        let get = |name: &str| -> Result<Vec<u8>> {
-            let path = if fs.exists(name)? {
-                name.to_owned()
-            } else {
-                format!("/boot{name}")
-            };
-            ensure!(fs.metadata(&path)?.len() <= 256 << 20, "oversized {name}");
-            Ok(fs.read(&path)?)
+        let (kernel, initrd) = boot_pair(&fs)?;
+        let get = |path: &str| -> Result<Vec<u8>> {
+            ensure!(fs.metadata(path)?.len() <= 256 << 20, "oversized {path}");
+            Ok(fs.read(path)?)
         };
         return Ok(Some(Boot {
-            kernel: get("/vmlinuz")?,
-            initrd: get("/initrd.img")?,
+            installer,
+            kernel: get(&kernel)?,
+            initrd: get(&initrd)?,
             args: format!("root=UUID={} ro rootwait", fs.uuid()),
         }));
     }
@@ -168,7 +269,13 @@ const PARAMS: u64 = 0x7000;
 const KERNEL: u64 = 0x100000;
 const CMD: u64 = 0x20000;
 
-fn cmdline(cpus: u32, boot_args: &str, mount_shares: bool) -> String {
+fn cmdline(installer: InstallerId, cpus: u32, boot_args: &str, mount_shares: bool) -> String {
+    // Ubuntu GNOME needs a DRM device. Its kernel binds simpledrm to our
+    // linear framebuffer, while Debian uses the original vesafb path.
+    let graphics = match installer {
+        InstallerId::Debian => "nomodeset ",
+        InstallerId::Ubuntu => "",
+    };
     let interrupts = if cpus == 1 {
         "noapic nolapic"
     } else {
@@ -184,7 +291,7 @@ fn cmdline(cpus: u32, boot_args: &str, mount_shares: bool) -> String {
         String::new()
     };
     format!(
-        "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 console=tty0 {interrupts} pci=conf1,nocrs,noacpi tsc=reliable clocksource=tsc i8042.nopnp reboot=k nomodeset plymouth.enable=0 {shares}{boot_args} \0"
+        "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 console=tty0 {interrupts} pci=conf1,nocrs,noacpi tsc=reliable clocksource=tsc i8042.nopnp reboot=k {graphics}plymouth.enable=0 {shares}{boot_args} \0"
     )
 }
 
@@ -209,7 +316,7 @@ pub fn load(m: &Machine, boot: &Boot, mount_shares: bool) -> Result<()> {
         initrd > KERNEL as usize + payload.len().max(u32_at(k, 0x260) as usize),
         "insufficient boot memory"
     );
-    let cmd = cmdline(m.cpus, &boot.args, mount_shares);
+    let cmd = cmdline(boot.installer, m.cpus, &boot.args, mount_shares);
     ensure!(
         cmd.len() <= u32_at(k, 0x238) as usize,
         "kernel command line too long"
@@ -334,13 +441,106 @@ mod tests {
     use super::*;
     #[test]
     fn cmdline_includes_share_mount_only_when_active() {
-        let without = cmdline(2, "root=UUID=abc ro rootwait", false);
+        let without = cmdline(InstallerId::Debian, 2, "root=UUID=abc ro rootwait", false);
         assert!(!without.contains("systemd.mount-extra="));
         assert!(without.ends_with("root=UUID=abc ro rootwait \0"));
 
-        let with = cmdline(2, "root=UUID=abc ro rootwait", true);
+        let with = cmdline(InstallerId::Debian, 2, "root=UUID=abc ro rootwait", true);
         assert!(with.contains("systemd.mount-extra=bluevm:/mnt/shared:virtiofs:defaults,nofail "));
         assert!(with.ends_with("root=UUID=abc ro rootwait \0"));
+    }
+
+    #[test]
+    fn guest_identity_and_kernel_versions() {
+        assert_eq!(
+            os_id("NAME=Ubuntu\nID=\"ubuntu\"\nID_LIKE=debian"),
+            Some("ubuntu")
+        );
+        assert_eq!(os_id("ID=debian\nVERSION_ID=13"), Some("debian"));
+        assert_eq!(os_id("ID_LIKE=debian"), None);
+        assert!(pair_versions(
+            "/boot/vmlinuz-7.0.0-30-generic",
+            "/boot/initrd.img-7.0.0-30-generic"
+        ));
+        assert!(!pair_versions(
+            "/vmlinuz-7.0.0-31-generic",
+            "/boot/initrd.img-7.0.0-30-generic"
+        ));
+        assert!(version_key("6.10.0-9-amd64") > version_key("6.9.0-10-amd64"));
+        assert!(version_key("7.0.0-103-generic") > version_key("7.0.0-98-generic"));
+    }
+
+    // Synthetic ISO9660 records for the two live image layouts.
+    fn record(name: &str, sector: u32, len: u32) -> Vec<u8> {
+        let mut rec = vec![0u8; 33 + name.len()];
+        rec[0] = rec.len() as u8;
+        rec[2..6].copy_from_slice(&sector.to_le_bytes());
+        rec[10..14].copy_from_slice(&len.to_le_bytes());
+        rec[32] = name.len() as u8;
+        rec[33..].copy_from_slice(name.as_bytes());
+        rec
+    }
+
+    #[test]
+    fn installer_layouts_and_command_lines() -> Result<()> {
+        use std::io::Write;
+        for (id, dir, initrd, args) in [
+            (
+                InstallerId::Debian,
+                "LIVE",
+                "INITRD.IMG;1",
+                "boot=live components live-media=/dev/vdb noeject",
+            ),
+            (
+                InstallerId::Ubuntu,
+                "CASPER",
+                "INITRD.;1",
+                "boot=casper live-media=/dev/vdb noprompt",
+            ),
+        ] {
+            let mut f = tempfile::tempfile()?;
+            let files = [record("VMLINUZ.;1", 19, 3), record(initrd, 20, 4)].concat();
+            let root = record(dir, 18, files.len() as u32);
+            f.seek(SeekFrom::Start(16 * 2048))?;
+            f.write_all(b"\x01CD001")?;
+            f.seek(SeekFrom::Start(16 * 2048 + 156))?;
+            f.write_all(&record("X", 17, root.len() as u32))?;
+            f.seek(SeekFrom::Start(17 * 2048))?;
+            f.write_all(&root)?;
+            f.seek(SeekFrom::Start(18 * 2048))?;
+            f.write_all(&files)?;
+            f.seek(SeekFrom::Start(19 * 2048))?;
+            f.write_all(b"abc")?;
+            f.seek(SeekFrom::Start(20 * 2048))?;
+            f.write_all(b"init")?;
+            let boot = live(&mut f, id)?;
+            assert_eq!(boot.kernel, b"abc");
+            assert_eq!(boot.initrd, b"init");
+            assert_eq!(boot.args, args);
+            let cmd = cmdline(id, 2, &boot.args, true);
+            assert_eq!(cmd.contains("nomodeset"), id == InstallerId::Debian);
+            assert!(cmd.contains("systemd.mount-extra="));
+            assert!(cmd.contains(args));
+            assert!(cmd.ends_with('\0'));
+            assert!(!cmdline(id, 2, "root=UUID=x ro rootwait", false).contains("live-media="));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_iso_records_and_large_offsets() -> Result<()> {
+        let mut f = tempfile::tempfile()?;
+        assert!(live(&mut f, InstallerId::Ubuntu).is_err());
+        assert!(iso_entry(&mut f, &[33, 1, 0], "CASPER").is_err());
+        let mut invalid = record("X", 0, 1);
+        invalid[32] = 255;
+        assert!(iso_entry(&mut f, &invalid, "X").is_err());
+        assert!(extent(&mut f, &record("X", 0, 257 << 20)).is_err());
+        let sector = 2_522_690;
+        // A zero-length extent still seeks to the same full-width offset.
+        assert!(extent(&mut f, &record("K", sector, 0))?.is_empty());
+        assert_eq!(f.stream_position()?, u64::from(sector) * 2048);
+        Ok(())
     }
 
     #[test]

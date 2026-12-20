@@ -6,7 +6,9 @@ use super::{
 use anyhow::{Context, Result, bail, ensure};
 use bluevm_core::Disk;
 
-const MAX_IO: usize = 4 << 20;
+pub const SIZE_MAX: u32 = 128 << 10;
+pub const SEG_MAX: u32 = 32;
+const MAX_IO: usize = (SIZE_MAX * SEG_MAX) as usize;
 pub struct Block {
     pub disk: Disk,
     pub capacity: u64,
@@ -28,7 +30,9 @@ impl Block {
     pub fn process(&mut self, r: &Ram, queue: &mut Queue) -> Result<()> {
         for _ in 0..Q {
             let Some(head) = queue.head(r)? else { break };
-            let mut chain = queue.chain(r, head, MAX_IO)?;
+            // The advertised limit covers data only, excluding the request
+            // header and the one-byte completion status.
+            let mut chain = queue.chain(r, head, MAX_IO + 16 + 1)?;
             let status = chain.pop().context("empty block request")?;
             ensure!(
                 status.write && status.len >= 1 && !chain.is_empty(),

@@ -28,7 +28,8 @@ fn library(running: bool) -> App {
         resolution: Resolution::Hd,
         audio: AudioMode::Off,
         disk_gib: 32,
-        iso: bluevm_core::ISO_NAME.into(),
+        installer_id: Default::default(),
+        iso: bluevm_core::INSTALLERS[0].filename.into(),
         installed: false,
         storage: None,
         network: Network::offline(),
@@ -125,7 +126,7 @@ fn shared_folders_default_read_only_and_validate() {
     assert!(!app.form.shares().unwrap()[1].read_only);
     assert!(
         Simulator::new(app.view())
-            .find("Read-write folders allow Debian to modify and delete Windows files directly.")
+            .find("Read-write folders allow the guest to modify and delete Windows files directly.")
             .is_ok()
     );
 
@@ -240,6 +241,7 @@ fn restore_defaults_to_preserving_current_disk() {
 fn render_views() {
     for name in [
         "empty",
+        "ubuntu",
         "library",
         "running",
         "create",
@@ -273,6 +275,14 @@ fn render_views() {
             };
             app.items.push(second);
         }
+        if name == "ubuntu" {
+            let vm = &mut app.items[0].vm;
+            vm.name = "Workstation".into();
+            vm.installer_id = InstallerId::Ubuntu;
+            vm.iso = vm.installer_id.image().filename.into();
+            vm.memory_mib = 6144;
+            vm.cpus = 2;
+        }
         if name == "running" {
             app.items[0].vm.installed = true
         }
@@ -304,7 +314,7 @@ fn render_views() {
                     size,
                     app.view(),
                 );
-                let path = format!("../../target/ui/v07-{name}-{mode}-{label}");
+                let path = format!("../../target/ui/v08-{name}-{mode}-{label}");
                 assert!(
                     ui.snapshot(&theme).unwrap().matches_image(&path).unwrap(),
                     "Remove stale snapshot to review changes to {path}"
@@ -312,4 +322,32 @@ fn render_views() {
             }
         }
     }
+}
+
+#[test]
+fn auto_memory_follows_current_image_until_edited() {
+    let (mut app, _) = App::new();
+    drop(app.update(Msg::Picked(Some("first.iso".into()))));
+    drop(app.update(Msg::Iso("second.iso".into())));
+    drop(app.update(Msg::Detected("first.iso".into(), Some(InstallerId::Ubuntu))));
+    assert_eq!(app.form.candidate, None);
+    drop(app.update(Msg::Detected(
+        "second.iso".into(),
+        Some(InstallerId::Ubuntu),
+    )));
+    assert_eq!(app.form.ram, "6144");
+    assert!(
+        Simulator::new(app.view())
+            .find("Supported installers")
+            .is_ok()
+    );
+    drop(app.update(Msg::Ram("4096".into())));
+    drop(app.update(Msg::Iso("again.iso".into())));
+    drop(app.update(Msg::Detected("again.iso".into(), Some(InstallerId::Ubuntu))));
+    assert_eq!(app.form.ram, "4096");
+    assert!(
+        Simulator::new(app.view())
+            .find(InstallerId::Ubuntu.warning(2, 4096, 32).unwrap())
+            .is_ok()
+    );
 }

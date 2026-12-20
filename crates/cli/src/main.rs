@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use bluevm_core::{
-    AudioMode, DEFAULT_CPUS, ERROR, Forward, GUEST_SHARE_ROOT, Library, MAX_CPUS, Network,
-    NetworkMode, Resolution, Resources, SharedFolder, Vm,
+    AudioMode, DEFAULT_CPUS, ERROR, Forward, GUEST_SHARE_ROOT, INSTALLERS, Library, MAX_CPUS,
+    Network, NetworkMode, Resolution, Resources, SharedFolder, Vm,
     control::{self, Action},
     cpu_warning,
 };
@@ -33,7 +33,9 @@ enum Command {
     /// Manage host–guest shared folders (mounted at /mnt/shared).
     #[command(subcommand)]
     Share(share::Command),
-    /// Verify the Debian installer and provision an empty VM.
+    /// List supported installation images, download links and checksums.
+    Images,
+    /// Verify a supported installation ISO and provision an empty VM.
     Create {
         name: String,
         #[arg(long)]
@@ -41,9 +43,9 @@ enum Command {
         /// Number of virtual CPUs (1–8).
         #[arg(long, default_value_t = DEFAULT_CPUS, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
         cpus: u32,
-        /// RAM in MiB.
-        #[arg(long, default_value_t = 4096)]
-        memory: u32,
+        /// RAM in MiB (Debian defaults to 4096, Ubuntu to 6144).
+        #[arg(long)]
+        memory: Option<u32>,
         /// Guest desktop resolution (1280x720, 1600x900 or 1920x1080).
         #[arg(long, default_value_t = Resolution::default())]
         resolution: Resolution,
@@ -132,8 +134,16 @@ async fn details(lib: &Library, vm: &Vm) -> serde_json::Value {
     item["last_error"] = json!(std::fs::read_to_string(dir.join(ERROR)).ok());
     item
 }
-fn warn_host(vm: &Vm, json: bool) {
-    if let Some(warning) = cpu_warning(vm.cpus) {
+fn warn_resources(vm: &Vm, json: bool) {
+    for warning in [
+        cpu_warning(vm.cpus),
+        vm.installer_id
+            .warning(vm.cpus, vm.memory_mib, vm.disk_gib)
+            .map(str::to_owned),
+    ]
+    .into_iter()
+    .flatten()
+    {
         if json {
             eprintln!("{}", json!({"warning":warning}));
         } else {
@@ -142,7 +152,7 @@ fn warn_host(vm: &Vm, json: bool) {
     }
 }
 async fn show(lib: &Library, vm: &Vm, json: bool) {
-    warn_host(vm, json);
+    warn_resources(vm, json);
     let item = details(lib, vm).await;
     if json {
         println!("{item}");
@@ -160,6 +170,7 @@ async fn show(lib: &Library, vm: &Vm, json: bool) {
         lib.dir(vm.id).display(),
         vm.iso.display()
     );
+    println!("Guest      {}", vm.installer_id.image().name);
     println!("Display    {}", vm.resolution);
     println!("Audio      {}", vm.audio);
     println!(
@@ -202,9 +213,22 @@ async fn execute(args: Args) -> Result<()> {
         }
         return Ok(());
     }
+    if matches!(args.command, Command::Images) {
+        if json {
+            println!("{}", json!(INSTALLERS));
+        } else {
+            for i in &INSTALLERS {
+                println!(
+                    "{}\n  {} ({} bytes)\n  SHA-256  {}\n  {}",
+                    i.name, i.filename, i.size_bytes, i.sha256, i.download_url
+                );
+            }
+        }
+        return Ok(());
+    }
     let lib = Library::open()?;
     match args.command {
-        Command::Doctor => unreachable!(),
+        Command::Doctor | Command::Images => unreachable!(),
         Command::Snapshot(command) => snapshot::execute(&lib, command, json)?,
         Command::Share(command) => share::execute(&lib, command, json)?,
         Command::Create {
@@ -275,18 +299,19 @@ async fn execute(args: Args) -> Result<()> {
                 println!("{}", json!(entries))
             } else {
                 println!(
-                    "{:<28} {:<10} {:>5} {:>9} {:>9} {:>10}   ID",
-                    "NAME", "STATE", "vCPUs", "RAM/MiB", "DISK/GiB", "DISPLAY"
+                    "{:<28} {:<10} {:>5} {:>9} {:>9} {:>10}   {:<26} ID",
+                    "NAME", "STATE", "vCPUs", "RAM/MiB", "DISK/GiB", "DISPLAY", "GUEST"
                 );
                 for vm in machines {
                     println!(
-                        "{:<28} {:<10} {:>5} {:>9} {:>9} {:>10}   {}",
+                        "{:<28} {:<10} {:>5} {:>9} {:>9} {:>10}   {:<26} {}",
                         vm.name,
                         control::state(&lib, vm.id).await.label(),
                         vm.cpus,
                         vm.memory_mib,
                         vm.disk_gib,
                         vm.resolution.to_string(),
+                        vm.installer_id.image().name,
                         vm.id
                     );
                 }
@@ -306,7 +331,7 @@ async fn execute(args: Args) -> Result<()> {
             let id = vm.id;
             let message = match cmd {
                 Command::Start { .. } => {
-                    warn_host(&vm, json);
+                    warn_resources(&vm, json);
                     control::start(&lib, id).await?;
                     "Started"
                 }
@@ -361,7 +386,7 @@ async fn execute(args: Args) -> Result<()> {
                     cmd,
                     Command::Restart { .. } | Command::Stop { force: false, .. }
                 ) {
-                    println!("Confirm shutdown in Debian if prompted.");
+                    println!("Confirm shutdown in the guest if prompted.");
                 }
             }
         }
@@ -410,6 +435,23 @@ mod tests {
     }
 
     #[test]
+    fn catalog_and_explicit_memory() {
+        let args = Args::try_parse_from(["bluevm", "images", "--json"]).unwrap();
+        assert!(args.json && matches!(args.command, Command::Images));
+        let args = Args::try_parse_from([
+            "bluevm", "create", "Guest", "--iso", "renamed", "--memory", "4096",
+        ])
+        .unwrap();
+        assert!(matches!(
+            args.command,
+            Command::Create {
+                memory: Some(4096),
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn resource_arguments() {
         let parse = |args: &[&str]| {
             Args::try_parse_from(["bluevm"].into_iter().chain(args.iter().copied()))
@@ -418,6 +460,7 @@ mod tests {
             parse(&["create", "vm", "--iso", "x"]).unwrap().command,
             Command::Create {
                 cpus: 2,
+                memory: None,
                 audio: AudioMode::On,
                 ..
             }

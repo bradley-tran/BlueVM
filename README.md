@@ -2,20 +2,23 @@
 
 BlueVM is an experimental virtual machine manager for Windows. Its Rust engine runs 1–8 x86-64 virtual CPUs on [Windows Hypervisor Platform](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/hypervisor-platform) (WHP). The iced desktop manager and the `bluevm` CLI use the same local VM library.
 
-## Install Debian Xfce
+## Install Debian Xfce or Ubuntu Desktop
 
 1. Enable CPU virtualization in firmware. Run `optionalfeatures.exe`, select **Windows Hypervisor Platform**, then restart Windows if prompted.
 2. Extract the Windows x64 ZIP. Keep `bluevm-gui.exe`, `bluevm.exe` and `bluevm-runner.exe` together. From PowerShell in that folder, run `.\bluevm.exe doctor`. This executes a tiny guest and checks its serial output.
-3. Download [Debian Live 13.8.0 Xfce amd64](https://cdimage.debian.org/debian-cd/13.8.0-live/amd64/iso-hybrid/debian-live-13.8.0-amd64-xfce.iso) from Debian. Older images may move to the [Debian CD archive](https://cdimage.debian.org/mirror/cdimage/archive/). BlueVM checks the file size and SHA-256 before use. This is the only supported installer.
-4. Open **bluevm-gui.exe**, choose **New VM**, name the VM, and browse to the ISO. The defaults are 2 vCPUs, 4 GiB RAM, a 32 GiB sparse RAW disk on NTFS, a 1280×720 desktop, audio playback on and IPv4 NAT. Choose **Network → Off** for an offline VM or **Audio → Off** for a silent VM. Leave enough free host space for the disk to grow. Choose **Create VM**, then **Start VM**.
-5. Wait for the live Xfce desktop. Move the pointer into the guest desktop. Click to focus its keyboard. Press **Right Ctrl** to release input. Double-click **Install Debian**. In the partitioning step, check that the target is the new virtual disk `/dev/vda`. Choose **Erase disk** on that disk. Keep the default unencrypted ext4 layout. The read-only `/dev/vdb` is the installer.
-6. Complete the installer and restart or shut down. On the next start, BlueVM reads the installed kernel and initrd from the root partition. The ISO is no longer needed. A file created in the installed system persists across shutdowns. Files in the live session are temporary.
+3. Choose one of the two supported amd64 installers below. **Download ISO** in the manager opens the publisher's URL in your browser. You can also run `bluevm images --json` to see exact filenames, sizes, SHA-256 hashes, URLs and default memory settings. BlueVM checks the size and SHA-256 of your local file when you create a VM, change the installer path or boot live media. Renamed files work.
 
-Expected [SHA-256](https://cdimage.debian.org/debian-cd/13.8.0-live/amd64/iso-hybrid/SHA256SUMS) for `debian-live-13.8.0-amd64-xfce.iso`
+| Installer | Default RAM | Official checksums |
+| --- | --- | --- |
+| [Debian Live 13.8.0 Xfce](https://cdimage.debian.org/debian-cd/13.8.0-live/amd64/iso-hybrid/debian-live-13.8.0-amd64-xfce.iso) | 4096 MiB | [Debian SHA256SUMS](https://cdimage.debian.org/debian-cd/13.8.0-live/amd64/iso-hybrid/SHA256SUMS) |
+| [Ubuntu Desktop 26.04.1 LTS](https://releases.ubuntu.com/26.04.1/ubuntu-26.04.1-desktop-amd64.iso) | 6144 MiB | [Ubuntu SHA256SUMS](https://releases.ubuntu.com/26.04.1/SHA256SUMS) |
 
-```text
-99e40aa5a1602454f28042a1199852e90c283182f29ba3736cb4f3f0fe174dae
-```
+4. Open **bluevm-gui.exe**, choose **New VM**, name the VM and browse to the ISO or drop it onto the window. Both guests default to 2 vCPUs, a 32 GiB sparse RAW disk on NTFS, a 1280×720 desktop, audio playback and IPv4 NAT. A manual memory choice takes precedence. For Ubuntu, BlueVM warns if you choose fewer than 2 vCPUs, less than 6144 MiB RAM or a disk under 25 GiB. You can still save the configuration. Leave enough free host space for the disk to grow.
+5. Choose **Create VM**, then **Start VM**. Click the console to focus the guest keyboard. Press **Right Ctrl** to release input.
+6. On Debian's live Xfce desktop, open **Install Debian** and choose **Erase disk**. For Ubuntu, select **Install Ubuntu**, **Interactive installation**, then **Erase disk and install Ubuntu**. In both cases, confirm that the target is the new virtual system disk `/dev/vda`. The read-only installer is `/dev/vdb`. Use unencrypted ext4, keep `/boot` on the root partition and leave LVM disabled.
+7. Complete installation and restart. BlueVM reads the installed kernel and matching initrd directly from the system disk, including after updates and snapshot restores. The ISO is no longer needed. Live-session changes are temporary.
+
+Upgrade all three executables together. VMs from v0.1–v0.7 keep their Debian profile, resource settings, storage format and snapshots. Both configuration versions 1 and 2 support the new `installer_id` field. The field identifies the original installer even after guest updates. Older BlueVM versions can lose this field when saving Ubuntu settings.
 
 ## CLI
 
@@ -23,6 +26,8 @@ Use a name or UUID. Run `bluevm --help` for options. Add `--json` for machine-re
 
 ```powershell
 .\bluevm.exe doctor
+.\bluevm.exe images --json
+.\bluevm.exe create Ubuntu --iso .\ubuntu-26.04.1-desktop-amd64.iso
 .\bluevm.exe create Debian --iso .\debian-live-13.8.0-amd64-xfce.iso --cpus 2 --memory 4096 --disk 32
 .\bluevm.exe list --json
 .\bluevm.exe info Debian
@@ -32,13 +37,13 @@ Use a name or UUID. Run `bluevm --help` for options. Add `--json` for machine-re
 .\bluevm.exe stop Debian
 ```
 
-Closing either window or exiting the CLI leaves the VM running in the current Windows session. **Open console** or `console` reconnects. Shutdown and restart simulate the ACPI power button. Confirm shutdown inside Xfce if prompted. For a restart, the runner starts a fresh boot after shutdown. Closing Windows ends the runner, so shut down the guest before signing out.
+Closing either window or exiting the CLI leaves the VM running in the current Windows session. **Open console** or `console` reconnects. Shutdown and restart simulate the ACPI power button. Confirm shutdown inside the guest if prompted. For a restart, the runner starts a fresh boot after shutdown. Closing Windows ends the runner, so shut down the guest before signing out.
 
 Use `stop Debian --force` only when necessary. It cuts power and can lose guest data. `delete Debian` permanently removes a stopped VM and its disk after name confirmation. `--yes` skips the prompt.
 
 ## Disk snapshots
 
-Use a snapshot to undo changes to an installed Debian system. Boot the installed disk once so BlueVM can recognize it, then shut down Debian cleanly. Open **Snapshots** in the manager, enter a name and choose **Create snapshot**. You can list snapshots while running. Creating, restoring, deleting and consolidating require a stopped VM.
+Use a snapshot to undo changes to an installed system. Boot the installed disk once so BlueVM can recognize it, then shut down the guest cleanly. Open **Snapshots** in the manager, enter a name and choose **Create snapshot**. You can list snapshots while running. Creating, restoring, deleting and consolidating require a stopped VM.
 
 **Before the first snapshot**, upgrade all three executables together. The first snapshot changes this VM to configuration version 2. Older versions of BlueVM can fail to list the entire library if it contains a version 2 VM. VMs without snapshots keep the original RAW format until their first snapshot.
 
@@ -65,7 +70,7 @@ If an operation is interrupted, reopen the library and check `snapshot list`. Bl
 
 ## Processors and memory
 
-**VMs created with v0.1 or v0.2 keep one vCPU** until you change it. Shut down Debian, open **Settings**, and choose **Virtual CPUs** and **Memory (MiB)**. The CLI accepts either setting or both together. Omitted values stay unchanged.
+**VMs created with v0.1 or v0.2 keep one vCPU** until you change it. Shut down the guest, open **Settings**, and choose **Virtual CPUs** and **Memory (MiB)**. The CLI accepts either setting or both together. Omitted values stay unchanged.
 
 ```powershell
 .\bluevm.exe set Debian --cpus 4
@@ -75,7 +80,7 @@ If an operation is interrupted, reopen the library and check `snapshot list`. Bl
 
 Choose 1–8 vCPUs and 2048–16384 MiB of RAM. BlueVM warns if you select more vCPUs than the logical processors available to BlueVM on the host. You can still save the setting. If WHP rejects a configuration, BlueVM keeps your saved count and reports the error. Try a smaller count, or select one vCPU to use the original boot path.
 
-In Debian, run `nproc` to check the available CPU count and `lscpu -e` to see each core. Multi-CPU guests use one virtual socket with one thread per core. CPU changes take effect at the next start.
+In either guest, run `nproc` to check the available CPU count and `lscpu -e` to see each core. Multi-CPU guests use one virtual socket with one thread per core. CPU changes take effect at the next start.
 
 ## Display and input
 
@@ -88,13 +93,13 @@ Choose **Display → Guest resolution** in **New VM** or **Settings**. BlueVM su
 ```
 
 - Select **Fullscreen** or press **Right Ctrl + F** to toggle fullscreen. Hold the pointer at the top edge briefly to reveal the toolbar.
-- In **Seamless** mode the pointer moves freely between Windows and Debian. Clicks, dragging, and vertical scrolling work inside the displayed desktop. A click also focuses the guest keyboard. Press **Right Ctrl** to release the keyboard. Changing windows releases held keys and buttons.
-- The mouse mode button switches between automatic and captured input. Automatic mode uses **Auto · PS/2** until the guest activates the virtio tablet. For relative mouse movement, select **Captured**, click the guest, and press **Right Ctrl** when finished. Scrolling requires seamless mode. The reference Debian image includes the tablet driver.
+- In **Seamless** mode the pointer moves freely between Windows and Linux. Clicks, dragging, and vertical scrolling work inside the displayed desktop. A click also focuses the guest keyboard. Press **Right Ctrl** to release the keyboard. Changing windows releases held keys and buttons.
+- The mouse mode button switches between automatic and captured input. Automatic mode uses **Auto · PS/2** until the guest activates the virtio tablet. For relative mouse movement, select **Captured**, click the guest, and press **Right Ctrl** when finished. Scrolling requires seamless mode. Both reference images include the tablet driver.
 - The software display targets 30 frames per second with the console open. Higher resolutions increase CPU use. Closing the console reduces sampling to once per second. Click the running VM's preview in the manager to reconnect.
 
 ## Audio
 
-New VMs enable **Audio** playback by default using a virtual `virtio-snd` device (`1af4:1059`). **VMs created with v0.1–v0.5 keep audio off** until you enable it. Shut down Debian, open **Settings → Audio**, and choose **On** or **Off**. The CLI also accepts `--audio on|off` on `create` and `set`.
+New VMs enable **Audio** playback by default using a virtual `virtio-snd` device (`1af4:1059`). **VMs created with v0.1–v0.5 keep audio off** until you enable it. Shut down the guest, open **Settings → Audio**, and choose **On** or **Off**. The CLI also accepts `--audio on|off` on `create` and `set`.
 
 ```powershell
 .\bluevm.exe create Debian --iso .\debian-live-13.8.0-amd64-xfce.iso --audio on
@@ -110,9 +115,9 @@ New VMs enable **Audio** playback by default using a virtual `virtio-snd` device
 
 ## Shared folders
 
-Share Windows directories with Debian 13.8.0 using an aggregate `virtio-fs` PCI device (`1af4:105a`, mount tag `bluevm`). **VMs created with v0.1–v0.6 start with no shared folders** until you add them. Changes require a stopped VM and take effect at the next start.
+Share Windows directories with either guest using an aggregate `virtio-fs` PCI device (`1af4:105a`, mount tag `bluevm`). **VMs created with v0.1–v0.6 start with no shared folders** until you add them. Changes require a stopped VM and take effect at the next start.
 
-New shared folders default to **Read-only**. Switch a folder to **Read-write** explicitly when Debian needs to modify or delete Windows files. Up to 16 folders can be attached per VM.
+New shared folders default to **Read-only**. Switch a folder to **Read-write** explicitly when the guest needs to modify or delete Windows files. Up to 16 folders can be attached per VM.
 
 In **New VM** or **Settings**, open **Shared folders**, choose **Add shared folder**, browse to a Windows directory, choose **Read-only** or **Read-write**, and save. You can also manage shares from the CLI:
 
@@ -126,8 +131,8 @@ In **New VM** or **Settings**, open **Shared folders**, choose **Add shared fold
 .\bluevm.exe share remove Debian docs
 ```
 
-- When a VM has at least one shared folder, BlueVM passes `systemd.mount-extra=bluevm:/mnt/shared:virtiofs:defaults,nofail` to Debian so the share root mounts automatically at `/mnt/shared` without editing `/etc/fstab`. Each folder appears at `/mnt/shared/<name>`.
-- If you need to mount manually inside Debian, run `sudo mkdir -p /mnt/shared && sudo mount -t virtiofs bluevm /mnt/shared`.
+- When a VM has at least one shared folder, BlueVM passes `systemd.mount-extra=bluevm:/mnt/shared:virtiofs:defaults,nofail` to the guest so the share root mounts automatically at `/mnt/shared` without editing `/etc/fstab`. Each folder appears at `/mnt/shared/<name>`.
+- If you need to mount manually inside the guest, run `sudo mkdir -p /mnt/shared && sudo mount -t virtiofs bluevm /mnt/shared`.
 - Read-only folders strip write permission bits and reject writes with `EROFS` on the host, including writes attempted as `root`.
 - Host symlinks and NTFS junctions are exposed as symbolic links and are never traversed outside the anchored share directory on Windows. Sharing a VM's own storage directory is disallowed, and a writable share cannot be an ancestor of the VM's storage directory.
 - Removing a share only removes the VM mapping; host files are never deleted. If a configured Windows folder is moved or deleted while the VM is stopped, `list` and the manager still open cleanly, while starting the VM reports which folder is missing.
@@ -141,8 +146,8 @@ Each VM has its own virtual Ethernet network. DHCP assigns `10.0.2.2/24` with ga
 ### Connect from Windows over SSH
 
 1. In **New VM** or **Settings**, choose **NAT** and **Add TCP forward**. Enter host port `2222` and guest port `22`. Save and start the VM.
-2. In the installed Debian guest, run `sudo apt update`, then `sudo apt install openssh-server`. Check the service with `systemctl status ssh`.
-3. From Windows, run `ssh -p 2222 username@127.0.0.1` with your Debian login name.
+2. In the installed guest, run `sudo apt update`, then `sudo apt install openssh-server`. Check the service with `systemctl status ssh`.
+3. From Windows, run `ssh -p 2222 username@127.0.0.1` with your guest login name.
 
 The CLI also accepts repeated `--forward HOST:GUEST` options on `create` and `network`. Supplying rules replaces the entire list. Changing the mode alone preserves the list.
 
@@ -159,13 +164,13 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 ## Limits and troubleshooting
 
 - BlueVM directly boots Linux with a software framebuffer, PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices. Guest resolution is fixed during each boot.
-- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, GPU acceleration, microphone/audio capture, per-endpoint host audio selection, live shared-folder hotplug, USB, live snapshots and saved memory are outside v0.7.
-- Multi-CPU guests require WHP local APIC emulation. Debian starts the secondary processors and uses local APICs for timers and interprocessor interrupts. The legacy PIC routes device interrupts to CPU 0. CPU hotplug, affinity controls and an I/O APIC are unavailable.
-- Networking supports IPv4 NAT and local TCP forwards. IPv6 forwarding, UDP port forwards, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside Debian, then check Windows connectivity. A VM can boot without internet access.
+- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, GPU acceleration, microphone/audio capture, per-endpoint host audio selection, live shared-folder hotplug, USB, live snapshots and saved memory are outside v0.8.
+- Multi-CPU guests require WHP local APIC emulation. Linux starts the secondary processors and uses local APICs for timers and interprocessor interrupts. The legacy PIC routes device interrupts to CPU 0. CPU hotplug, affinity controls and an I/O APIC are unavailable.
+- Networking supports IPv4 NAT and local TCP forwards. IPv6 forwarding, UDP port forwards, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.
 - A first boot can take several minutes on slower hosts. If the display stays blank, check `serial.log` and `last-error.txt` in the directory reported by `info`. Set `RUST_LOG=info` before starting for more detail in `runner.log`.
 - The default library is `%LOCALAPPDATA%\BlueVM\VMs\<uuid>`. Set `BLUEVM_HOME` in both clients to use a different parent of `VMs`. Settings and deletion require a stopped VM. Windows releases the runner's file locks on process exit.
-- If verification fails, check the exact ISO edition, version and checksum. Replace a moved ISO through **Settings**. If an installed disk becomes unreadable, preserve the disk before trying to recover it.
+- If verification fails, check the exact ISO edition, version and checksum. Before installation you can replace a moved ISO through **Settings** with a copy of the same verified image. Older Debian media may move to the [Debian CD archive](https://cdimage.debian.org/mirror/cdimage/archive/). If an installed disk becomes unreadable, preserve the disk before trying to recover it.
 
 ## Development
 
@@ -181,28 +186,29 @@ cargo test --workspace --locked
 .\scripts\package.ps1
 ```
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.7.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.8.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
-On a WHP host with at least 4 GiB free RAM, run the hardware tests separately. The live tests boot all eight CPU counts with NAT + audio On + a temporary shared folder and Off + audio Off + no shares, rotating through all three resolutions. Each boot runs in a child process with a three-minute timeout. Tests check Linux CPU discovery, the network adapter, audio PCI ID, virtio-fs PCI ID, both block devices, the tablet PCI ID, framebuffer dimensions, visible output and systemd startup.
+On a WHP host with enough free RAM for a 6 GiB guest, run the hardware tests separately. The live tests boot both installers at all eight CPU counts with NAT + audio On + a temporary shared folder and Off + audio Off + no shares, rotating through all three resolutions. Each boot runs in a child process with a three-minute Debian or five-minute Ubuntu timeout. Tests check Linux CPU discovery, the network adapter, audio PCI ID, virtio-fs PCI ID, both block devices, the tablet PCI ID, the expected display driver, framebuffer dimensions, visible output and systemd startup.
 
 ```powershell
 $env:BLUEVM_TEST_ISO = (Resolve-Path .\debian-live-13.8.0-amd64-xfce.iso).Path
+$env:BLUEVM_TEST_UBUNTU_ISO = (Resolve-Path .\ubuntu-26.04.1-desktop-amd64.iso).Path
 cargo test --locked -p bluevm-vmm --lib -- --include-ignored --test-threads=1
 ```
 
-For release validation, test live Xfce and an installed guest at each resolution. Check that the tablet appears in Debian with `xinput list` and verify edge alignment, scrolling, dragging, and clicks near the letterbox bars. Switch between seamless and captured input. Test keyboard focus, Right Ctrl, fullscreen, and moving the console between monitors with different scaling. Close and reopen it from the other client and check the manager preview. Measure frame delivery during continuous movement at 1080p, then check the reduced sampling rate with the console closed.
+The boot checks stop at systemd. For release validation, complete each graphical installation and log into the installed desktop. Verify Xfce on Debian and GNOME Wayland on Ubuntu at all three resolutions. Check that the tablet appears in `/proc/bus/input/devices` and verify edge alignment, scrolling, dragging, and clicks near the letterbox bars. Switch between seamless and captured input. Test keyboard focus, Right Ctrl, fullscreen, and moving the console between monitors with different scaling. Close and reopen it from the other client and check the manager preview. Measure frame delivery during continuous movement at 1080p, then check the reduced sampling rate with the console closed.
 
-Install the reference ISO on a disposable VM. After installation, shut down and make the ISO unavailable. Boot the same disk at 1, 2, 4 and 8 vCPUs. Verify `nproc` and the contents of a persistent file after each boot.
+Use a separate disposable VM for each image. After installation, shut down and make the ISO unavailable. Boot the same disk at 1, 2, 4 and 8 vCPUs. Verify `nproc` and the contents of a persistent file after each boot.
 
-Snapshot an installed v0.4 VM, change a persistent file and update its initrd. Boot the modified disk, then restore the original snapshot. Verify the original file and boot image. Restore the automatic snapshot and consolidate. Verify the modified system again. Check both clients and confirm that deleting a shared ancestor leaves the remaining branches usable.
+Test an installed v0.4 Debian VM and a fresh Ubuntu VM. For each, create a snapshot, change a persistent file, update the kernel and rebuild its initrd. Boot the modified disk, then restore the original snapshot. Verify the original file and boot image. Restore the automatic snapshot and consolidate. Verify the modified system again. Check both clients and confirm that deleting a shared ancestor leaves the remaining branches usable.
 
 Run CPU-bound workers on all eight cores for 30 minutes while verifying disk writes and transferring checksummed data over SSH. Confirm that the workers execute concurrently and check for stalls, kernel errors or mismatched data. Run ten consecutive restarts, then verify graceful shutdown. Test force-off separately on a disposable VM.
 
 With NAT enabled, check DNS, load an HTTPS page, and follow the SSH example above. Restart and reconnect. Run a second VM with a different host port, then check that reusing a busy port fails cleanly. Verify that a v0.1 VM starts offline and that switching a VM to **Off** removes the adapter.
 
-With audio enabled on a Debian 13.8.0 VM, confirm `lspci -nn | grep 1059`, `lsmod | grep virtio_snd`, `aplay -l` and `wpctl status` select the VirtIO Sound sink automatically. Run `speaker-test -t sine -f 440 -c 2 -l 1` and play video in Xfce to verify clean stereo playback and A/V sync. Toggle **Mute** / **Unmute** in the toolbar and with **Right Ctrl + M**, close and reopen the console while audio is playing, switch the Windows default playback device mid-stream, and confirm **BlueVM — `<VM name>`** appears in the Windows Volume Mixer. Verify a v0.5 VM starts with audio **Off** and enables cleanly via **Settings** or `bluevm set <vm> --audio on`.
+With audio enabled on each guest, confirm `lspci -nn | grep 1059`, `lsmod | grep virtio_snd`, `aplay -l` and `wpctl status` select the VirtIO Sound sink automatically. Run `speaker-test -t sine -f 440 -c 2 -l 1` and play video to verify clean stereo playback and A/V sync. Toggle **Mute** / **Unmute** in the toolbar and with **Right Ctrl + M**, close and reopen the console while audio is playing, switch the Windows default playback device mid-stream, and confirm **BlueVM — `<VM name>`** appears in the Windows Volume Mixer. Verify a v0.5 VM starts with audio **Off** and enables cleanly via **Settings** or `bluevm set <vm> --audio on`.
 
-With shared folders attached on a Debian 13.8.0 VM (one read-only and one read-write), confirm `lspci -nn | grep 105a` and `findmnt /mnt/shared` show `bluevm` mounted automatically. Verify the read-only folder refuses writes even as `root`, and that files created, edited, renamed, `mmap`-ed and deleted in the read-write folder appear immediately on Windows. Restart the VM and confirm `/mnt/shared` remounts cleanly. Move a configured Windows folder while stopped and confirm `bluevm list` still succeeds while `bluevm start` reports the missing folder.
+With shared folders attached on each guest (one read-only and one read-write), confirm `lspci -nn | grep 105a` and `findmnt /mnt/shared` show `bluevm` mounted automatically. Verify the read-only folder refuses writes even as `root`, and that files created, edited, renamed, `mmap`-ed and deleted in the read-write folder appear immediately on Windows. Restart the VM and confirm `/mnt/shared` remounts cleanly. Move a configured Windows folder while stopped and confirm `bluevm list` still succeeds while `bluevm start` reports the missing folder.
 
 To review the manager at the default and minimum window sizes in both themes, run `cargo test --locked -p bluevm-gui render_views -- --ignored` with the tiny-skia backend. The first run writes snapshots under `target/ui`. Later runs compare against those local files.
 

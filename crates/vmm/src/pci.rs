@@ -1,7 +1,7 @@
 //! PCI bus and legacy virtio block/network transport. Fixed slots keep device identity stable
 //! when the ISO or the network adapter is absent.
 use super::{
-    block::Block,
+    block::{Block, SEG_MAX, SIZE_MAX},
     fs::{self, Fs},
     machine::Ram,
     net::Nic,
@@ -14,6 +14,7 @@ use bluevm_core::Disk;
 use std::fs::File;
 
 const RO: u32 = 1 << 5;
+const BLOCK_LIMITS: u32 = (1 << 1) | (1 << 2); // VIRTIO_BLK_F_SIZE_MAX and SEG_MAX
 const FLUSH: u32 = 1 << 9;
 const MAC: u32 = 1 << 5;
 const DRIVER_OK: u8 = 4;
@@ -218,7 +219,13 @@ impl Function {
     }
     fn new(device: Device, bar_high: u8, irq: u8) -> Self {
         let (id, class, subsystem, count, offered) = match &device {
-            Device::Block(b) => (0x1001u16, 1, 2, 1, if b.ro { RO } else { FLUSH }),
+            Device::Block(b) => (
+                0x1001u16,
+                1,
+                2,
+                1,
+                BLOCK_LIMITS | if b.ro { RO } else { FLUSH },
+            ),
             Device::Net(_) => (0x1000, 2, 1, 2, MAC),
         };
         let mut c = [0; 256];
@@ -302,7 +309,13 @@ impl Function {
             20.. => {
                 let off = usize::from(port - 20);
                 match &self.device {
-                    Device::Block(b) => extract(&b.capacity.to_le_bytes(), off, width),
+                    Device::Block(b) => {
+                        let mut config = [0u8; 16];
+                        config[..8].copy_from_slice(&b.capacity.to_le_bytes());
+                        config[8..12].copy_from_slice(&SIZE_MAX.to_le_bytes());
+                        config[12..].copy_from_slice(&SEG_MAX.to_le_bytes());
+                        extract(&config, off, width)
+                    }
                     Device::Net(n) => extract(&n.mac, off, width),
                 }
             }
