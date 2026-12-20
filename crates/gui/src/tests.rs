@@ -25,6 +25,7 @@ fn library(running: bool) -> App {
         name: "Debian".into(),
         cpus: 1,
         memory_mib: 4096,
+        display: DisplayMode::Framebuffer,
         resolution: Resolution::Hd,
         audio: AudioMode::Off,
         disk_gib: 32,
@@ -51,6 +52,7 @@ fn library(running: bool) -> App {
 fn creation_and_confirmation_can_be_canceled() {
     let (mut app, _) = App::new();
     click(&mut app, "Create a VM");
+    assert_eq!(app.form.display, DisplayMode::Gpu);
     assert_eq!(app.form.resolution, Resolution::Hd);
     assert_eq!(app.form.audio, AudioMode::On);
     assert_eq!(app.page, Page::Create);
@@ -73,9 +75,12 @@ fn edit_and_preserve_disabled_forwards() {
     let mut app = library(false);
     drop(app.update(Msg::Navigate(Page::Edit)));
     assert_eq!(app.form.cpus, 1);
+    assert_eq!(app.form.display, DisplayMode::Framebuffer);
     assert_eq!(app.form.audio, AudioMode::Off);
     drop(app.update(Msg::Cpus(8)));
+    drop(app.update(Msg::Display(DisplayMode::Gpu)));
     drop(app.update(Msg::Audio(AudioMode::On)));
+    assert_eq!(app.form.resources().unwrap().display, DisplayMode::Gpu);
     assert_eq!(app.form.resources().unwrap().audio, AudioMode::On);
     assert_eq!(app.form.mode, NetworkMode::Off);
     drop(app.update(Msg::Network(NetworkMode::Nat)));
@@ -314,7 +319,7 @@ fn render_views() {
                     size,
                     app.view(),
                 );
-                let path = format!("../../target/ui/v08-{name}-{mode}-{label}");
+                let path = format!("../../target/ui/v09-{name}-{mode}-{label}");
                 assert!(
                     ui.snapshot(&theme).unwrap().matches_image(&path).unwrap(),
                     "Remove stale snapshot to review changes to {path}"

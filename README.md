@@ -84,18 +84,22 @@ In either guest, run `nproc` to check the available CPU count and `lscpu -e` to 
 
 ## Display and input
 
-Choose **Display → Guest resolution** in **New VM** or **Settings**. BlueVM supports 1280×720, 1600×900 and 1920×1080. New and existing VMs default to 1280×720. Changes require a stopped VM and take effect at the next start. Resizing the console scales the image to fit and keeps its proportions.
+New VMs use the modern **`virtio-gpu` 2D** display adapter (`1af4:1050`) by default, unifying Debian and Ubuntu on Linux DRM/KMS with dynamic resizing, flush-driven updates up to 60 fps, and a hardware cursor overlay. **VMs created with v0.1–v0.8 keep the Software framebuffer** until you switch them. Choose **Display → Display adapter** and **Initial resolution** (or **Guest resolution** in framebuffer mode) in **New VM** or **Settings**. Changes require a stopped VM and take effect at the next start.
+
+BlueVM supports 1280×720, 1600×900 and 1920×1080 as initial or fixed resolutions, defaulting to 1280×720. In **Virtio GPU** mode, resizing or fullscreening the console dynamically requests a matching guest resolution (640×480 up to 3840×2160, aligned to 8×2 pixels) after a short debounce. Use **Auto-resize** / **Fixed size** in the console toolbar to toggle dynamic resizing at runtime. In **Software framebuffer** mode, guest resolution is fixed at boot and the console scales to fit its window.
 
 ```powershell
-.\bluevm.exe create Desktop --iso .\debian-live-13.8.0-amd64-xfce.iso --resolution 1600x900
-.\bluevm.exe set Debian --resolution 1920x1080 --cpus 4 --memory 4096
+.\bluevm.exe create Desktop --iso .\debian-live-13.8.0-amd64-xfce.iso --display gpu --resolution 1600x900
+.\bluevm.exe set Debian --display gpu --resolution 1920x1080 --cpus 4 --memory 4096
+.\bluevm.exe set Debian --display framebuffer
 .\bluevm.exe info Debian --json
 ```
 
 - Select **Fullscreen** or press **Right Ctrl + F** to toggle fullscreen. Hold the pointer at the top edge briefly to reveal the toolbar.
 - In **Seamless** mode the pointer moves freely between Windows and Linux. Clicks, dragging, and vertical scrolling work inside the displayed desktop. A click also focuses the guest keyboard. Press **Right Ctrl** to release the keyboard. Changing windows releases held keys and buttons.
 - The mouse mode button switches between automatic and captured input. Automatic mode uses **Auto · PS/2** until the guest activates the virtio tablet. For relative mouse movement, select **Captured**, click the guest, and press **Right Ctrl** when finished. Scrolling requires seamless mode. Both reference images include the tablet driver.
-- The software display targets 30 frames per second with the console open. Higher resolutions increase CPU use. Closing the console reduces sampling to once per second. Click the running VM's preview in the manager to reconnect.
+- With **Virtio GPU**, Ubuntu shows its first frame when the kernel loads the GPU driver. This keeps GNOME on a single display so the dock and top bar stay visible.
+- Once **Virtio GPU** is active, frames are presented only on guest flushes (up to 60 fps visible, once per second when closed) and cursor movement updates an independent overlay. During early Debian boot or in **Software framebuffer** mode, the display samples the linear framebuffer at 30 fps visible and once per second when closed. Click the running VM's preview in the manager to reconnect.
 
 ## Audio
 
@@ -163,8 +167,8 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 
 ## Limits and troubleshooting
 
-- BlueVM directly boots Linux with a software framebuffer, PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices. Guest resolution is fixed during each boot.
-- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, GPU acceleration, microphone/audio capture, per-endpoint host audio selection, live shared-folder hotplug, USB, live snapshots and saved memory are outside v0.8.
+- BlueVM directly boots Linux with a `virtio-gpu` 2D display (or optional fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices.
+- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, 3D GPU acceleration, microphone/audio capture, per-endpoint host audio selection, live shared-folder hotplug, USB, live snapshots and saved memory are outside v0.9.
 - Multi-CPU guests require WHP local APIC emulation. Linux starts the secondary processors and uses local APICs for timers and interprocessor interrupts. The legacy PIC routes device interrupts to CPU 0. CPU hotplug, affinity controls and an I/O APIC are unavailable.
 - Networking supports IPv4 NAT and local TCP forwards. IPv6 forwarding, UDP port forwards, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.
@@ -186,9 +190,9 @@ cargo test --workspace --locked
 .\scripts\package.ps1
 ```
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.8.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.9.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
-On a WHP host with enough free RAM for a 6 GiB guest, run the hardware tests separately. The live tests boot both installers at all eight CPU counts with NAT + audio On + a temporary shared folder and Off + audio Off + no shares, rotating through all three resolutions. Each boot runs in a child process with a three-minute Debian or five-minute Ubuntu timeout. Tests check Linux CPU discovery, the network adapter, audio PCI ID, virtio-fs PCI ID, both block devices, the tablet PCI ID, the expected display driver, framebuffer dimensions, visible output and systemd startup.
+On a WHP host with enough free RAM for a 6 GiB guest, run the hardware tests separately. The live tests boot both installers at all eight CPU counts with **Virtio GPU** + NAT + audio On + a temporary shared folder and **Software framebuffer** + Off + audio Off + no shares, rotating through all three resolutions. Each boot runs in a child process with a three-minute Debian or five-minute Ubuntu timeout. Tests check Linux CPU discovery, the network adapter, display PCI ID (`1af4:1050` when using Virtio GPU), audio PCI ID, virtio-fs PCI ID, both block devices, the tablet PCI ID, the expected display driver, framebuffer dimensions, visible output and systemd startup.
 
 ```powershell
 $env:BLUEVM_TEST_ISO = (Resolve-Path .\debian-live-13.8.0-amd64-xfce.iso).Path
@@ -209,6 +213,8 @@ With NAT enabled, check DNS, load an HTTPS page, and follow the SSH example abov
 With audio enabled on each guest, confirm `lspci -nn | grep 1059`, `lsmod | grep virtio_snd`, `aplay -l` and `wpctl status` select the VirtIO Sound sink automatically. Run `speaker-test -t sine -f 440 -c 2 -l 1` and play video to verify clean stereo playback and A/V sync. Toggle **Mute** / **Unmute** in the toolbar and with **Right Ctrl + M**, close and reopen the console while audio is playing, switch the Windows default playback device mid-stream, and confirm **BlueVM — `<VM name>`** appears in the Windows Volume Mixer. Verify a v0.5 VM starts with audio **Off** and enables cleanly via **Settings** or `bluevm set <vm> --audio on`.
 
 With shared folders attached on each guest (one read-only and one read-write), confirm `lspci -nn | grep 105a` and `findmnt /mnt/shared` show `bluevm` mounted automatically. Verify the read-only folder refuses writes even as `root`, and that files created, edited, renamed, `mmap`-ed and deleted in the read-write folder appear immediately on Windows. Restart the VM and confirm `/mnt/shared` remounts cleanly. Move a configured Windows folder while stopped and confirm `bluevm list` still succeeds while `bluevm start` reports the missing folder.
+
+With **Virtio GPU** enabled on each guest (Debian Xfce and Ubuntu GNOME Wayland), confirm `lspci -nn | grep 1050` and `lsmod | grep virtio_gpu`. Verify the guest desktop boots cleanly at the initial resolution, then resize the console window, maximize, and toggle fullscreen (**Right Ctrl + F**); confirm the guest desktop resizes dynamically without black bars and the toolbar updates to the live resolution. Toggle **Auto-resize** / **Fixed size** and verify resizing stops while fixed and resumes when re-enabled. Move the pointer across window edges and check the hardware cursor shape and hotspot alignment. Confirm idle CPU drops once the desktop is still and frame delivery feels smooth up to 60 fps during animation. Verify a v0.8 VM keeps **Software framebuffer** until switched via **Settings** or `bluevm set <vm> --display gpu`.
 
 To review the manager at the default and minimum window sizes in both themes, run `cargo test --locked -p bluevm-gui render_views -- --ignored` with the tiny-skia backend. The first run writes snapshots under `target/ui`. Later runs compare against those local files.
 

@@ -2,10 +2,10 @@
 mod console;
 use anyhow::{Context, Result, ensure};
 use bluevm_core::{
-    AudioMode, ERROR, Library, Resolution, Uuid,
+    AudioMode, DisplayMode, ERROR, Library, Resolution, Uuid,
     control::{self, Action},
 };
-use bluevm_vmm::{DisplayState, Exit, Input};
+use bluevm_vmm::{CursorUpdate, DisplayState, Exit, Input};
 use bytes::Bytes;
 use std::{
     fs::{self, File},
@@ -31,24 +31,64 @@ impl Drop for Pixels {
     }
 }
 
-fn preview(mode: Resolution, frame: &[u8]) -> Vec<u8> {
-    let (w, h) = mode.dimensions();
-    let mut pixels = Vec::with_capacity(320 * 180 * 4);
-    for row in frame.chunks_exact(w * 4).step_by(h / 180) {
-        for pixel in row.as_chunks::<4>().0.iter().step_by(w / 320) {
-            pixels.extend_from_slice(pixel);
+const PREVIEW_W: usize = 320;
+const PREVIEW_H: usize = 180;
+
+#[derive(Clone)]
+pub(crate) struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Bytes,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct CursorState {
+    pub visible: bool,
+    pub x: i32,
+    pub y: i32,
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Option<Bytes>,
+}
+
+fn preview(frame: &Frame) -> Vec<u8> {
+    let mut out = vec![0u8; PREVIEW_W * PREVIEW_H * 4];
+    for px in out.as_chunks_mut::<4>().0.iter_mut() {
+        *px = [0, 0, 0, 255];
+    }
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    if w == 0 || h == 0 || frame.pixels.len() < w * h * 4 {
+        return out;
+    }
+    let scale = (PREVIEW_W as f32 / w as f32).min(PREVIEW_H as f32 / h as f32);
+    let dst_w = ((w as f32 * scale).round() as usize).clamp(1, PREVIEW_W);
+    let dst_h = ((h as f32 * scale).round() as usize).clamp(1, PREVIEW_H);
+    let ox = (PREVIEW_W - dst_w) / 2;
+    let oy = (PREVIEW_H - dst_h) / 2;
+    let src = &frame.pixels;
+    for dy in 0..dst_h {
+        let sy = (dy * h / dst_h).min(h - 1);
+        for dx in 0..dst_w {
+            let sx = (dx * w / dst_w).min(w - 1);
+            let si = (sy * w + sx) * 4;
+            let di = ((oy + dy) * PREVIEW_W + (ox + dx)) * 4;
+            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
         }
     }
-    pixels
+    out
 }
 
 struct Shared {
+    display_mode: DisplayMode,
     resolution: Resolution,
     audio: AudioMode,
     muted: Arc<AtomicBool>,
     display: DisplayState,
     boot: AtomicU64,
-    frame: Mutex<Option<Bytes>>,
+    frame: Mutex<Option<Frame>>,
+    cursor: Mutex<CursorState>,
     show: AtomicBool,
     ready: AtomicBool,
     done: AtomicBool,
@@ -73,9 +113,7 @@ impl Shared {
             }
             Action::Preview => {
                 let frame = self.frame.lock().unwrap().clone();
-                return Ok(frame
-                    .map(|f| preview(self.resolution, &f))
-                    .unwrap_or_default());
+                return Ok(frame.map(|f| preview(&f)).unwrap_or_default());
             }
         }
         Ok(Vec::new())
@@ -96,12 +134,14 @@ fn run() -> Result<()> {
     bluevm_core::log_to(Mutex::new(File::create(dir.join("runner.log"))?));
     let (tx, rx) = mpsc::channel();
     let state = Arc::new(Shared {
+        display_mode: lease.vm.display,
         resolution: lease.vm.resolution,
         audio: lease.vm.audio,
         muted: Arc::new(AtomicBool::new(false)),
         display: DisplayState::default(),
         boot: 0.into(),
         frame: Mutex::new(None),
+        cursor: Mutex::new(CursorState::default()),
         show: false.into(),
         ready: false.into(),
         done: false.into(),
@@ -144,14 +184,35 @@ fn run() -> Result<()> {
                     &shares,
                     &rx,
                     &worker.display,
-                    |frame| {
+                    |width, height, frame| {
                         let mut slot = worker.frame.lock().unwrap();
-                        if slot.as_deref() != Some(frame.as_slice()) {
-                            *slot = Some(Bytes::from_owner(Pixels(
-                                std::mem::take(frame),
-                                recycle.clone(),
-                            )));
+                        let unchanged = slot.as_ref().is_some_and(|prev| {
+                            prev.width == width
+                                && prev.height == height
+                                && prev.pixels.as_ref() == frame.as_slice()
+                        });
+                        if !unchanged {
+                            *slot = Some(Frame {
+                                width,
+                                height,
+                                pixels: Bytes::from_owner(Pixels(
+                                    std::mem::take(frame),
+                                    recycle.clone(),
+                                )),
+                            });
                             *frame = pool.try_recv().unwrap_or_default();
+                        }
+                    },
+                    |update: CursorUpdate| {
+                        let mut cur = worker.cursor.lock().unwrap();
+                        cur.visible = update.visible;
+                        cur.x = update.x;
+                        cur.y = update.y;
+                        if let Some(shape) = update.shape {
+                            cur.generation = shape.generation;
+                            cur.width = shape.width;
+                            cur.height = shape.height;
+                            cur.pixels = Some(Bytes::from(shape.rgba));
                         }
                     },
                     || {
@@ -165,6 +226,7 @@ fn run() -> Result<()> {
                     break;
                 }
                 *worker.frame.lock().unwrap() = None;
+                *worker.cursor.lock().unwrap() = CursorState::default();
                 if rx.try_iter().any(|event| matches!(event, Input::Force)) {
                     break;
                 }
@@ -217,24 +279,67 @@ fn main() -> std::process::ExitCode {
 mod tests {
     use super::*;
     #[test]
-    fn preview_preserves_protocol() {
-        for mode in Resolution::ALL {
-            let (w, h) = mode.dimensions();
-            let mut data = vec![0; w * h * 4];
-            let set = |data: &mut [u8], x, y, v| data[(y * w + x) * 4] = v;
-            set(&mut data, 0, 0, 1);
-            set(&mut data, w / 2, h / 2, 2);
-            set(&mut data, w - w / 320, h - h / 180, 3);
-            let result = preview(mode, &data);
+    fn preview_preserves_protocol_and_arbitrary_aspect() {
+        for (w, h) in [
+            (1280u32, 720u32),
+            (1600, 900),
+            (1920, 1080),
+            (1360, 768),
+            (1440, 900),
+            (1024, 576),
+            (800, 600),
+            (720, 1280),
+        ] {
+            let mut data = vec![0u8; (w * h * 4) as usize];
+            for px in data.as_chunks_mut::<4>().0.iter_mut() {
+                *px = [10, 20, 30, 255];
+            }
+            let set = |data: &mut [u8], x: u32, y: u32, v: u8| {
+                let i = ((y * w + x) * 4) as usize;
+                data[i] = v;
+                data[i + 1] = 200;
+                data[i + 2] = 100;
+                data[i + 3] = 255;
+            };
+            let scale = (PREVIEW_W as f32 / w as f32).min(PREVIEW_H as f32 / h as f32);
+            let dst_w = ((w as f32 * scale).round() as usize).clamp(1, PREVIEW_W);
+            let dst_h = ((h as f32 * scale).round() as usize).clamp(1, PREVIEW_H);
+            let ox = (PREVIEW_W - dst_w) / 2;
+            let oy = (PREVIEW_H - dst_h) / 2;
+            let cx = dst_w / 2;
+            let cy = dst_h / 2;
+            let sx = (cx * w as usize / dst_w).min(w as usize - 1) as u32;
+            let sy = (cy * h as usize / dst_h).min(h as usize - 1) as u32;
+            set(&mut data, sx, sy, 2);
+            let result = preview(&Frame {
+                width: w,
+                height: h,
+                pixels: Bytes::from(data),
+            });
             assert_eq!(result.len(), 320 * 180 * 4);
             assert_eq!(
-                (
-                    result[0],
-                    result[(90 * 320 + 160) * 4],
-                    result[result.len() - 4]
-                ),
-                (1, 2, 3)
+                result[((oy + cy) * PREVIEW_W + (ox + cx)) * 4],
+                2,
+                "{w}x{h}"
             );
+            // Non-16:9 frames get opaque black letterbox/pillarbox bars.
+            if ox > 0 || oy > 0 {
+                assert_eq!(&result[..4], &[0, 0, 0, 255], "{w}x{h}");
+            } else if dst_w < PREVIEW_W {
+                assert_eq!(
+                    &result[(PREVIEW_W - 1) * 4..PREVIEW_W * 4],
+                    &[0, 0, 0, 255],
+                    "{w}x{h}"
+                );
+            }
         }
+        // Empty/malformed frame returns opaque black without panicking.
+        let empty = preview(&Frame {
+            width: 0,
+            height: 0,
+            pixels: Bytes::new(),
+        });
+        assert_eq!(empty.len(), 320 * 180 * 4);
+        assert_eq!(&empty[..4], &[0, 0, 0, 255]);
     }
 }

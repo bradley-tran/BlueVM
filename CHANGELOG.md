@@ -1,5 +1,12 @@
 # Revision history of BlueVM
 
+## 0.9.0 -- 2026-12-20
+
+- Add a modern `virtio-gpu` 2D PCI display device (`1af4:1050`) with synthesized EDID 1.4, unifying Debian 13.8.0 Xfce and Ubuntu 26.04.1 LTS on Linux DRM/KMS with no guest packages required.
+- Dynamically resize the guest desktop to match console window and fullscreen changes via `VIRTIO_GPU_EVENT_DISPLAY` (clamped to `640×480`–`3840×2160`), with a runtime **Auto-resize** / **Fixed size** toolbar toggle.
+- Switch to flush-driven presentation up to 60 fps once `virtio-gpu` takes over, eliminating idle CPU 0 full-framebuffer polling, and render the guest hardware cursor (`cursorq`) as a clipped overlay without re-uploading the framebuffer.
+- Add `--display gpu|framebuffer` to `bluevm create` / `set` and a **Display adapter** selector in **New VM** / **Settings**. New VMs default to **Virtio GPU**; existing v0.1–v0.8 VMs keep **Software framebuffer** until switched.
+
 ## 0.8.0 -- 2026-12-20
 
 - Add Ubuntu Desktop 26.04.1 LTS amd64 alongside Debian Live 13.8.0 Xfce. Boot Ubuntu through Casper and use the Linux simpledrm driver for GNOME on the software framebuffer.

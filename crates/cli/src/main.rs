@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use bluevm_core::{
-    AudioMode, DEFAULT_CPUS, ERROR, Forward, GUEST_SHARE_ROOT, INSTALLERS, Library, MAX_CPUS,
-    Network, NetworkMode, Resolution, Resources, SharedFolder, Vm,
+    AudioMode, DEFAULT_CPUS, DisplayMode, ERROR, Forward, GUEST_SHARE_ROOT, INSTALLERS, Library,
+    MAX_CPUS, Network, NetworkMode, Resolution, Resources, SharedFolder, Vm,
     control::{self, Action},
     cpu_warning,
 };
@@ -46,7 +46,10 @@ enum Command {
         /// RAM in MiB (Debian defaults to 4096, Ubuntu to 6144).
         #[arg(long)]
         memory: Option<u32>,
-        /// Guest desktop resolution (1280x720, 1600x900 or 1920x1080).
+        /// Virtual display adapter (gpu or framebuffer).
+        #[arg(long, default_value = "gpu", value_name = "gpu|framebuffer")]
+        display: DisplayMode,
+        /// Initial guest desktop resolution (1280x720, 1600x900 or 1920x1080).
         #[arg(long, default_value_t = Resolution::default())]
         resolution: Resolution,
         /// Enable or disable virtual audio playback.
@@ -68,15 +71,18 @@ enum Command {
         #[arg(long = "share-rw", value_name = "NAME=PATH")]
         share_rw: Vec<String>,
     },
-    /// Change CPU count, RAM, display resolution or audio on a stopped VM.
+    /// Change CPU count, RAM, display adapter, resolution or audio on a stopped VM.
     Set {
         name: String,
         /// Number of virtual CPUs (1–8).
-        #[arg(long, required_unless_present_any = ["memory", "resolution", "audio"], value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
+        #[arg(long, required_unless_present_any = ["memory", "display", "resolution", "audio"], value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
         cpus: Option<u32>,
         /// RAM in MiB.
         #[arg(long)]
         memory: Option<u32>,
+        /// Virtual display adapter (gpu or framebuffer).
+        #[arg(long, value_name = "gpu|framebuffer")]
+        display: Option<DisplayMode>,
         /// Guest desktop resolution (1280x720, 1600x900 or 1920x1080).
         #[arg(long)]
         resolution: Option<Resolution>,
@@ -171,7 +177,7 @@ async fn show(lib: &Library, vm: &Vm, json: bool) {
         vm.iso.display()
     );
     println!("Guest      {}", vm.installer_id.image().name);
-    println!("Display    {}", vm.resolution);
+    println!("Display    {}  ({})", vm.resolution, vm.display);
     println!("Audio      {}", vm.audio);
     println!(
         "Snapshots  {} saved   (layer depth {})",
@@ -236,6 +242,7 @@ async fn execute(args: Args) -> Result<()> {
             iso,
             cpus,
             memory,
+            display,
             resolution,
             audio,
             disk,
@@ -257,6 +264,7 @@ async fn execute(args: Args) -> Result<()> {
                 Resources {
                     cpus,
                     memory_mib: memory,
+                    display,
                     resolution,
                     audio,
                 },
@@ -273,10 +281,18 @@ async fn execute(args: Args) -> Result<()> {
             name,
             cpus,
             memory,
+            display,
             resolution,
             audio,
         } => {
-            let vm = lib.set_resources(lib.find(&name)?.id, cpus, memory, resolution, audio)?;
+            let vm = lib.set_resources(
+                lib.find(&name)?.id,
+                cpus,
+                memory,
+                display,
+                resolution,
+                audio,
+            )?;
             show(&lib, &vm, json).await
         }
         Command::Network {
@@ -461,10 +477,38 @@ mod tests {
             Command::Create {
                 cpus: 2,
                 memory: None,
+                display: DisplayMode::Gpu,
                 audio: AudioMode::On,
                 ..
             }
         ));
+        assert!(matches!(
+            parse(&["create", "vm", "--iso", "x", "--display", "framebuffer"])
+                .unwrap()
+                .command,
+            Command::Create {
+                display: DisplayMode::Framebuffer,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["set", "vm", "--display", "gpu"]).unwrap().command,
+            Command::Set {
+                display: Some(DisplayMode::Gpu),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["set", "vm", "--display", "framebuffer"])
+                .unwrap()
+                .command,
+            Command::Set {
+                display: Some(DisplayMode::Framebuffer),
+                ..
+            }
+        ));
+        assert!(parse(&["set", "vm", "--display", "vga"]).is_err());
+        assert!(parse(&["create", "vm", "--iso", "x", "--display", "vga"]).is_err());
         assert!(matches!(
             parse(&["create", "vm", "--iso", "x", "--audio", "off"])
                 .unwrap()

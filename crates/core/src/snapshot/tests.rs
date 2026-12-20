@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    AudioMode, DISK, InstallerId, Network, Resolution,
+    AudioMode, DISK, DisplayMode, InstallerId, Network, Resolution,
     control::{self, State},
 };
 
@@ -14,6 +14,7 @@ fn setup() -> Result<(tempfile::TempDir, Library, Uuid)> {
         name: "Debian".into(),
         cpus: 1,
         memory_mib: 2048,
+        display: DisplayMode::Framebuffer,
         resolution: Resolution::Hd,
         audio: AudioMode::Off,
         disk_gib: 16,
@@ -57,6 +58,7 @@ fn rollback_preserves_branches_and_settings() -> Result<()> {
         id,
         Some(3),
         None,
+        Some(DisplayMode::Gpu),
         Some(Resolution::FullHd),
         Some(AudioMode::On),
     )?;
@@ -68,8 +70,8 @@ fn rollback_preserves_branches_and_settings() -> Result<()> {
     assert_eq!(vm.snapshot(&keep.id.to_string())?.id, keep.id);
     assert_eq!(vm.snapshots()[0].id, keep.id);
     assert_eq!(
-        (vm.cpus, vm.resolution, vm.audio),
-        (3, Resolution::FullHd, AudioMode::On)
+        (vm.cpus, vm.display, vm.resolution, vm.audio),
+        (3, DisplayMode::Gpu, Resolution::FullHd, AudioMode::On)
     );
     assert!(lib.restore_snapshot(id, b.id, false)?.is_none());
     check(&lib, id, 2)?;

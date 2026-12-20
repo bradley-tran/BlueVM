@@ -3,6 +3,7 @@
 use super::{
     block::{Block, SEG_MAX, SIZE_MAX},
     fs::{self, Fs},
+    gpu::{self, Gpu},
     machine::Ram,
     net::Nic,
     queue::{Q, Queue},
@@ -28,6 +29,7 @@ pub struct Pci {
     pub tablet: Tablet,
     sound: Option<Sound>,
     fs: Option<Fs>,
+    pub gpu: Option<Gpu>,
 }
 
 enum Device {
@@ -54,6 +56,7 @@ impl Pci {
         net: Option<Nic>,
         sound: Option<Sound>,
         fs: Option<Fs>,
+        gpu: Option<Gpu>,
     ) -> Result<Self> {
         Ok(Self {
             address: 0,
@@ -66,6 +69,7 @@ impl Pci {
             tablet: Tablet::new(),
             sound,
             fs,
+            gpu,
         })
     }
 
@@ -89,6 +93,10 @@ impl Pci {
     pub fn elcr_high(&self) -> u8 {
         0x0e | if self.fs.is_some() {
             1 << (fs::IRQ - 8)
+        } else {
+            0
+        } | if self.gpu.is_some() {
+            1 << (gpu::IRQ - 8)
         } else {
             0
         }
@@ -159,6 +167,12 @@ impl Pci {
                         .as_mut()
                         .map_or((u32::MAX, None), |f| f.pci(ram, offset, width, write)));
                 }
+                if dev == 7 {
+                    return Ok(self
+                        .gpu
+                        .as_mut()
+                        .map_or((u32::MAX, None), |g| g.pci(ram, offset, width, write)));
+                }
                 let function = match dev {
                     1 => Some(&mut self.disk),
                     2 => self.iso.as_mut(),
@@ -181,6 +195,11 @@ impl Pci {
             && let Some(off) = fs.offset(port)
         {
             return Ok(fs.io(ram, off, width, write));
+        }
+        if let Some(gpu) = self.gpu.as_mut()
+            && let Some(off) = gpu.offset(port)
+        {
+            return Ok(gpu.io(ram, off, width, write));
         }
         for f in [Some(&mut self.disk), self.iso.as_mut(), self.net.as_mut()]
             .into_iter()

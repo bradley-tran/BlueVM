@@ -185,6 +185,47 @@ impl Ram {
         }
         Ok(())
     }
+    /// Reads guest RAM using 32-bit atomic loads for aligned spans, falling
+    /// back to byte loads for unaligned prefixes and suffixes.
+    pub fn get_aligned(&self, addr: u64, data: &mut [u8]) -> Result<()> {
+        let len = data.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let ptr = self.ptr(addr, len)?;
+        let prefix = (4 - (ptr as usize & 3)) & 3;
+        let prefix = prefix.min(len);
+        if prefix != 0 {
+            // SAFETY: checked guest range, no ordinary references exist.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<AtomicU8>(), prefix) };
+            for (src, dst) in bytes.iter().zip(&mut data[..prefix]) {
+                *dst = src.load(Ordering::Relaxed);
+            }
+        }
+        let rest = &mut data[prefix..];
+        let words = rest.len() / 4;
+        if words != 0 {
+            // SAFETY: ptr + prefix is 4-byte aligned, initialized, writable, and
+            // within the checked guest range. No ordinary references exist.
+            let src =
+                unsafe { std::slice::from_raw_parts(ptr.add(prefix).cast::<AtomicU32>(), words) };
+            for (word, dst) in src.iter().zip(rest.as_chunks_mut::<4>().0.iter_mut()) {
+                *dst = word.load(Ordering::Relaxed).to_le_bytes();
+            }
+        }
+        let tail_off = words * 4;
+        let tail = rest.len() - tail_off;
+        if tail != 0 {
+            // SAFETY: checked guest range, no ordinary references exist.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(ptr.add(prefix + tail_off).cast::<AtomicU8>(), tail)
+            };
+            for (src, dst) in bytes.iter().zip(&mut rest[tail_off..]) {
+                *dst = src.load(Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
     pub fn read<const N: usize>(&self, addr: u64) -> Result<[u8; N]> {
         let mut bytes = [0; N];
         self.get(addr, &mut bytes)?;
@@ -325,6 +366,23 @@ mod tests {
         m.store_index(0x1002, 0x1234).unwrap();
         assert_eq!(m.read::<2>(0x1002).unwrap(), [0x34, 0x12]);
         assert_eq!(m.load_index(0x1002).unwrap(), 0x1234);
+    }
+    #[test]
+    fn get_aligned_matches_bytes() {
+        let m = Ram::new(8 << 20).unwrap();
+        let pattern: Vec<u8> = (0..257).map(|i| (i * 37 + 11) as u8).collect();
+        m.put(0x2000, &pattern).unwrap();
+        for off in 0..8usize {
+            for len in [0usize, 1, 2, 3, 4, 5, 7, 8, 13, 64, 129] {
+                let mut a = vec![0u8; len];
+                let mut b = vec![0u8; len];
+                m.get(0x2000 + off as u64, &mut a).unwrap();
+                m.get_aligned(0x2000 + off as u64, &mut b).unwrap();
+                assert_eq!(a, b, "off={off} len={len}");
+            }
+        }
+        assert!(m.get_aligned(m.len as u64 - 2, &mut [0; 4]).is_err());
+        assert!(m.get_aligned(0, &mut []).is_ok());
     }
     #[test]
     fn framebuffer_snapshot() {

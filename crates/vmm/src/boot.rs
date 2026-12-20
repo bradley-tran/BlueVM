@@ -1,7 +1,7 @@
 //! Direct Linux boot. Both media readers operate on the already locked files.
 use crate::machine::*;
 use anyhow::{Context, Result, bail, ensure};
-use bluevm_core::{Disk, InstallerId};
+use bluevm_core::{Disk, DisplayMode, InstallerId};
 use ext4_view::{Ext4, Ext4Read};
 use std::{
     fs::File,
@@ -269,12 +269,19 @@ const PARAMS: u64 = 0x7000;
 const KERNEL: u64 = 0x100000;
 const CMD: u64 = 0x20000;
 
-fn cmdline(installer: InstallerId, cpus: u32, boot_args: &str, mount_shares: bool) -> String {
-    // Ubuntu GNOME needs a DRM device. Its kernel binds simpledrm to our
-    // linear framebuffer, while Debian uses the original vesafb path.
-    let graphics = match installer {
-        InstallerId::Debian => "nomodeset ",
-        InstallerId::Ubuntu => "",
+fn cmdline(
+    installer: InstallerId,
+    cpus: u32,
+    display: DisplayMode,
+    boot_args: &str,
+    mount_shares: bool,
+) -> String {
+    // Virtio GPU requires kernel mode setting on both Debian and Ubuntu (omitting nomodeset).
+    // In software framebuffer mode, Ubuntu GNOME uses simpledrm while Debian keeps vesafb.
+    let graphics = match (display, installer) {
+        (DisplayMode::Gpu, _) => "",
+        (DisplayMode::Framebuffer, InstallerId::Debian) => "nomodeset ",
+        (DisplayMode::Framebuffer, InstallerId::Ubuntu) => "",
     };
     let interrupts = if cpus == 1 {
         "noapic nolapic"
@@ -295,7 +302,7 @@ fn cmdline(installer: InstallerId, cpus: u32, boot_args: &str, mount_shares: boo
     )
 }
 
-pub fn load(m: &Machine, boot: &Boot, mount_shares: bool) -> Result<()> {
+pub fn load(m: &Machine, boot: &Boot, display: DisplayMode, mount_shares: bool) -> Result<()> {
     let k = &boot.kernel;
     ensure!(
         k.len() > 0x290 && &k[0x202..0x206] == b"HdrS" && k[0x211] & 1 == 1,
@@ -316,7 +323,7 @@ pub fn load(m: &Machine, boot: &Boot, mount_shares: bool) -> Result<()> {
         initrd > KERNEL as usize + payload.len().max(u32_at(k, 0x260) as usize),
         "insufficient boot memory"
     );
-    let cmd = cmdline(boot.installer, m.cpus, &boot.args, mount_shares);
+    let cmd = cmdline(boot.installer, m.cpus, display, &boot.args, mount_shares);
     ensure!(
         cmd.len() <= u32_at(k, 0x238) as usize,
         "kernel command line too long"
@@ -336,20 +343,24 @@ pub fn load(m: &Machine, boot: &Boot, mount_shares: bool) -> Result<()> {
     ] {
         p[off..off + 4].copy_from_slice(&v.to_le_bytes());
     }
-    // Linux screen_info: VESA linear XRGB8888 framebuffer.
-    let fb = m.ram.display;
-    p[15] = 0x23;
-    for (off, v) in [
-        (18, fb.width),
-        (20, fb.height),
-        (22, 32),
-        (36, fb.width * 4),
-    ] {
-        p[off..off + 2].copy_from_slice(&(v as u16).to_le_bytes());
+    // Ubuntu's simpledrm keeps the VESA framebuffer as a second monitor
+    // alongside our non-VGA virtio GPU. GNOME can put the dock there.
+    if display == DisplayMode::Framebuffer || boot.installer == InstallerId::Debian {
+        // Linux screen_info: VESA linear XRGB8888 framebuffer.
+        let fb = m.ram.display;
+        p[15] = 0x23;
+        for (off, v) in [
+            (18, fb.width),
+            (20, fb.height),
+            (22, 32),
+            (36, fb.width * 4),
+        ] {
+            p[off..off + 2].copy_from_slice(&(v as u16).to_le_bytes());
+        }
+        p[24..28].copy_from_slice(&(FB_BASE as u32).to_le_bytes());
+        p[28..32].copy_from_slice(&((fb.mapped_len / 65536) as u32).to_le_bytes());
+        p[38..46].copy_from_slice(&[8, 16, 8, 8, 8, 0, 8, 24]);
     }
-    p[24..28].copy_from_slice(&(FB_BASE as u32).to_le_bytes());
-    p[28..32].copy_from_slice(&((fb.mapped_len / 65536) as u32).to_le_bytes());
-    p[38..46].copy_from_slice(&[8, 16, 8, 8, 8, 0, 8, 24]);
     for (addr, len, kind) in [
         (0usize, 0x9f000, 1u32),
         (0x9f000, 0x61000, 2),
@@ -441,11 +452,25 @@ mod tests {
     use super::*;
     #[test]
     fn cmdline_includes_share_mount_only_when_active() {
-        let without = cmdline(InstallerId::Debian, 2, "root=UUID=abc ro rootwait", false);
+        let without = cmdline(
+            InstallerId::Debian,
+            2,
+            DisplayMode::Framebuffer,
+            "root=UUID=abc ro rootwait",
+            false,
+        );
         assert!(!without.contains("systemd.mount-extra="));
+        assert!(without.contains("nomodeset "));
         assert!(without.ends_with("root=UUID=abc ro rootwait \0"));
 
-        let with = cmdline(InstallerId::Debian, 2, "root=UUID=abc ro rootwait", true);
+        let with = cmdline(
+            InstallerId::Debian,
+            2,
+            DisplayMode::Gpu,
+            "root=UUID=abc ro rootwait",
+            true,
+        );
+        assert!(!with.contains("nomodeset"));
         assert!(with.contains("systemd.mount-extra=bluevm:/mnt/shared:virtiofs:defaults,nofail "));
         assert!(with.ends_with("root=UUID=abc ro rootwait \0"));
     }
@@ -517,12 +542,22 @@ mod tests {
             assert_eq!(boot.kernel, b"abc");
             assert_eq!(boot.initrd, b"init");
             assert_eq!(boot.args, args);
-            let cmd = cmdline(id, 2, &boot.args, true);
+            let cmd = cmdline(id, 2, DisplayMode::Framebuffer, &boot.args, true);
             assert_eq!(cmd.contains("nomodeset"), id == InstallerId::Debian);
+            assert!(!cmdline(id, 2, DisplayMode::Gpu, &boot.args, true).contains("nomodeset"));
             assert!(cmd.contains("systemd.mount-extra="));
             assert!(cmd.contains(args));
             assert!(cmd.ends_with('\0'));
-            assert!(!cmdline(id, 2, "root=UUID=x ro rootwait", false).contains("live-media="));
+            assert!(
+                !cmdline(
+                    id,
+                    2,
+                    DisplayMode::Framebuffer,
+                    "root=UUID=x ro rootwait",
+                    false
+                )
+                .contains("live-media=")
+            );
         }
         Ok(())
     }
