@@ -217,6 +217,82 @@ fn with_snapshots(app: &mut App) -> Uuid {
 }
 
 #[test]
+fn clone_form_and_progress() {
+    let mut app = library(false);
+    assert!(Simulator::new(app.view()).find("Clone VM").is_err());
+    let snapshot = with_snapshots(&mut app);
+    app.items[0].vm.network.forwards = vec!["2222:22".parse().unwrap()];
+    app.items[0].vm.shares.push(SharedFolder {
+        name: "work".into(),
+        path: "C:\\work".into(),
+        read_only: false,
+    });
+    click(&mut app, "Clone VM");
+    assert_eq!(app.page, Page::Clone(None));
+    assert_eq!(app.form.name, "Debian copy");
+    assert_eq!(app.form.cpus, 1);
+    assert!(app.form.forwards.is_empty() && app.form.shares.is_empty());
+    assert!(Simulator::new(app.view()).find("Installation ISO").is_err());
+    click(&mut app, "Cancel");
+    click(&mut app, "Snapshots");
+    click(&mut app, "Clone");
+    assert_eq!(app.page, Page::Clone(Some(snapshot)));
+    drop(app.update(Msg::Name("debian".into())));
+    assert!(app.name_error().is_some());
+    drop(app.update(Msg::Name("Copy".into())));
+    drop(app.update(Msg::Cpus(4)));
+    drop(app.update(Msg::Ram("6144".into())));
+    drop(app.update(Msg::Network(NetworkMode::Nat)));
+    assert_eq!(app.form.resources().unwrap().cpus, 4);
+    assert_eq!(app.form.resources().unwrap().memory_mib, 6144);
+    assert_eq!(app.form.mode, NetworkMode::Nat);
+    // Drop the Task before it can access the real library.
+    drop(app.update(Msg::Submit));
+    let job = app.clone_job.clone().unwrap();
+    job.processed.store(16 << 30, Ordering::Relaxed);
+    assert!(
+        Simulator::new(app.view())
+            .find("50%   ·   16384 of 32768 MiB processed")
+            .is_ok()
+    );
+    drop(app.update(Msg::Close(window::Id::unique())));
+    click(&mut app, "Keep cloning");
+    assert!(app.close_request.is_none());
+    click(&mut app, "Cancel");
+    assert!(job.cancel.load(Ordering::Relaxed));
+    assert!(app.pending);
+    drop(app.update(Msg::Completed(Err("disk full".into()))));
+    assert!(!app.pending && app.clone_job.is_none());
+    assert_eq!(app.form.name, "Copy");
+    click(&mut app, "Cancel");
+    assert_eq!(app.page, Page::Snapshots);
+    for state in [State::Running, State::Busy] {
+        app.items[0].state = state;
+        assert!(Simulator::new(app.view()).find("Clone").is_err());
+    }
+}
+
+#[test]
+fn clone_names_and_selection() {
+    let mut app = library(false);
+    with_snapshots(&mut app);
+    let name = "候".repeat(21);
+    let mut taken = app.items[0].clone();
+    taken.vm.name = app.clone_name(&name).to_uppercase();
+    app.items.push(taken);
+    let suggested = app.clone_name(&name);
+    assert!(suggested.ends_with(" copy (2)"));
+    assert!(bluevm_core::validate_name(&suggested).is_ok());
+    app.search = "Debian".into();
+    drop(app.update(Msg::Navigate(Page::Clone(None))));
+    let new_id = Uuid::new_v4();
+    drop(app.update(Msg::Completed(Ok((new_id, "Cloned".into())))));
+    assert_eq!(app.selection, Some(new_id));
+    assert_eq!(app.page, Page::Home);
+    assert!(app.search.is_empty());
+}
+
+#[test]
 fn restore_defaults_to_preserving_current_disk() {
     let mut app = library(false);
     let id = with_snapshots(&mut app);
@@ -263,6 +339,8 @@ fn render_views() {
         "snapshots",
         "restore",
         "installed",
+        "clone",
+        "progress",
     ] {
         let mut app = library(name == "running");
         app.items[0].vm.network = Network {
@@ -312,9 +390,18 @@ fn render_views() {
                 Page::Home
             }
             "restore" => Page::Restore(with_snapshots(&mut app)),
+            "clone" | "progress" => Page::Clone(Some(with_snapshots(&mut app))),
             _ => Page::Home,
         };
         drop(app.update(Msg::Navigate(page)));
+        if name == "progress" {
+            drop(app.update(Msg::Submit));
+            app.clone_job
+                .as_ref()
+                .unwrap()
+                .processed
+                .store(14 << 30, Ordering::Relaxed);
+        }
         for (theme, mode) in [(Theme::Light, "light"), (Theme::Dark, "dark")] {
             for (size, label) in [
                 (iced::Size::new(1050., 708.), "default"),
@@ -328,7 +415,7 @@ fn render_views() {
                     size,
                     app.view(),
                 );
-                let path = format!("../../target/ui/v09-{name}-{mode}-{label}");
+                let path = format!("../../target/ui/v012-{name}-{mode}-{label}");
                 assert!(
                     ui.snapshot(&theme).unwrap().matches_image(&path).unwrap(),
                     "Remove stale snapshot to review changes to {path}"

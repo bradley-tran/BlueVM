@@ -101,6 +101,28 @@ fn discover(mac: [u8; 6]) -> Vec<u8> {
 }
 
 #[test]
+fn independent_vm_ids_get_distinct_macs_and_isolated_dhcp() -> Result<()> {
+    let source = NetworkSession::bind(Uuid::new_v4(), &Network::default())?;
+    let copy = NetworkSession::bind(Uuid::new_v4(), &Network::default())?;
+    let source = source.adapter(noop_wake())?.unwrap();
+    let copy = copy.adapter(noop_wake())?.unwrap();
+    let pair = [&source.state.nic, &copy.state.nic];
+    assert_ne!(pair[0].mac, pair[1].mac);
+    for nic in pair {
+        nic.tx
+            .send_blocking(Event::Packet(discover(nic.mac)))
+            .unwrap();
+    }
+    for nic in pair {
+        let reply = receive(nic)?;
+        let offer = &reply[HEADER + 42..];
+        assert_eq!(offer[16..20], [10, 0, 2, 2]);
+        assert_eq!(offer[28..34], nic.mac);
+    }
+    Ok(())
+}
+
+#[test]
 fn nat_dhcp_offer_and_ipv6_filter() -> Result<()> {
     let session = NetworkSession::bind(Uuid::new_v4(), &Network::default())?;
     let net = session.adapter(noop_wake())?.unwrap();

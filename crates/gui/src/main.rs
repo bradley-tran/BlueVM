@@ -10,8 +10,16 @@ use bluevm_core::{
     control::{self, Action, State},
     suggest_share_name, validate_shares,
 };
-use iced::{Subscription, Task, Theme, widget::image};
-use std::{path::PathBuf, time::Duration};
+use iced::{Subscription, Task, Theme, widget::image, window};
+use std::{
+    ops::ControlFlow,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 fn main() -> iced::Result {
     bluevm_core::log_to(std::io::stderr);
     iced::application(App::new, App::update, App::view)
@@ -21,8 +29,14 @@ fn main() -> iced::Result {
             Appearance::Light => Some(Theme::Light),
             Appearance::Dark => Some(Theme::Dark),
         })
-        .subscription(|_| {
+        .subscription(|app| {
             Subscription::batch([
+                window::close_requests().map(Msg::Close),
+                if app.clone_job.is_some() {
+                    iced::time::every(Duration::from_millis(120)).map(|_| Msg::CloneTick)
+                } else {
+                    Subscription::none()
+                },
                 iced::time::every(Duration::from_secs(2)).map(|_| Msg::Refresh),
                 iced::event::listen_with(|event, _, _| {
                     if let iced::Event::Window(iced::window::Event::FileDropped(path)) = event {
@@ -34,6 +48,7 @@ fn main() -> iced::Result {
             ])
         })
         .window(iced::window::Settings {
+            exit_on_close_request: false,
             size: iced::Size::new(1050., 708.),
             min_size: Some(iced::Size::new(890., 590.)),
             position: iced::window::Position::Centered,
@@ -57,6 +72,7 @@ impl std::fmt::Display for Appearance {
 enum Page {
     Home,
     Create,
+    Clone(Option<Uuid>),
     Edit,
     Delete,
     Force,
@@ -184,6 +200,12 @@ impl Default for Form {
         }
     }
 }
+#[derive(Default)]
+struct CloneJob {
+    processed: AtomicU64,
+    cancel: AtomicBool,
+}
+
 struct App {
     page: Page,
     appearance: Appearance,
@@ -195,13 +217,20 @@ struct App {
     keep_current: bool,
     preview: Option<image::Handle>,
     pending: bool,
+    clone_job: Option<Arc<CloneJob>>,
+    close_request: Option<window::Id>,
     loading: bool,
+    reload: bool,
     notice: Option<String>,
     error: Option<String>,
     host: Option<String>,
 }
 #[derive(Debug, Clone)]
 enum Msg {
+    Close(window::Id),
+    KeepCloning,
+    CancelClone,
+    CloneTick,
     Refresh,
     Loaded(Result<Vec<Item>, String>),
     Select(Uuid),
@@ -265,7 +294,10 @@ impl App {
             keep_current: true,
             preview: None,
             pending: false,
+            clone_job: None,
+            close_request: None,
             loading: false,
+            reload: false,
             notice: None,
             error: None,
             host: None,
@@ -307,15 +339,101 @@ impl App {
     fn selected(&self) -> Option<&Item> {
         self.items.iter().find(|i| Some(i.vm.id) == self.selection)
     }
+    fn clone_name(&self, source: &str) -> String {
+        for n in 1.. {
+            let suffix = if n == 1 {
+                " copy".into()
+            } else {
+                format!(" copy ({n})")
+            };
+            let stem = &source[..source.floor_char_boundary((64 - suffix.len()).min(source.len()))];
+            let name = format!("{}{suffix}", stem.trim_end());
+            if !self
+                .items
+                .iter()
+                .any(|item| item.vm.name.to_lowercase() == name.to_lowercase())
+            {
+                return name;
+            }
+        }
+        unreachable!()
+    }
+
+    fn start_clone(&mut self, snapshot: Option<Uuid>) -> Task<Msg> {
+        let Some(item) = self.selected() else {
+            return Task::none();
+        };
+        if item.state != State::Stopped || !item.vm.installed || self.name_error().is_some() {
+            return Task::none();
+        }
+        let Ok(resources) = self.form.resources() else {
+            return Task::none();
+        };
+        let id = item.vm.id;
+        let options = bluevm_core::CloneOptions {
+            name: self.form.name.clone(),
+            snapshot,
+            cpus: Some(resources.cpus),
+            memory_mib: Some(resources.memory_mib),
+            display: Some(resources.display),
+            resolution: Some(resources.resolution),
+            audio: Some(resources.audio),
+            clipboard: Some(resources.clipboard),
+            network: Some(self.form.mode),
+        };
+        let job = Arc::new(CloneJob::default());
+        self.clone_job = Some(job.clone());
+        self.pending = true;
+        self.error = None;
+        self.notice = None;
+        Task::perform(
+            blocking(move || {
+                let lib = Library::open()?;
+                let result = lib.clone_vm(id, options, |progress| {
+                    job.processed.store(progress.processed, Ordering::Relaxed);
+                    if job.cancel.load(Ordering::Relaxed) {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                });
+                match result {
+                    Ok(vm) => Ok((vm.id, format!("Cloned “{}”. The VM is stopped.", vm.name))),
+                    Err(e)
+                        if matches!(
+                            e.downcast_ref(),
+                            Some(bluevm_core::InventoryError::CloneCanceled)
+                        ) =>
+                    {
+                        Ok((id, "Clone canceled.".into()))
+                    }
+                    Err(e) => Err(e),
+                }
+            }),
+            Msg::Completed,
+        )
+    }
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
+            Msg::Close(id) => {
+                if self.clone_job.is_none() {
+                    return window::close(id);
+                }
+                self.close_request = Some(id);
+            }
+            Msg::KeepCloning => self.close_request = None,
+            Msg::CancelClone => {
+                if let Some(job) = &self.clone_job {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+            }
             Msg::Theme(t) => self.appearance = t,
             Msg::Host(e) => self.host = e,
             Msg::Dismiss => {
                 self.error = None;
                 self.notice = None;
             }
-            Msg::Refresh if !self.loading => {
+            Msg::Refresh if !self.loading && self.clone_job.is_none() => {
                 self.loading = true;
                 return Task::perform(
                     async {
@@ -349,6 +467,10 @@ impl App {
             }
             Msg::Loaded(result) => {
                 self.loading = false;
+                // An in-flight inventory read may predate the new VM.
+                if std::mem::take(&mut self.reload) {
+                    return self.update(Msg::Refresh);
+                }
                 self.items = match result {
                     Ok(items) => items,
                     Err(e) => {
@@ -389,9 +511,17 @@ impl App {
             }
             Msg::Completed(result) => {
                 self.pending = false;
+                if let Some(job) = self.clone_job.take()
+                    && let Some(id) = self.close_request.take()
+                    && job.cancel.load(Ordering::Relaxed)
+                    && result.is_ok()
+                {
+                    return window::close(id);
+                }
+                self.reload = self.loading;
                 match result {
                     Ok((id, note)) => {
-                        if self.page == Page::Create {
+                        if self.page == Page::Create || matches!(self.page, Page::Clone(_)) {
                             self.search.clear();
                         }
                         self.selection = Some(id);
@@ -432,11 +562,16 @@ impl App {
                 if page == Page::Create {
                     self.form = Form::default()
                 }
-                if page == Page::Edit
+                if matches!(page, Page::Edit | Page::Clone(_))
                     && let Some(i) = self.selected()
                 {
+                    let cloning = matches!(page, Page::Clone(_));
                     self.form = Form {
-                        name: i.vm.name.clone(),
+                        name: if cloning {
+                            self.clone_name(&i.vm.name)
+                        } else {
+                            i.vm.name.clone()
+                        },
                         iso: i.vm.iso.display().to_string(),
                         candidate: Some(i.vm.installer_id),
                         ram_edited: true,
@@ -448,23 +583,27 @@ impl App {
                         clipboard: i.vm.clipboard,
                         disk: i.vm.disk_gib.to_string(),
                         mode: i.vm.network.mode,
-                        forwards: i
-                            .vm
-                            .network
-                            .forwards
-                            .iter()
-                            .map(|f| (f.host.to_string(), f.guest.to_string()))
-                            .collect(),
-                        shares: i
-                            .vm
-                            .shares
-                            .iter()
-                            .map(|s| ShareDraft {
-                                name: s.name.clone(),
-                                path: s.path.display().to_string(),
-                                read_only: s.read_only,
-                            })
-                            .collect(),
+                        forwards: if cloning {
+                            vec![]
+                        } else {
+                            i.vm.network
+                                .forwards
+                                .iter()
+                                .map(|f| (f.host.to_string(), f.guest.to_string()))
+                                .collect()
+                        },
+                        shares: if cloning {
+                            vec![]
+                        } else {
+                            i.vm.shares
+                                .iter()
+                                .map(|s| ShareDraft {
+                                    name: s.name.clone(),
+                                    path: s.path.display().to_string(),
+                                    read_only: s.read_only,
+                                })
+                                .collect()
+                        },
                     }
                 }
             }
@@ -608,6 +747,9 @@ impl App {
                 );
             }
             Msg::Picked(Some(path)) => {
+                if matches!(self.page, Page::Clone(_)) {
+                    return Task::none();
+                }
                 if !matches!(self.page, Page::Create | Page::Edit) {
                     self.form = Form::default();
                     self.page = Page::Create
@@ -617,6 +759,9 @@ impl App {
                 }
             }
             Msg::Submit | Msg::Control(_) | Msg::Start => {
+                if let (Msg::Submit, Page::Clone(snapshot)) = (&msg, self.page) {
+                    return self.start_clone(snapshot);
+                }
                 let id = self.selection;
                 let page = self.page;
                 let form = self.form.clone();

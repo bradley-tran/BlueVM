@@ -238,7 +238,11 @@ impl App {
                         InstallerId::Debian => "Debian 13.8.0 Xfce",
                         InstallerId::Ubuntu => "Ubuntu 26.04.1 LTS",
                     }),
-                    status(item.state)
+                    status(if active && self.clone_job.is_some() {
+                        State::Busy
+                    } else {
+                        item.state
+                    })
                 ]
                 .spacing(3)
                 .width(Fill)
@@ -250,7 +254,7 @@ impl App {
                     .width(Fill)
                     .padding([9, 6])
                     .style(if active { selected } else { button::subtle })
-                    .on_press(Msg::Select(item.vm.id)),
+                    .on_press_maybe((!self.pending).then_some(Msg::Select(item.vm.id))),
             );
         }
         if count == 0 {
@@ -272,7 +276,7 @@ impl App {
             });
         let mut search = row![
             text_input("Search virtual machines", &self.search)
-                .on_input(Msg::Search)
+                .on_input_maybe((!self.pending).then_some(Msg::Search))
                 .size(14)
                 .padding(9)
         ]
@@ -289,7 +293,9 @@ impl App {
             row![mark, text("BlueVM").font(strong()).size(23)]
                 .spacing(11)
                 .align_y(Center),
-            tool("New VM", '\u{e710}', Msg::Navigate(Page::Create)).width(Fill),
+            tool("New VM", '\u{e710}', Msg::Navigate(Page::Create))
+                .on_press_maybe((!self.pending).then_some(Msg::Navigate(Page::Create)))
+                .width(Fill),
             search,
             row![
                 label("Virtual machines"),
@@ -353,7 +359,8 @@ impl App {
             body = body.push(container(line).padding([8, 12]).style(panel));
         }
         let content = match self.page {
-            Page::Create | Page::Edit => self.form_view(),
+            Page::Clone(_) if self.clone_job.is_some() => self.clone_progress(),
+            Page::Create | Page::Edit | Page::Clone(_) => self.form_view(),
             Page::Delete | Page::Force => self.confirm(),
             Page::Snapshots | Page::Restore(_) | Page::DeleteSnapshot(_) | Page::Compact => {
                 self.snapshots_view()
@@ -518,8 +525,12 @@ impl App {
                         ]
                         .spacing(4)
                         .width(Fill),
+                        (item.state == State::Stopped && !self.pending).then(|| {
+                            action("Clone VM", Msg::Navigate(Page::Clone(None))).style(outline)
+                        }),
                         action("Snapshots", Msg::Navigate(Page::Snapshots)).style(outline)
                     ]
+                    .spacing(10)
                     .align_y(Center),
                 )
                 .padding(16)
@@ -709,7 +720,7 @@ impl App {
         body = body.push(container(disk).padding(16).style(panel));
         if !ready {
             body = body.push(hint(if item.state == State::Running {
-                "Shut down the VM to create, restore or delete snapshots."
+                "Shut down the VM to create, clone, restore or delete snapshots."
             } else {
                 "Wait for the current operation to finish."
             }));
@@ -762,6 +773,7 @@ impl App {
             .spacing(8);
             if ready {
                 line = line
+                    .push(action("Clone", Msg::Navigate(Page::Clone(Some(s.id)))).style(outline))
                     .push(action("Restore", Msg::Navigate(Page::Restore(s.id))).style(outline))
                     .push(
                         action("Delete", Msg::Navigate(Page::DeleteSnapshot(s.id)))
@@ -777,13 +789,91 @@ impl App {
         .spacing(18)
         .into()
     }
+    fn clone_progress(&self) -> Ui<'_> {
+        let job = self.clone_job.as_ref().unwrap();
+        let done = job.processed.load(Ordering::Relaxed);
+        let total = u64::from(self.form.disk_size().unwrap()) << 30;
+        let percent = (done * 100 / total).min(100);
+        let mut content = column![
+            heading("Cloning virtual machine"),
+            text(&self.form.name).size(17),
+            iced::widget::progress_bar(0.0..=1.0, done as f32 / total as f32).girth(10),
+            hint(format!(
+                "{percent}%   ·   {} of {} MiB processed",
+                done >> 20,
+                total >> 20
+            )),
+        ]
+        .spacing(16)
+        .max_width(495);
+        if job.cancel.load(Ordering::Relaxed) {
+            content = content.push(text("Canceling and cleaning up…").size(15));
+        } else if self.close_request.is_some() {
+            content = content
+                .push(text("Cancel this copy and close BlueVM?").size(16))
+                .push(
+                    row![
+                        action("Keep cloning", Msg::KeepCloning),
+                        action("Cancel and close", Msg::CancelClone).style(button::danger),
+                    ]
+                    .spacing(10),
+                );
+        } else {
+            content = content.push(action("Cancel", Msg::CancelClone).style(outline));
+        }
+        container(content).center(Fill).into()
+    }
     fn form_view(&self) -> Ui<'_> {
         let f = &self.form;
         let creating = self.page == Page::Create;
+        let cloning = matches!(self.page, Page::Clone(_));
+        let back = if matches!(self.page, Page::Clone(Some(_))) {
+            Page::Snapshots
+        } else {
+            Page::Home
+        };
         let needs_iso = creating || !self.selected().is_some_and(|i| i.vm.installed);
         let mut general = Column::new().spacing(8);
         let mut valid = true;
-        if creating {
+        if let Page::Clone(snapshot) = self.page {
+            let Some(item) = self.selected() else {
+                return welcome();
+            };
+            let disk = match snapshot {
+                None => "Current disk".to_string(),
+                Some(id) => {
+                    let Some(s) = item.vm.snapshots().iter().find(|s| s.id == id) else {
+                        return column![
+                            text("This snapshot is no longer available."),
+                            action("Back to snapshots", Msg::Navigate(back))
+                        ]
+                        .spacing(12)
+                        .into();
+                    };
+                    format!("Snapshot “{}”", s.name)
+                }
+            };
+            general = general
+                .push(value("Source", format!("{}   ·   {disk}", item.vm.name)))
+                .push(hint(format!(
+                    "Independent disk with no snapshot history. Allow up to {} GiB of free space.",
+                    f.disk
+                )))
+                .push(
+                    text(bluevm_core::CLONE_WARNING)
+                        .size(14)
+                        .style(text::warning),
+                );
+            if item.state != State::Stopped {
+                valid = false;
+                general = general.push(
+                    text("Wait for the source VM to stop.")
+                        .size(14)
+                        .style(text::danger),
+                );
+            }
+        }
+        if creating || cloning {
             general = general.push(label("Name")).push(
                 text_input("VM name", &f.name)
                     .on_input(Msg::Name)
@@ -998,7 +1088,7 @@ impl App {
                 .text_size(15)
                 .padding(8),
                 space().width(Fill),
-                action("Add TCP forward", Msg::AddForward).style(outline)
+                (!cloning).then(|| action("Add TCP forward", Msg::AddForward).style(outline))
             ]
             .spacing(12)
             .align_y(Center),
@@ -1128,12 +1218,14 @@ impl App {
             section('\u{e767}', "Audio", audio),
             section('\u{e77f}', "Clipboard", clipboard),
             section('\u{e774}', "Network", net),
-            section('\u{e8b7}', "Shared folders", shared),
+            (!cloning).then(|| section('\u{e8b7}', "Shared folders", shared)),
         ]
         .spacing(12);
         let save = button(
             text(if creating {
                 "Create VM"
+            } else if cloning {
+                "Clone VM"
             } else {
                 "Save settings"
             })
@@ -1146,6 +1238,8 @@ impl App {
         column![
             heading(if creating {
                 "New virtual machine"
+            } else if cloning {
+                "Clone virtual machine"
             } else {
                 "Machine settings"
             }),
@@ -1159,7 +1253,7 @@ impl App {
                     f.candidate.map_or("Linux", |id| id.image().name)
                 )),
                 space().width(Fill),
-                action("Cancel", Msg::Navigate(Page::Home)).style(outline),
+                action("Cancel", Msg::Navigate(back)).style(outline),
                 save
             ]
             .spacing(10)

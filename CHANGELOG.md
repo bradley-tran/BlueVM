@@ -1,5 +1,11 @@
 # Revision history of BlueVM
 
+## 0.12.0 -- 2026-12-21
+
+- Clone a stopped, installed VM from its current disk or a snapshot with **Clone VM** in the manager or `bluevm clone <source> <name> [--snapshot <snapshot>]`. Each clone has its own sparse RAW disk, VM ID and MAC address and can boot without the source or its ISO.
+- Customize CPU count, memory, display, resolution, audio, clipboard and networking before copying. Shared folders and TCP forwards start empty. Linux identities and credentials remain on the copied disk.
+- Track progress and cancel with **Cancel** or **Ctrl+C**. The new VM appears in the library only after the copy finishes.
+
 ## 0.11.0 -- 2026-12-21
 
 - Replace the legacy 8259A PIC-only interrupt path with an emulated 24-pin Intel `82093AA` **I/O APIC** (`0xfec0_0000`), ACPI `MADT` + `DSDT` `_PRT` PCI interrupt routing (GSIs 16–23), and **MSI-X** on all Virtio PCI devices, lifting the 16-IRQ ceiling and distributing device interrupts across all vCPUs.

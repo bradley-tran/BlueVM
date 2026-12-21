@@ -21,7 +21,7 @@ pub struct Snapshot {
     pub id: Uuid,
     pub name: String,
     pub created_utc: String,
-    chain: Vec<Uuid>,
+    pub(crate) chain: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

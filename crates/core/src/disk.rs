@@ -16,6 +16,8 @@ use std::{
 use vhdx::{CreateParams, DiskType, ReadRange, VhdxFile, VhdxParent, WriteRange};
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
+mod flatten;
+
 pub(crate) fn filename(id: Uuid) -> String {
     format!("layer-{id}.vhdx")
 }
@@ -202,6 +204,33 @@ pub struct Disk {
 }
 
 impl Disk {
+    /// Create an empty disk.raw in a new VM directory, never replacing an existing disk.
+    pub fn create_sparse(dir: &Path, disk_gib: u32) -> Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_SPARSE};
+        let disk = File::create_new(dir.join(DISK))?;
+        let mut bytes = 0;
+        // SAFETY: synchronous control on the newly-created file with no input/output buffers.
+        let ok = unsafe {
+            DeviceIoControl(
+                disk.as_raw_handle(),
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("sparse disk creation failed, use NTFS");
+        }
+        disk.set_len(u64::from(disk_gib) << 30)?;
+        Self::raw(disk)
+    }
+
     pub fn raw(file: File) -> Result<Self> {
         let capacity = file.metadata()?.len();
         Ok(Self {
