@@ -1,5 +1,14 @@
 # Revision history of BlueVM
 
+## 0.13.0 -- 2026-12-23
+
+- Improve sparse RAW disk writes on new VMs and independent clones. BlueVM gathers payloads directly into reusable buffers, merges adjacent writes, and wakes the VM once per batch.
+- Speed up installer reads and guest writes with aligned 64-bit atomic memory transfers. Optimize device emulation in debug builds and convert graphics updates in place to reduce the time disk requests spend waiting for the device lock.
+- Avoid redundant Windows flushes on exclusively opened RAW disks when no write has been attempted since the last successful flush. Shutdown still forces a final sync.
+- Bound outstanding block requests to 256 and their payloads to 64 MiB per device. A busy worker now leaves requests on the guest queue until space is available. Guest flushes, snapshot storage and existing VM settings are preserved.
+- Add opt-in block I/O counters with `RUST_LOG=bluevm_vmm::block=debug` and a [Debian package installation and disk benchmark](scripts/bench-raw.sh).
+- In five paired tests on one Windows host, a cached Debian Xfce toolchain install finished faster in every pair. Median time dropped from 12.02 s to 9.22 s (23%). Sequential throughput varied by workload. See the [test setup and measurements](README.md#measuring-raw-write-performance).
+
 ## 0.12.0 -- 2026-12-21
 
 - Clone a stopped, installed VM from its current disk or a snapshot with **Clone VM** in the manager or `bluevm clone <source> <name> [--snapshot <snapshot>]`. Each clone has its own sparse RAW disk, VM ID and MAC address and can boot without the source or its ISO.

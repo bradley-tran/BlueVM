@@ -638,6 +638,26 @@ pub struct DescChain {
 }
 
 impl DescChain {
+    /// Read a slice of the readable prefix, including fields that span
+    /// descriptors. The caller has already checked descriptor ordering.
+    pub fn read_into(&self, ram: &Ram, mut skip: usize, mut dst: &mut [u8]) -> Result<()> {
+        for d in self.descs.iter().take_while(|d| !d.write) {
+            if skip >= d.len {
+                skip -= d.len;
+                continue;
+            }
+            let n = dst.len().min(d.len - skip);
+            ram.get_aligned(d.addr + skip as u64, &mut dst[..n])?;
+            dst = &mut dst[n..];
+            if dst.is_empty() {
+                break;
+            }
+            skip = 0;
+        }
+        ensure!(dst.is_empty(), "short readable descriptor chain");
+        Ok(())
+    }
+
     pub fn read_all(&self, ram: &Ram) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         for d in self.descs.iter().filter(|d| !d.write) {

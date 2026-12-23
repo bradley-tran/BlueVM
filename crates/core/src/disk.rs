@@ -9,7 +9,7 @@ use std::{
     borrow::Borrow,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -41,30 +41,98 @@ fn exclusive(path: &Path, writable: bool) -> Result<File> {
         .open(path)?)
 }
 
-// Metadata I/O shares the file with the VHDX log and apply tasks. Serialize
-// seek + transfer as one operation, keeping payload I/O on the VM thread.
+// Only a RAW file opened exclusively by Disk::open has a known writer.
+// A caller of Disk::raw may have retained another handle. VHDX owns its
+// own flush protocol, including its metadata and log tasks.
+#[derive(PartialEq, Eq)]
+enum RawSync {
+    Untracked,
+    Dirty,
+    Clean,
+}
+
+struct Backing {
+    file: File,
+    raw_sync: RawSync,
+}
+
+impl Backing {
+    fn sync(&self) -> io::Result<()> {
+        #[cfg(test)]
+        tests::record_sync()?;
+        self.file.sync_all()
+    }
+}
+
+// A Windows positioned write can also move the file cursor. Serialize it
+// with seek + read and changes to the flush state under the same lock.
 #[derive(Clone)]
-struct Image(Arc<Mutex<File>>);
+struct Image(Arc<Mutex<Backing>>);
 impl Image {
     fn new(file: File) -> Self {
-        Self(Arc::new(Mutex::new(file)))
+        Self(Arc::new(Mutex::new(Backing {
+            file,
+            raw_sync: RawSync::Untracked,
+        })))
     }
     fn read(&self, at: u64, buf: &mut [u8]) -> io::Result<()> {
-        let mut f = self.0.lock().unwrap();
+        let f = &mut self.0.lock().unwrap().file;
         f.seek(SeekFrom::Start(at))?;
         f.read_exact(buf)
     }
     fn write(&self, at: u64, buf: &[u8]) -> io::Result<()> {
         #[cfg(test)]
         tests::check_write_budget()?;
-        let mut f = self.0.lock().unwrap();
+        let f = &mut self.0.lock().unwrap().file;
         f.seek(SeekFrom::Start(at))?;
         f.write_all(buf)
     }
+    fn write_raw(&self, at: u64, buf: &[u8]) -> io::Result<()> {
+        let mut backing = self.0.lock().unwrap();
+        // Even a failed write can have changed part of the file.
+        if backing.raw_sync == RawSync::Clean {
+            backing.raw_sync = RawSync::Dirty;
+        }
+        #[cfg(test)]
+        tests::check_write_budget()?;
+        write_all_at(at, buf, |offset, data| {
+            backing.file.seek_write(data, offset)
+        })
+    }
+    fn flush_raw(&self) -> io::Result<()> {
+        let mut backing = self.0.lock().unwrap();
+        if backing.raw_sync != RawSync::Clean {
+            backing.sync()?;
+            if backing.raw_sync == RawSync::Dirty {
+                backing.raw_sync = RawSync::Clean;
+            }
+        }
+        Ok(())
+    }
     fn sync(&self) -> io::Result<()> {
-        self.0.lock().unwrap().sync_all()
+        self.0.lock().unwrap().sync()
     }
 }
+
+fn write_all_at(
+    mut at: u64,
+    mut data: &[u8],
+    mut write: impl FnMut(u64, &[u8]) -> io::Result<usize>,
+) -> io::Result<()> {
+    while !data.is_empty() {
+        match write(at, data) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                at += n as u64;
+                data = &data[n..];
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 impl vhdx::AsyncFile for Image {
     type Buffer = Vec<u8>;
     fn alloc_buffer(&self, size: usize) -> Vec<u8> {
@@ -85,10 +153,10 @@ impl vhdx::AsyncFile for Image {
         self.sync()
     }
     async fn file_size(&self) -> io::Result<u64> {
-        Ok(self.0.lock().unwrap().metadata()?.len())
+        Ok(self.0.lock().unwrap().file.metadata()?.len())
     }
     async fn set_file_size(&self, size: u64) -> io::Result<()> {
-        self.0.lock().unwrap().set_len(size)
+        self.0.lock().unwrap().file.set_len(size)
     }
 }
 
@@ -253,6 +321,9 @@ impl Disk {
                 .context("open exclusive virtual disk")?,
         )?;
         ensure!(disk.capacity == capacity, "disk size mismatch");
+        if writable && chain.is_empty() {
+            disk.base.0.lock().unwrap().raw_sync = RawSync::Dirty;
+        }
         for &id in chain {
             let path = dir.join(filename(id));
             let head = chain.last() == Some(&id);
@@ -325,6 +396,11 @@ impl Disk {
 
     pub fn capacity(&self) -> u64 {
         self.capacity
+    }
+
+    /// True when there are no differencing layers above the base file.
+    pub fn is_raw(&self) -> bool {
+        self.layers.is_empty()
     }
 
     fn check(&self, at: u64, len: usize) -> Result<()> {
@@ -400,7 +476,7 @@ impl Disk {
         if let Some(layer) = self.layers.last() {
             layer.write(at, buf)
         } else {
-            Ok(self.base.write(at, buf)?)
+            Ok(self.base.write_raw(at, buf)?)
         }
     }
 
@@ -408,7 +484,7 @@ impl Disk {
         if let Some(layer) = self.layers.last() {
             block_on(layer.disk.flush())?;
         } else {
-            self.base.sync()?;
+            self.base.flush_raw()?;
         }
         Ok(())
     }
@@ -420,6 +496,9 @@ impl Disk {
         Ok(())
     }
     pub fn close(mut self) -> Result<()> {
+        if self.is_raw() {
+            return Ok(self.base.sync()?);
+        }
         let flush = self.flush();
         self.close_top()?;
         flush

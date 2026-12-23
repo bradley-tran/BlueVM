@@ -56,7 +56,7 @@ fn setup_blk(
         let base = 0x10000 + u64::from(q) * 0x4000;
         for (off, w, v) in [
             (22, 2, u32::from(q)),
-            (24, 2, 16),
+            (24, 2, u32::from(MAX_QUEUE)),
             (32, 4, base as u32),
             (40, 4, (base + 0x1000) as u32),
             (48, 4, (base + 0x2000) as u32),
@@ -102,6 +102,23 @@ fn multiqueue_msix_write_flush_read() -> Result<()> {
         vec![Msi {
             address: 0xfee0_3000,
             data: 0x4053,
+        }]
+    );
+
+    // Submit a real FLUSH on a different queue before the read.
+    let q1 = 0x14000;
+    put_desc(&ram, q1, 0, 0x3200, 16, 1, 1)?;
+    put_desc(&ram, q1, 1, 0x5200, 1, 2, 0)?;
+    ram.put(0x3200, &4u32.to_le_bytes())?;
+    ram.put(0x5200, &[0xff])?;
+    ram.store_index(q1 + 0x1002, 1)?;
+    dev.io(&ram, NOTIFY + 2, 2, Some(1), &sink);
+    assert_eq!(ram.read::<1>(0x5200)?, [0]);
+    assert_eq!(
+        sink.take(),
+        vec![Msi {
+            address: 0xfee0_2000,
+            data: 0x4052
         }]
     );
 
@@ -201,4 +218,298 @@ fn readonly_rejects_write_cleanly() -> Result<()> {
     dev.io(&ram, NOTIFY, 2, Some(0), &sink);
     assert_eq!(ram.read::<1>(0x5000)?, [1]);
     dev.close()
+}
+
+// Manually return completions to control saturation and reset races without
+// depending on host scheduling.
+fn paused_device(raw: bool) -> (Block, Receiver<Batch>, Sender<Batch>) {
+    let (tx, commands) = bounded(CHANNEL_CAPACITY);
+    let (completions, rx) = bounded(CHANNEL_CAPACITY);
+    let backend = AsyncBackend {
+        raw,
+        cmd_tx: Some(tx),
+        done_rx: rx,
+        worker: None,
+    };
+    (
+        Block::from_backend(1, 1 << 20, false, 4, Box::new(backend)),
+        commands,
+        completions,
+    )
+}
+
+fn request(ram: &Ram, queue: u16, slot: u16, op: u32, sector: u64, len: u32) -> Result<u64> {
+    let base = 0x10000 + u64::from(queue) * 0x4000;
+    let index = u64::from(queue) * u64::from(MAX_QUEUE) + u64::from(slot);
+    let table = 0x30000 + index * 128;
+    let header = table + 65;
+    let status = table + 100;
+    let payload = 0x100000 + index * 512;
+    ram.put(header, &op.to_le_bytes())?;
+    ram.put(header + 8, &sector.to_le_bytes())?;
+    ram.put(status, &[0xff])?;
+    // Split the header in the middle of the sector number.
+    put_desc(ram, base, slot, table, 64, 4, 0)?;
+    put_desc(ram, table, 0, header, 11, 1, 1)?;
+    put_desc(ram, table, 1, header + 11, 5, 1, 2)?;
+    put_desc(ram, table, 2, payload, len, if op == 0 { 3 } else { 1 }, 3)?;
+    put_desc(ram, table, 3, status, 1, 2, 0)?;
+    if len == 512 && op == 1 {
+        ram.put(payload, &[slot as u8 + 1; 512])?;
+    }
+    ram.put(base + 0x1004 + u64::from(slot) * 2, &slot.to_le_bytes())?;
+    ram.store_index(base + 0x1002, slot + 1)?;
+    Ok(status)
+}
+
+#[test]
+fn merged_writes_preserve_order_and_per_request_errors() -> Result<()> {
+    let (mut dev, commands, completions) = paused_device(true);
+    let ram = Ram::new(8 << 20)?;
+    let sink = TestSink::new();
+    setup_blk(&mut dev, &ram, &sink, 1, true);
+    let mut status = Vec::new();
+    for (i, sector) in [2, 3, 3, 4, 8].into_iter().enumerate() {
+        status.push(request(&ram, 0, i as u16, 1, sector, 512)?);
+    }
+    dev.io(&ram, NOTIFY, 2, Some(0), &sink);
+    let mut batch = commands.try_recv()?;
+    assert_eq!(batch.requests.len(), 5);
+    assert!(commands.is_empty());
+    assert!(sink.take().is_empty());
+    // The worker must not read any of the payload from the guest again.
+    ram.put(0x100000, &[0; 2560])?;
+    let mut disk = vec![0; 8192];
+    let mut stats = Stats::default();
+    batch.write_runs(&mut stats, |offset, data| {
+        let start = offset as usize;
+        if offset == 1536 {
+            disk[start..start + 512].copy_from_slice(&data[..512]);
+            return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
+        }
+        disk[start..start + data.len()].copy_from_slice(data);
+        Ok(())
+    });
+    assert_eq!((stats.host_writes, stats.merged), (3, 2));
+    assert_eq!(&disk[1024..1536], &[1; 512]);
+    assert_eq!(&disk[1536..2048], &[3; 512]);
+    assert_eq!(&disk[4096..4608], &[5; 512]);
+    completions.try_send(batch).unwrap();
+    dev.poll(&ram, &sink);
+    assert_eq!(ram.load_index(0x12002)?, 5);
+    for (i, (addr, expected)) in status.into_iter().zip([0, 0, 1, 1, 0]).enumerate() {
+        assert_eq!(ram.read::<1>(addr)?, [expected]);
+        assert_eq!(
+            ram.read::<4>(0x12004 + i as u64 * 8)?,
+            (i as u32).to_le_bytes()
+        );
+    }
+    assert_eq!(sink.take().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn batch_boundaries_and_malformed_requests() -> Result<()> {
+    let ram = Ram::new(8 << 20)?;
+    let sink = TestSink::new();
+    let (mut dev, commands, completions) = paused_device(true);
+    setup_blk(&mut dev, &ram, &sink, 1, false);
+    let mut status = Vec::new();
+    for (i, (op, sector, len)) in [
+        (1, 0, 512),
+        (1, 1, 512),
+        (4, 0, 0),
+        (1, 0, 512),
+        (0, 0, 512),
+        (1, 0, 513),
+        (1, u64::MAX, 512),
+        (1, 0, 512),
+        (1, 1, 1 << 20),
+        (1, 2, MAX_IO as u32),
+        (1, 3, 512),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        status.push(request(&ram, 0, i as u16, op, sector, len)?);
+    }
+    dev.io(&ram, NOTIFY, 2, Some(0), &sink);
+    let file = tempfile::tempfile()?;
+    file.set_len(8 << 20)?;
+    let disk = Disk::raw(file)?;
+    let mut stats = Stats::default();
+    let mut sizes = Vec::new();
+    while let Ok(mut batch) = commands.try_recv() {
+        sizes.push(batch.data.len());
+        batch.execute(&disk, false, &mut stats);
+        completions.try_send(batch).unwrap();
+    }
+    assert_eq!(
+        sizes,
+        [1024, 0, 512, 512, 0, 0, 512, BATCH_BYTES, MAX_IO, 512]
+    );
+    assert_eq!(stats.flushes, 1);
+    dev.poll(&ram, &sink);
+    assert_eq!(ram.read::<512>(0x100000 + 4 * 512)?, [4; 512]);
+    for (i, addr) in status.into_iter().enumerate() {
+        assert_eq!(ram.read::<1>(addr)?, [u8::from(i == 5 || i == 6)]);
+    }
+    disk.close()
+}
+
+#[test]
+fn saturated_device_resumes_in_kick_order_and_ignores_stale_completions() -> Result<()> {
+    let (mut dev, commands, completions) = paused_device(true);
+    let ram = Ram::new(8 << 20)?;
+    let sink = TestSink::new();
+    setup_blk(&mut dev, &ram, &sink, 4, false);
+    for queue in 0..2 {
+        for i in 0..MAX_QUEUE {
+            request(&ram, queue, i, 1, i.into(), 512)?;
+        }
+        dev.io(&ram, NOTIFY, 2, Some(queue.into()), &sink);
+    }
+    assert_eq!(dev.state.in_flight, CHANNEL_CAPACITY);
+    assert_eq!(commands.len(), CHANNEL_CAPACITY / BATCH_COUNT);
+    let flush = request(&ram, 3, 0, 4, 0, 0)?;
+    dev.io(&ram, NOTIFY, 2, Some(3), &sink);
+    let write = request(&ram, 2, 0, 1, 0, 512)?;
+    dev.io(&ram, NOTIFY, 2, Some(2), &sink);
+    assert_eq!(dev.state.queues[2].ring.last, 0);
+    assert_eq!(dev.state.queues[3].ring.last, 0);
+    while let Ok(batch) = commands.try_recv() {
+        assert_eq!(batch.requests.len(), BATCH_COUNT);
+        completions.try_send(batch).unwrap();
+    }
+    dev.poll(&ram, &sink);
+    assert_eq!(dev.state.in_flight, 2);
+    for q in [3, 2] {
+        let batch = commands.try_recv()?;
+        assert_eq!(batch.queue, q);
+        completions.try_send(batch).unwrap();
+    }
+    dev.io(&ram, 20, 1, Some(0), &sink);
+    assert_eq!(dev.state.in_flight, 2);
+    dev.poll(&ram, &sink);
+    assert_eq!((dev.state.in_flight, dev.state.payload_bytes), (0, 0));
+    assert_eq!(ram.read::<1>(flush)?, [0xff]);
+    assert_eq!(ram.read::<1>(write)?, [0xff]);
+    Ok(())
+}
+
+#[test]
+fn byte_limit_and_unbatched_layer_writes() -> Result<()> {
+    let (mut dev, commands, completions) = paused_device(false);
+    let ram = Ram::new(8 << 20)?;
+    let sink = TestSink::new();
+    setup_blk(&mut dev, &ram, &sink, 1, false);
+    for i in 0..17 {
+        request(&ram, 0, i, 1, 0, MAX_IO as u32)?;
+    }
+    dev.io(&ram, NOTIFY, 2, Some(0), &sink);
+    assert_eq!(dev.state.payload_bytes, IN_FLIGHT_BYTES);
+    assert_eq!(dev.state.queues[0].ring.last, 16);
+    completions.try_send(commands.try_recv()?).unwrap();
+    dev.poll(&ram, &sink);
+    assert_eq!(dev.state.payload_bytes, IN_FLIGHT_BYTES);
+    assert_eq!(dev.state.queues[0].ring.last, 17);
+    while let Ok(batch) = commands.try_recv() {
+        completions.try_send(batch).unwrap();
+    }
+    dev.poll(&ram, &sink);
+    assert_eq!(dev.state.payload_bytes, 0);
+    assert!(dev.state.pool.is_empty());
+    for i in 17..19 {
+        request(&ram, 0, i, 1, i.into(), 512)?;
+    }
+    dev.io(&ram, NOTIFY, 2, Some(0), &sink);
+    assert_eq!(commands.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn worker_flushes_a_batch_before_cross_queue_read() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let file = tempfile::tempfile()?;
+    file.set_len(8192)?;
+    let verify = file.try_clone()?;
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let worker_wakes = wakes.clone();
+    let mut dev = Block::new(
+        1,
+        Disk::raw(file)?,
+        false,
+        3,
+        Arc::new(move || {
+            worker_wakes.fetch_add(1, Ordering::Relaxed);
+        }),
+    )?;
+    let ram = Ram::new(8 << 20)?;
+    let sink = TestSink::new();
+    setup_blk(&mut dev, &ram, &sink, 3, true);
+    let first = request(&ram, 0, 0, 1, 0, 512)?;
+    let second = request(&ram, 0, 1, 1, 1, 512)?;
+    let flush = request(&ram, 1, 0, 4, 0, 0)?;
+    let read = request(&ram, 2, 0, 0, 0, 1024)?;
+    for q in 0..3 {
+        dev.io(&ram, NOTIFY + 2 * q, 2, Some(q as u32), &sink);
+    }
+    let start = std::time::Instant::now();
+    while dev.state.in_flight != 0 {
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        dev.poll(&ram, &sink);
+        thread::yield_now();
+    }
+    dev.close()?;
+    assert_eq!(wakes.load(Ordering::Relaxed), 3);
+    for status in [first, second, flush, read] {
+        assert_eq!(ram.read::<1>(status)?, [0]);
+    }
+    let expected = [[1u8; 512], [2; 512]].concat();
+    assert_eq!(ram.read::<1024>(0x120000)?.as_slice(), expected);
+    let mut persisted = [0; 1024];
+    Disk::raw(verify)?.read_at(0, &mut persisted)?;
+    assert_eq!(persisted.as_slice(), expected);
+    Ok(())
+}
+
+#[test]
+fn close_drains_full_worker_without_polling() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let file = tempfile::tempfile()?;
+    file.set_len(1 << 20)?;
+    let verify = file.try_clone()?;
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let count = wakes.clone();
+    let mut backend = AsyncBackend::spawn(
+        Disk::raw(file)?,
+        false,
+        Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        }),
+    )?;
+    // The last completion fills the channel. Closing must never wait for a
+    // vCPU to consume it, or discard commands already in the input channel.
+    for i in 0..CHANNEL_CAPACITY {
+        let mut batch = Batch::new();
+        batch.op = Op::Write;
+        batch.data = vec![i as u8; 512];
+        batch.requests.push(Request {
+            head: 0,
+            chain: DescChain { descs: vec![] },
+            offset: (i * 512) as u64,
+            len: 512,
+            status: 0,
+        });
+        backend.submit(batch)?;
+    }
+    Box::new(backend).close()?;
+    assert_eq!(wakes.load(Ordering::Relaxed), CHANNEL_CAPACITY);
+    let disk = Disk::raw(verify)?;
+    let mut data = [0; 512];
+    for i in 0..CHANNEL_CAPACITY {
+        disk.read_at((i * 512) as u64, &mut data)?;
+        assert_eq!(data, [i as u8; 512]);
+    }
+    Ok(())
 }

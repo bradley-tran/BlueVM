@@ -70,7 +70,7 @@ impl Disk {
                     chunks[first..end].fill(true);
                 }
             };
-            if allocated(&self.base.0.lock().unwrap(), at, len, &mut mark) {
+            if allocated(&self.base.0.lock().unwrap().file, at, len, &mut mark) {
                 for layer in &self.layers {
                     ranges.clear();
                     let _guard = block_on(layer.disk.resolve_read(at, len, &mut ranges))?;

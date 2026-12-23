@@ -36,217 +36,246 @@ const VIRTIO_BLK_F_MQ: u64 = 1 << 12;
 #[path = "block_tests.rs"]
 mod tests;
 
-enum BlockOp {
-    Read { sector: u64, len: usize },
-    Write { sector: u64, data: Vec<u8> },
+const BATCH_COUNT: usize = 32;
+const BATCH_BYTES: usize = 1 << 20;
+const IN_FLIGHT_BYTES: usize = 64 << 20;
+const POOL_SIZE: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Read,
+    Write,
     Flush,
     GetId,
+    Invalid,
 }
 
-struct BlockCmd {
-    generation: u64,
-    queue: usize,
+struct Request {
     head: u16,
     chain: DescChain,
-    op: BlockOp,
-}
-
-struct BlockDone {
-    generation: u64,
-    queue: usize,
-    head: u16,
-    chain: DescChain,
-    data: Vec<u8>,
-    written: u32,
+    offset: u64,
+    len: usize,
     status: u8,
 }
 
-trait BlockBackend: Send {
-    fn submit(&mut self, cmd: BlockCmd);
-    fn try_recv(&mut self) -> Option<BlockDone>;
-    fn close(self: Box<Self>) -> Result<()>;
+// Only RAW writes can share a batch. All other operations travel alone.
+// The worker owns the payload until it returns the entire batch to the device.
+struct Batch {
+    generation: u64,
+    queue: usize,
+    op: Op,
+    requests: Vec<Request>,
+    data: Vec<u8>,
 }
 
-fn exec_op(disk: &Disk, capacity: u64, ro: bool, op: BlockOp) -> (Vec<u8>, u32, u8) {
-    match (|| -> Result<(Vec<u8>, u32)> {
-        match op {
-            BlockOp::Flush => {
-                if !ro {
-                    disk.flush()?;
-                }
-                Ok((Vec::new(), 0))
+impl Batch {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            queue: 0,
+            op: Op::Invalid,
+            requests: Vec::new(),
+            data: Vec::new(),
+        }
+    }
+
+    fn execute(&mut self, disk: &Disk, ro: bool, stats: &mut Stats) {
+        stats.requests += self.requests.len() as u64;
+        let req = &mut self.requests[0];
+        let result = match self.op {
+            Op::Write => {
+                self.write_runs(stats, |offset, data| disk.write_at(offset, data));
+                return;
             }
-            BlockOp::GetId => {
-                let id = if ro {
+            Op::Read => disk.read_at(req.offset, &mut self.data),
+            Op::Flush if !ro => {
+                let start = stats.timing.then(std::time::Instant::now);
+                let result = disk.flush();
+                stats.flushes += 1;
+                if let Some(start) = start {
+                    stats.flush_time += start.elapsed();
+                }
+                result
+            }
+            Op::Flush => Ok(()),
+            Op::GetId => {
+                self.data.copy_from_slice(if ro {
                     b"BlueVM installer    "
                 } else {
                     b"BlueVM system disk  "
-                };
-                Ok((id.to_vec(), 20))
+                });
+                Ok(())
             }
-            BlockOp::Read { sector, len } => {
-                ensure!(
-                    len.is_multiple_of(512)
-                        && sector <= capacity
-                        && (len / 512) as u64 <= capacity - sector,
-                    "block read beyond disk"
-                );
-                let mut buf = vec![0u8; len];
-                disk.read_at(sector * 512, &mut buf)?;
-                Ok((buf, len as u32))
-            }
-            BlockOp::Write { sector, data } => {
-                ensure!(!ro, "write to read-only block device");
-                ensure!(
-                    data.len().is_multiple_of(512)
-                        && sector <= capacity
-                        && (data.len() / 512) as u64 <= capacity - sector,
-                    "block write beyond disk"
-                );
-                disk.write_at(sector * 512, &data)?;
-                Ok((Vec::new(), 0))
-            }
-        }
-    })() {
-        Ok((data, n)) => (data, n, 0),
-        Err(error) => {
+            Op::Invalid => return,
+        };
+        if let Err(error) = result {
             tracing::warn!(%error, "block I/O failed");
-            (Vec::new(), 0, 1)
+            req.status = 1;
+        }
+    }
+
+    fn write_runs(&mut self, stats: &mut Stats, mut write: impl FnMut(u64, &[u8]) -> Result<()>) {
+        // Do not sort: a later overlapping write must win. A failed host
+        // write may have partially succeeded, so fail every request in its run.
+        let mut pending = &mut self.requests[..];
+        let mut data = &self.data[..];
+        while let Some(first) = pending.first() {
+            let offset = first.offset;
+            let mut len = first.len;
+            let mut count = 1;
+            for next in &pending[1..] {
+                if next.offset != offset + len as u64 {
+                    break;
+                }
+                len += next.len;
+                count += 1;
+            }
+            stats.host_writes += 1;
+            stats.merged += count as u64 - 1;
+            if let Err(error) = write(offset, &data[..len]) {
+                tracing::warn!(%error, offset, len, "block write failed");
+                for req in &mut pending[..count] {
+                    req.status = 1;
+                }
+            }
+            pending = &mut pending[count..];
+            data = &data[len..];
         }
     }
 }
 
+#[derive(Default, Debug)]
+struct Stats {
+    timing: bool,
+    requests: u64,
+    host_writes: u64,
+    merged: u64,
+    wakeups: u64,
+    flushes: u64,
+    flush_time: std::time::Duration,
+}
+
+trait BlockBackend: Send {
+    fn batch_writes(&self) -> bool;
+    fn submit(&mut self, batch: Batch) -> Result<()>;
+    fn try_recv(&mut self) -> Option<Batch>;
+    fn close(self: Box<Self>) -> Result<()>;
+}
+
 struct AsyncBackend {
-    cmd_tx: Option<Sender<BlockCmd>>,
-    done_rx: Receiver<BlockDone>,
+    raw: bool,
+    cmd_tx: Option<Sender<Batch>>,
+    done_rx: Receiver<Batch>,
     worker: Option<JoinHandle<Result<()>>>,
 }
 
 impl AsyncBackend {
     fn spawn(disk: Disk, ro: bool, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
-        let capacity = disk.capacity() / 512;
-        let (cmd_tx, cmd_rx) = bounded::<BlockCmd>(CHANNEL_CAPACITY);
-        let (done_tx, done_rx) = bounded::<BlockDone>(CHANNEL_CAPACITY);
+        let raw = disk.is_raw() && !ro;
+        let (cmd_tx, cmd_rx) = bounded::<Batch>(CHANNEL_CAPACITY);
+        let (done_tx, done_rx) = bounded(CHANNEL_CAPACITY);
         let worker =
             thread::Builder::new()
                 .name("bluevm-blk".into())
                 .spawn(move || -> Result<()> {
-                    while let Ok(cmd) = cmd_rx.recv_blocking() {
-                        let (data, written, status) = exec_op(&disk, capacity, ro, cmd.op);
-                        if done_tx
-                            .send_blocking(BlockDone {
-                                generation: cmd.generation,
-                                queue: cmd.queue,
-                                head: cmd.head,
-                                chain: cmd.chain,
-                                data,
-                                written,
-                                status,
-                            })
-                            .is_err()
-                        {
-                            break;
+                    let mut stats = Stats {
+                        timing: tracing::enabled!(tracing::Level::DEBUG),
+                        ..Default::default()
+                    };
+                    while let Ok(mut batch) = cmd_rx.recv_blocking() {
+                        batch.execute(&disk, ro, &mut stats);
+                        // Each submitted request reserves a completion slot until
+                        // poll consumes it, even across resets and during shutdown.
+                        if done_tx.try_send(batch).is_err() {
+                            bail!("block completion channel unavailable");
                         }
+                        stats.wakeups += 1;
                         wake();
                     }
+                    tracing::debug!(?stats, raw, ro, "block worker totals");
                     if ro { Ok(()) } else { disk.close() }
                 })?;
         Ok(Self {
+            raw,
             cmd_tx: Some(cmd_tx),
             done_rx,
             worker: Some(worker),
         })
     }
-}
 
-impl BlockBackend for AsyncBackend {
-    fn submit(&mut self, cmd: BlockCmd) {
-        if let Some(tx) = &self.cmd_tx
-            && tx.send_blocking(cmd).is_err()
-        {
-            tracing::warn!("virtio-blk worker stopped");
-        }
-    }
-
-    fn try_recv(&mut self) -> Option<BlockDone> {
-        self.done_rx.try_recv().ok()
-    }
-
-    fn close(mut self: Box<Self>) -> Result<()> {
+    fn finish(&mut self) -> Result<()> {
         self.cmd_tx.take();
         if let Some(worker) = self.worker.take() {
-            return worker
+            worker
                 .join()
-                .map_err(|_| anyhow::anyhow!("virtio-blk worker panicked"))?;
+                .map_err(|_| anyhow::anyhow!("virtio-blk worker panicked"))??;
         }
         Ok(())
     }
 }
 
+impl BlockBackend for AsyncBackend {
+    fn batch_writes(&self) -> bool {
+        self.raw
+    }
+
+    fn submit(&mut self, batch: Batch) -> Result<()> {
+        self.cmd_tx
+            .as_ref()
+            .context("block worker closed")?
+            .try_send(batch)
+            .map_err(|_| anyhow::anyhow!("block command channel unavailable"))
+    }
+
+    fn try_recv(&mut self) -> Option<Batch> {
+        self.done_rx.try_recv().ok()
+    }
+
+    fn close(mut self: Box<Self>) -> Result<()> {
+        self.finish()
+    }
+}
+
 impl Drop for AsyncBackend {
     fn drop(&mut self) {
-        self.cmd_tx.take();
-        if let Some(worker) = self.worker.take()
-            && let Err(e) = worker.join()
-        {
-            tracing::error!(?e, "virtio-blk worker panicked during drop");
+        if let Err(error) = self.finish() {
+            tracing::error!(%error, "could not close block worker");
         }
     }
 }
 
 #[cfg(test)]
 struct SyncBackend {
-    disk: Option<Disk>,
-    capacity: u64,
+    disk: Disk,
     ro: bool,
-    done: VecDeque<BlockDone>,
-}
-
-#[cfg(test)]
-impl SyncBackend {
-    fn new(disk: Disk, ro: bool) -> Self {
-        Self {
-            capacity: disk.capacity() / 512,
-            disk: Some(disk),
-            ro,
-            done: VecDeque::new(),
-        }
-    }
+    done: VecDeque<Batch>,
 }
 
 #[cfg(test)]
 impl BlockBackend for SyncBackend {
-    fn submit(&mut self, cmd: BlockCmd) {
-        let Some(disk) = &self.disk else { return };
-        let (data, written, status) = exec_op(disk, self.capacity, self.ro, cmd.op);
-        self.done.push_back(BlockDone {
-            generation: cmd.generation,
-            queue: cmd.queue,
-            head: cmd.head,
-            chain: cmd.chain,
-            data,
-            written,
-            status,
-        });
+    fn batch_writes(&self) -> bool {
+        self.disk.is_raw() && !self.ro
     }
 
-    fn try_recv(&mut self) -> Option<BlockDone> {
+    fn submit(&mut self, mut batch: Batch) -> Result<()> {
+        batch.execute(&self.disk, self.ro, &mut Stats::default());
+        self.done.push_back(batch);
+        Ok(())
+    }
+
+    fn try_recv(&mut self) -> Option<Batch> {
         self.done.pop_front()
     }
 
-    fn close(mut self: Box<Self>) -> Result<()> {
-        if let Some(disk) = self.disk.take()
-            && !self.ro
-        {
-            return disk.close();
-        }
-        Ok(())
+    fn close(self: Box<Self>) -> Result<()> {
+        if self.ro { Ok(()) } else { self.disk.close() }
     }
 }
 
 struct QueueState {
     ring: Ring,
     used_idx: u16,
+    notified: u16,
 }
 
 impl QueueState {
@@ -254,12 +283,14 @@ impl QueueState {
         Self {
             ring: Ring::new(MAX_QUEUE),
             used_idx: 0,
+            notified: 0,
         }
     }
 
     fn reset(&mut self) {
         self.ring.reset();
         self.used_idx = 0;
+        self.notified = 0;
     }
 }
 
@@ -275,7 +306,12 @@ struct Transport {
     selected: u16,
     generation: u64,
     queues: Vec<QueueState>,
-    deferred: VecDeque<BlockDone>,
+    // Queue and exclusive available index, in notification order.
+    pending: VecDeque<(usize, u16)>,
+    in_flight: usize,
+    payload_bytes: usize,
+    pressure: u64,
+    pool: Vec<Batch>,
     backend: Option<Box<dyn BlockBackend>>,
     notify_len: usize,
     isr_off: usize,
@@ -315,7 +351,11 @@ impl Transport {
             selected: 0,
             generation: 0,
             queues: (0..num_queues).map(|_| QueueState::new()).collect(),
-            deferred: VecDeque::new(),
+            pending: VecDeque::new(),
+            in_flight: 0,
+            payload_bytes: 0,
+            pressure: 0,
+            pool: Vec::new(),
             backend: Some(backend),
             notify_len,
             isr_off,
@@ -334,7 +374,8 @@ impl Transport {
         for q in &mut self.queues {
             q.reset();
         }
-        self.deferred.clear();
+        // Accepted commands still own their credits until they return.
+        self.pending.clear();
     }
 
     fn enabled(&self) -> bool {
@@ -351,35 +392,35 @@ impl Transport {
         cfg
     }
 
-    fn parse_op(&self, ram: &Ram, chain: &DescChain) -> Result<BlockOp> {
+    fn parse_op(&self, ram: &Ram, chain: &DescChain) -> Result<(Op, u64, usize)> {
         ensure!(chain.has_write_after_read(), "bad block descriptor order");
-        ensure!(
-            chain.readable_len() >= 16 && chain.writable_len() >= 1,
-            "bad block request framing"
-        );
-        let readable = chain.read_all(ram)?;
-        let op = u32::from_le_bytes(readable[..4].try_into()?);
-        let sector = u64::from_le_bytes(readable[8..16].try_into()?);
-        let data_write_len = chain.writable_len() - 1;
-        match op {
-            0 => Ok(BlockOp::Read {
-                sector,
-                len: data_write_len,
-            }),
+        let readable = chain.readable_len();
+        let writable = chain.writable_len();
+        ensure!(readable >= 16 && writable >= 1, "bad block request framing");
+        let mut header = [0; 16];
+        chain.read_into(ram, 0, &mut header)?;
+        let op = u32::from_le_bytes(header[..4].try_into()?);
+        let sector = u64::from_le_bytes(header[8..].try_into()?);
+        let (kind, len) = match op {
+            0 => (Op::Read, writable - 1),
             1 => {
                 ensure!(!self.ro, "write to read-only block device");
-                Ok(BlockOp::Write {
-                    sector,
-                    data: readable[16..].to_vec(),
-                })
+                (Op::Write, readable - 16)
             }
-            4 => Ok(BlockOp::Flush),
+            4 => return Ok((Op::Flush, 0, 0)),
             8 => {
-                ensure!(data_write_len >= 20, "bad ID buffer");
-                Ok(BlockOp::GetId)
+                ensure!(writable > 20, "bad ID buffer");
+                return Ok((Op::GetId, 0, 20));
             }
             _ => bail!("unsupported block operation {op}"),
-        }
+        };
+        ensure!(
+            len.is_multiple_of(512)
+                && sector <= self.capacity
+                && (len / 512) as u64 <= self.capacity - sector,
+            "invalid disk range"
+        );
+        Ok((kind, sector * 512, len))
     }
 
     fn kick(
@@ -392,66 +433,123 @@ impl Transport {
         if !self.enabled() || qidx >= self.queues.len() || !self.queues[qidx].ring.enabled {
             return Ok(());
         }
-        for _ in 0..MAX_QUEUE {
-            let head = self.queues[qidx].ring.next_head(ram)?;
-            let Some(head) = head else { break };
-            let chain = self.queues[qidx].ring.chain(ram, head, MAX_IO + 16 + 1)?;
-            self.queues[qidx].ring.advance();
-            let op = match self.parse_op(ram, &chain) {
-                Ok(op) => op,
-                Err(error) => {
-                    tracing::warn!(%error, "invalid virtio-blk request");
-                    self.deferred.push_back(BlockDone {
-                        generation: self.generation,
-                        queue: qidx,
-                        head,
-                        chain,
-                        data: Vec::new(),
-                        written: 0,
-                        status: 1,
-                    });
-                    continue;
-                }
-            };
-            if let Some(backend) = self.backend.as_mut() {
-                backend.submit(BlockCmd {
-                    generation: self.generation,
-                    queue: qidx,
-                    head,
-                    chain,
-                    op,
-                });
+        let q = &mut self.queues[qidx];
+        let end = ram.load_index(q.ring.avail + 2)?;
+        let count = end.wrapping_sub(q.ring.last);
+        ensure!(
+            count <= q.ring.size && count >= q.notified.wrapping_sub(q.ring.last),
+            "invalid block available index"
+        );
+        if end != q.notified {
+            let idle = self.pending.is_empty();
+            self.pending.push_back((qidx, end));
+            q.notified = end;
+            if idle {
+                self.dispatch(ram)?;
             }
         }
         self.poll(pci, ram, sink)
     }
 
+    fn dispatch(&mut self, ram: &Ram) -> Result<()> {
+        while let Some(&(queue, end)) = self.pending.front() {
+            if self.in_flight == CHANNEL_CAPACITY {
+                self.pressure += 1;
+                break;
+            }
+            let backend = self.backend.as_ref().context("block worker closed")?;
+            let batch_writes = backend.batch_writes();
+            // Speculate on a copy. Only advance the real ring after submission.
+            let mut ring = self.queues[queue].ring;
+            let mut batch = self.pool.pop().unwrap_or_else(Batch::new);
+            batch.generation = self.generation;
+            batch.queue = queue;
+            let mut bytes = 0;
+            while ring.last != end
+                && batch.requests.len() < BATCH_COUNT
+                && self.in_flight + batch.requests.len() < CHANNEL_CAPACITY
+            {
+                let head = ring
+                    .next_head(ram)?
+                    .context("missing notified block descriptor")?;
+                let chain = ring.chain(ram, head, MAX_IO + 16 + 1)?;
+                let (op, offset, len) = self.parse_op(ram, &chain).unwrap_or_else(|error| {
+                    tracing::warn!(%error, "invalid virtio-blk request");
+                    (Op::Invalid, 0, 0)
+                });
+                if !batch.requests.is_empty() && (op != Op::Write || bytes + len > BATCH_BYTES) {
+                    break;
+                }
+                if self.payload_bytes + bytes + len > IN_FLIGHT_BYTES {
+                    break;
+                }
+                batch.op = op;
+                batch.requests.push(Request {
+                    head,
+                    chain,
+                    offset,
+                    len,
+                    status: u8::from(op == Op::Invalid),
+                });
+                ring.advance();
+                bytes += len;
+                if !batch_writes || op != Op::Write || bytes >= BATCH_BYTES {
+                    break;
+                }
+            }
+            if batch.requests.is_empty() {
+                self.pool.push(batch);
+                self.pressure += 1;
+                break;
+            }
+            // Size once, then gather straight from guest memory into the final
+            // contiguous buffer. No guest memory is borrowed by the worker.
+            batch.data.resize(bytes, 0);
+            if batch.op == Op::Write {
+                let mut dest = &mut batch.data[..];
+                for req in &batch.requests {
+                    req.chain.read_into(ram, 16, &mut dest[..req.len])?;
+                    dest = &mut dest[req.len..];
+                }
+            }
+            let count = batch.requests.len();
+            self.backend.as_mut().unwrap().submit(batch)?;
+            self.in_flight += count;
+            self.payload_bytes += bytes;
+            self.queues[queue].ring = ring;
+            if ring.last == end {
+                self.pending.pop_front();
+            }
+        }
+        Ok(())
+    }
+
     fn poll(&mut self, pci: &mut PciCore, ram: &Ram, sink: &dyn InterruptSink) -> Result<()> {
         let mut notified = 0u16;
-        while let Some(done) = self
-            .deferred
-            .pop_front()
-            .or_else(|| self.backend.as_mut().and_then(|b| b.try_recv()))
-        {
-            if done.generation != self.generation {
-                continue;
+        while let Some(mut batch) = self.backend.as_mut().and_then(|b| b.try_recv()) {
+            self.in_flight -= batch.requests.len();
+            self.payload_bytes -= batch.data.len();
+            if batch.generation == self.generation && self.queues[batch.queue].ring.enabled {
+                let q = &mut self.queues[batch.queue];
+                for req in &batch.requests {
+                    let mut written = 1;
+                    if req.status == 0 && matches!(batch.op, Op::Read | Op::GetId) {
+                        written += req.chain.write_all(ram, &batch.data)? as u32;
+                    }
+                    req.chain.write_at_end(ram, req.status)?;
+                    if q.ring.push_used(ram, &mut q.used_idx, req.head, written)? {
+                        notified |= 1u16 << batch.queue;
+                    }
+                }
             }
-            let Some(q) = self.queues.get_mut(done.queue) else {
-                continue;
-            };
-            if !q.ring.enabled {
-                continue;
+            if self.pool.len() < POOL_SIZE && batch.data.capacity() <= BATCH_BYTES {
+                batch.requests.clear();
+                self.pool.push(batch);
             }
-            let mut total_written = 1u32;
-            if done.status == 0 && !done.data.is_empty() {
-                let n = done.chain.write_all(ram, &done.data)?;
-                total_written = total_written.saturating_add(n.min(done.written as usize) as u32);
-            }
-            done.chain.write_at_end(ram, done.status)?;
-            if q.ring
-                .push_used(ram, &mut q.used_idx, done.head, total_written)?
-            {
-                notified |= 1u16 << done.queue;
+            // A pending notification is blocked on credits. Retry only
+            // after a completion releases some, not on every vCPU exit.
+            if !self.pending.is_empty() && self.enabled() {
+                self.dispatch(ram)?;
             }
         }
         for qidx in 0..self.queues.len() {
@@ -625,7 +723,17 @@ impl Block {
     fn new_sync(slot: u8, disk: Disk, ro: bool, num_queues: u32) -> Self {
         let nq = (num_queues as usize).clamp(1, bluevm_core::MAX_CPUS as usize);
         let capacity = disk.capacity() / 512;
-        Self::from_backend(slot, capacity, ro, nq, Box::new(SyncBackend::new(disk, ro)))
+        Self::from_backend(
+            slot,
+            capacity,
+            ro,
+            nq,
+            Box::new(SyncBackend {
+                disk,
+                ro,
+                done: VecDeque::new(),
+            }),
+        )
     }
 
     fn from_backend(
@@ -646,6 +754,11 @@ impl Block {
     }
 
     pub fn close(mut self) -> Result<()> {
+        tracing::debug!(
+            queue_pressure = self.state.pressure,
+            ro = self.state.ro,
+            "block submission stalls"
+        );
         if let Some(backend) = self.state.backend.take() {
             return backend.close();
         }
