@@ -1,0 +1,57 @@
+#!/usr/bin/python3
+"""Runs Ubuntu's own updater with some python-apt lookups kept in memory.
+
+For every package it considers, the updater asks python-apt again which
+packages are marked, and where each of those comes from. These answers are slow
+to compute, which leaves an installation waiting on one CPU for minutes. The
+list of packages and the details of a version do not change until python-apt
+reopens its cache, so this looks them up once per opened cache.
+"""
+import itertools
+import runpy
+
+
+def remember_lookups():
+    from apt.cache import Cache
+    from apt.package import Version
+
+    def opened(cache):
+        if getattr(cache, "_bluevm_opened", None) is not cache._cache:
+            # Names without a version exist only in dependencies. APT cannot
+            # mark them, so they are never part of the changes.
+            cache._bluevm_packages = [
+                p for p in cache._cache.packages if p.has_versions
+            ]
+            cache._bluevm_versions = {}
+            cache._bluevm_opened = cache._cache
+        return cache
+
+    def remember(name):
+        find = getattr(Version, name).fget
+
+        def lookup(version):
+            known = opened(version.package._pcache)._bluevm_versions
+            key = name, version._cand.id
+            if key not in known:
+                known[key] = find(version)
+            return known[key]
+
+        return lookup
+
+    origins, record = remember("origins"), remember("record")
+
+    def get_changes(cache):
+        packages = opened(cache)._bluevm_packages
+        changed = itertools.filterfalse(cache._depcache.marked_keep, packages)
+        return [cache._rawpkg_to_pkg(package) for package in changed]
+
+    Version.origins = property(lambda version: list(origins(version)))
+    Version.record = property(record)
+    Cache.get_changes = get_changes
+
+
+try:
+    remember_lookups()
+except (ImportError, AttributeError):
+    pass  # A different python-apt. The updater works without this.
+runpy.run_path("/usr/bin/unattended-upgrades", run_name="__main__")

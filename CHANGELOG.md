@@ -7,7 +7,12 @@
 - Avoid redundant Windows flushes on exclusively opened RAW disks when no write has been attempted since the last successful flush. Shutdown still forces a final sync.
 - Bound outstanding block requests to 256 and their payloads to 64 MiB per device. A busy worker now leaves requests on the guest queue until space is available. Guest flushes, snapshot storage and existing VM settings are preserved.
 - Add opt-in block I/O counters with `RUST_LOG=bluevm_vmm::block=debug` and a [Debian package installation and disk benchmark](scripts/bench-raw.sh).
-- In five paired tests on one Windows host, a cached Debian Xfce toolchain install finished faster in every pair. Median time dropped from 12.02 s to 9.22 s (23%). Sequential throughput varied by workload. See the [test setup and measurements](README.md#measuring-raw-write-performance).
+- In five paired tests on one Windows host, a cached Debian Xfce toolchain install finished faster in every pair. Median time dropped from 12.02 s to 9.22 s (23%). Sequential throughput varied by workload. See the [test setup and measurements](docs/development.md#measuring-raw-write-performance).
+- Install Ubuntu Desktop faster. On one Windows host, three complete installations with updates took 665 to 759 seconds. Two on v0.13.0 took 1,187 and 1,301 seconds. See [what changed](README.md#ubuntu-installation-speed) and [the measurements](docs/development#measuring-a-full-ubuntu-installation).
+- Decompress the installer's files on every CPU, just ahead of its single-threaded copy.
+- Keep repeated package lookups in memory while the installer selects updates. The same packages are installed.
+- Defer guest flushes while an installer ISO is attached. If the host crashes during installation, the VM must be installed again. Installed systems keep durable flushes.
+- Skip the guest's second check of an ISO that BlueVM has already verified, and stop an unresponsive live desktop after 10 seconds instead of 90 when the installation ends.
 
 ## 0.12.0 -- 2026-12-21
 

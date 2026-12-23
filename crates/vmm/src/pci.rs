@@ -1,7 +1,7 @@
 //! PCI bus managing fixed modern Virtio 1.0 slots 1..=9 with MSI-X BAR1 MMIO
 //! and wire-OR INTx fallback routed to I/O APIC GSIs 16..=23.
 use super::{
-    block::Block,
+    block::{Block, FlushPolicy},
     fs::Fs,
     gpu::Gpu,
     ioapic::{InterruptSink, IoApic},
@@ -42,11 +42,17 @@ impl Pci {
         cpus: u32,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self> {
-        let disk = Block::new(1, disk, false, cpus, wake.clone())?;
+        // The ISO is attached only while the disk has no system BlueVM can boot.
+        let flush = if iso.is_some() {
+            FlushPolicy::Deferred
+        } else {
+            FlushPolicy::Durable
+        };
+        let disk = Block::new(1, disk, false, flush, cpus, wake.clone())?;
         let iso = iso
             .map(Disk::raw)
             .transpose()?
-            .map(|d| Block::new(2, d, true, 1, wake))
+            .map(|d| Block::new(2, d, true, FlushPolicy::Durable, 1, wake))
             .transpose()?;
         Ok(Self {
             address: 0,

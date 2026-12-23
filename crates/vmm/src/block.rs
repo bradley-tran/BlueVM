@@ -10,12 +10,15 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, bail, ensure};
-use async_channel::{Receiver, Sender, bounded};
 use bluevm_core::Disk;
 use std::{
     collections::VecDeque,
-    sync::Arc,
+    sync::{
+        Arc,
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
+    },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 pub const SIZE_MAX: u32 = 128 << 10;
@@ -40,6 +43,20 @@ const BATCH_COUNT: usize = 32;
 const BATCH_BYTES: usize = 1 << 20;
 const IN_FLIGHT_BYTES: usize = 64 << 20;
 const POOL_SIZE: usize = 8;
+// Sync deferred flushes once no request has arrived for this long. A sync holds
+// up later requests, and an installer's writes can pause for several seconds.
+const IDLE_SYNC: Duration = Duration::from_secs(30);
+
+/// How the system disk answers guest flushes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlushPolicy {
+    /// Complete a flush only after Windows has written the data to the device.
+    Durable,
+    /// Complete a flush immediately. Sync once the disk is idle and on close.
+    /// Only for the live installer: if the host crashes during installation,
+    /// the disk has to be installed again whether or not flushes were durable.
+    Deferred,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Op {
@@ -79,7 +96,7 @@ impl Batch {
         }
     }
 
-    fn execute(&mut self, disk: &Disk, ro: bool, stats: &mut Stats) {
+    fn execute(&mut self, disk: &Disk, ro: bool, flush: FlushPolicy, stats: &mut Stats) {
         stats.requests += self.requests.len() as u64;
         let req = &mut self.requests[0];
         let result = match self.op {
@@ -88,15 +105,12 @@ impl Batch {
                 return;
             }
             Op::Read => disk.read_at(req.offset, &mut self.data),
-            Op::Flush if !ro => {
-                let start = stats.timing.then(std::time::Instant::now);
-                let result = disk.flush();
-                stats.flushes += 1;
-                if let Some(start) = start {
-                    stats.flush_time += start.elapsed();
-                }
-                result
+            Op::Flush if !ro && flush == FlushPolicy::Deferred => {
+                stats.deferred += 1;
+                stats.owed = true;
+                Ok(())
             }
+            Op::Flush if !ro => stats.flush(disk),
             Op::Flush => Ok(()),
             Op::GetId => {
                 self.data.copy_from_slice(if ro {
@@ -152,7 +166,22 @@ struct Stats {
     merged: u64,
     wakeups: u64,
     flushes: u64,
-    flush_time: std::time::Duration,
+    flush_time: Duration,
+    deferred: u64,
+    // A deferred flush has been acknowledged but not yet performed.
+    owed: bool,
+}
+
+impl Stats {
+    fn flush(&mut self, disk: &Disk) -> Result<()> {
+        let start = self.timing.then(std::time::Instant::now);
+        let result = disk.flush();
+        self.flushes += 1;
+        if let Some(start) = start {
+            self.flush_time += start.elapsed();
+        }
+        result
+    }
 }
 
 trait BlockBackend: Send {
@@ -164,16 +193,21 @@ trait BlockBackend: Send {
 
 struct AsyncBackend {
     raw: bool,
-    cmd_tx: Option<Sender<Batch>>,
+    cmd_tx: Option<SyncSender<Batch>>,
     done_rx: Receiver<Batch>,
     worker: Option<JoinHandle<Result<()>>>,
 }
 
 impl AsyncBackend {
-    fn spawn(disk: Disk, ro: bool, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
+    fn spawn(
+        disk: Disk,
+        ro: bool,
+        flush: FlushPolicy,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self> {
         let raw = disk.is_raw() && !ro;
-        let (cmd_tx, cmd_rx) = bounded::<Batch>(CHANNEL_CAPACITY);
-        let (done_tx, done_rx) = bounded(CHANNEL_CAPACITY);
+        let (cmd_tx, cmd_rx) = sync_channel::<Batch>(CHANNEL_CAPACITY);
+        let (done_tx, done_rx) = sync_channel(CHANNEL_CAPACITY);
         let worker =
             thread::Builder::new()
                 .name("bluevm-blk".into())
@@ -182,8 +216,28 @@ impl AsyncBackend {
                         timing: tracing::enabled!(tracing::Level::DEBUG),
                         ..Default::default()
                     };
-                    while let Ok(mut batch) = cmd_rx.recv_blocking() {
-                        batch.execute(&disk, ro, &mut stats);
+                    loop {
+                        let received = if stats.owed {
+                            cmd_rx.recv_timeout(IDLE_SYNC)
+                        } else {
+                            cmd_rx.recv().map_err(Into::into)
+                        };
+                        let mut batch = match received {
+                            Ok(batch) => batch,
+                            Err(RecvTimeoutError::Timeout) => {
+                                // The guest already saw this flush succeed.
+                                // Keep owing it so close reports a lasting error.
+                                match stats.flush(&disk) {
+                                    Ok(()) => stats.owed = false,
+                                    Err(error) => {
+                                        tracing::error!(%error, "deferred disk sync failed");
+                                    }
+                                }
+                                continue;
+                            }
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        };
+                        batch.execute(&disk, ro, flush, &mut stats);
                         // Each submitted request reserves a completion slot until
                         // poll consumes it, even across resets and during shutdown.
                         if done_tx.try_send(batch).is_err() {
@@ -258,7 +312,12 @@ impl BlockBackend for SyncBackend {
     }
 
     fn submit(&mut self, mut batch: Batch) -> Result<()> {
-        batch.execute(&self.disk, self.ro, &mut Stats::default());
+        batch.execute(
+            &self.disk,
+            self.ro,
+            FlushPolicy::Durable,
+            &mut Stats::default(),
+        );
         self.done.push_back(batch);
         Ok(())
     }
@@ -704,12 +763,14 @@ impl Block {
         slot: u8,
         disk: Disk,
         ro: bool,
+        flush: FlushPolicy,
         num_queues: u32,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self> {
         let nq = (num_queues as usize).clamp(1, bluevm_core::MAX_CPUS as usize);
         let capacity = disk.capacity() / 512;
-        let backend = AsyncBackend::spawn(disk, ro, wake).context("start virtio-blk worker")?;
+        let backend =
+            AsyncBackend::spawn(disk, ro, flush, wake).context("start virtio-blk worker")?;
         Ok(Self::from_backend(
             slot,
             capacity,
