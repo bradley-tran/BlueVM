@@ -2,23 +2,56 @@
 
 BlueVM is an experimental virtual machine manager for Windows. Its Rust engine runs 1-8 x86-64 virtual CPUs on [Windows Hypervisor Platform](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/hypervisor-platform) (WHP). The iced desktop manager and the `bluevm` CLI use the same local VM library.
 
-## Install Debian Xfce or Ubuntu Desktop
+## Install Linux
 
 1. Enable CPU virtualization in firmware. Run `optionalfeatures.exe`, select **Windows Hypervisor Platform**, then restart Windows if prompted.
 2. Extract the Windows x64 ZIP. Keep `bluevm-gui.exe`, `bluevm.exe` and `bluevm-runner.exe` together. From PowerShell in that folder, run `.\bluevm.exe doctor`. This executes a tiny guest and checks its serial output.
-3. Choose one of the two supported amd64 installers below. **Download ISO** in the manager opens the publisher's URL in your browser. You can also run `bluevm images --json` to see exact filenames, sizes, SHA-256 hashes, URLs and default memory settings. BlueVM checks the size and SHA-256 of your local file when you create a VM, change the installer path or boot live media. Renamed files work.
+3. Choose one of the three verified amd64 installers below, or [use another Linux ISO](#use-another-linux-iso). **Download ISO** in the manager opens the publisher's URL in your browser. You can also run `bluevm images --json` to see exact filenames, sizes, SHA-256 hashes, URLs and default memory settings. BlueVM checks the size and SHA-256 of your local file when you create a VM, change the installer path or boot live media. Renamed files work.
 
 | Installer | Default RAM | Official checksums |
 | --- | --- | --- |
 | [Debian Live 13.8.0 Xfce](https://cdimage.debian.org/debian-cd/13.8.0-live/amd64/iso-hybrid/debian-live-13.8.0-amd64-xfce.iso) | 4096 MiB | [Debian SHA256SUMS](https://cdimage.debian.org/debian-cd/13.8.0-live/amd64/iso-hybrid/SHA256SUMS) |
 | [Ubuntu Desktop 26.04.1 LTS](https://releases.ubuntu.com/26.04.1/ubuntu-26.04.1-desktop-amd64.iso) | 6144 MiB | [Ubuntu SHA256SUMS](https://releases.ubuntu.com/26.04.1/SHA256SUMS) |
+| [Fedora Workstation 45](https://download.fedoraproject.org/pub/fedora/linux/releases/45/Workstation/x86_64/iso/Fedora-Workstation-Live-45-1.4.x86_64.iso) | 4096 MiB | [Fedora CHECKSUM](https://download.fedoraproject.org/pub/fedora/linux/releases/45/Workstation/x86_64/iso/Fedora-Workstation-45-1.4-x86_64-CHECKSUM) |
 
-4. Open **bluevm-gui.exe**, choose **New VM**, name the VM and browse to the ISO or drop it onto the window. Both guests default to 2 vCPUs, a 32 GiB sparse RAW disk on NTFS, a 1280×720 desktop, audio playback, bidirectional shared clipboard and IPv4 NAT. A manual memory choice takes precedence. For Ubuntu, BlueVM warns if you choose fewer than 2 vCPUs, less than 6144 MiB RAM or a disk under 25 GiB. You can still save the configuration. Leave enough free host space for the disk to grow.
+4. Open **bluevm-gui.exe**, choose **New VM**, name the VM and browse to the ISO or drop it onto the window. All guests default to 2 vCPUs, a 32 GiB sparse RAW disk on NTFS, a 1280×720 desktop, audio playback, bidirectional shared clipboard and IPv4 NAT. A manual memory choice takes precedence. For Ubuntu, BlueVM warns if you choose fewer than 2 vCPUs, less than 6144 MiB RAM or a disk under 25 GiB. You can still save the configuration. Leave enough free host space for the disk to grow.
 5. Choose **Create VM**, then **Start VM**. Click the console to focus the guest keyboard. Press **Right Ctrl** to release input.
-6. On Debian's live Xfce desktop, open **Install Debian** and choose **Erase disk**. For Ubuntu, select **Install Ubuntu**, **Interactive installation**, then **Erase disk and install Ubuntu**. In both cases, confirm that the target is the new virtual system disk `/dev/vda`. The read-only installer is `/dev/vdb`. Use unencrypted ext4, keep `/boot` on the root partition and leave LVM disabled.
+6. Install to the new virtual system disk `/dev/vda`. The read-only installer is `/dev/vdb`. Leave encryption and LVM off.
+   - **Debian:** open **Install Debian** and choose **Erase disk**. Use ext4 and keep `/boot` on the root partition.
+   - **Ubuntu:** select **Install Ubuntu**, **Interactive installation**, then **Erase disk and install Ubuntu**. Use ext4 and keep `/boot` on the root partition.
+   - **Fedora:** select **Install Fedora Linux** and keep **Use entire disk**. The default layout works: an ext4 `/boot` partition and a Btrfs root.
 7. Complete installation and restart. BlueVM reads the installed kernel and matching initrd directly from the system disk, including after updates and snapshot restores. The ISO is no longer needed. Live-session changes are temporary.
 
-Upgrade all three executables together. VMs from v0.1–v0.7 keep their Debian profile, resource settings, storage format and snapshots. Both configuration versions 1 and 2 support the new `installer_id` field. The field identifies the original installer even after guest updates. Older BlueVM versions can lose this field when saving Ubuntu settings.
+Upgrade all three executables together. VMs from v0.1–v0.7 keep their Debian profile, resource settings, storage format and snapshots. Both configuration versions 1 and 2 support the `installer_id` field. The field identifies the original installer even after guest updates. BlueVM versions before v0.8 can lose this field when saving Ubuntu settings.
+
+**v0.13 and older cannot list a library that contains a Fedora VM or a VM made from an unverified ISO.** They report an error instead of showing the other VMs. Existing Debian and Ubuntu VMs need no changes.
+
+## Use another Linux ISO
+
+BlueVM can start other x86-64 Linux ISOs, but it cannot verify them. Choose the ISO in **New VM** and select **Use this unverified image**, or pass `--allow-unverified`:
+
+```powershell
+.\bluevm.exe create Mint --iso .\linuxmint-27-cinnamon-64bit.iso --allow-unverified
+.\bluevm.exe info Mint
+```
+
+BlueVM records the SHA-256 of the file when you create the VM and shows it in the manager and in `info`. **Compare it with the publisher's checksum before you install.** BlueVM checks the file against the recorded hash before each live boot, so a changed file is refused. A damaged copy of a verified installer is refused too, even with `--allow-unverified`.
+
+There is no firmware or boot menu. BlueVM starts the first entry in the ISO's own menu that has a kernel and an initrd. After installation, it starts the entry that the installed system would boot by default. For this to work, install with:
+
+- `/boot` on ext4, either on the root partition or on its own. The root can use another file system.
+- GRUB or Boot Loader Specification entries in `/boot`.
+- No disk encryption and no LVM.
+
+If BlueVM cannot start the installed system, it starts the installer again and explains what it found on the disk in the manager and in `last-error.txt`.
+
+| Guest | What to expect |
+| --- | --- |
+| Linux Mint 27 Cinnamon, Fedora KDE 45 | Tested with the default installation. |
+| AlmaLinux 10, openSUSE Tumbleweed | Not tested. BlueVM can read the ISO's boot menu. Choose ext4 for `/boot`, because the installer may default to XFS or Btrfs. |
+| Arch Linux | Not tested. BlueVM can read the ISO's boot menu. Install GRUB and keep `/boot` on ext4. |
+| Debian network installer | Not tested. It may not find its own packages, because the ISO is attached as a virtio disk. |
+| Windows, BSD | Not supported. |
 
 ## CLI
 
@@ -29,6 +62,7 @@ Use a name or UUID. Run `bluevm --help` for options. Add `--json` for machine-re
 .\bluevm.exe images --json
 .\bluevm.exe create Ubuntu --iso .\ubuntu-26.04.1-desktop-amd64.iso
 .\bluevm.exe create Debian --iso .\debian-live-13.8.0-amd64-xfce.iso --cpus 2 --memory 4096 --disk 32
+.\bluevm.exe create Fedora --iso .\Fedora-Workstation-Live-45-1.4.x86_64.iso
 .\bluevm.exe list --json
 .\bluevm.exe info Debian
 .\bluevm.exe start Debian
@@ -37,7 +71,7 @@ Use a name or UUID. Run `bluevm --help` for options. Add `--json` for machine-re
 .\bluevm.exe stop Debian
 ```
 
-Closing either window or exiting the CLI leaves the VM running in the current Windows session. **Open console** or `console` reconnects. Shutdown and restart simulate the ACPI power button. Confirm shutdown inside the guest if prompted. For a restart, the runner starts a fresh boot after shutdown. Closing Windows ends the runner, so shut down the guest before signing out.
+Closing either window or exiting the CLI leaves the VM running in the current Windows session. **Open console** or `console` reconnects. Shutdown and restart simulate the ACPI power button. Confirm shutdown inside the guest if prompted. GNOME powers off without asking. For a restart, the runner starts a fresh boot after shutdown. Closing Windows ends the runner, so shut down the guest before signing out.
 
 Use `stop Debian --force` only when necessary. It cuts power and can lose guest data. `delete Debian` permanently removes a stopped VM and its disk after name confirmation. `--yes` skips the prompt.
 
@@ -74,7 +108,7 @@ To inspect disk activity, set `$env:RUST_LOG='bluevm=info,bluevm_vmm::block=debu
 
 BlueVM shortens the wait while Ubuntu Desktop installs. There is nothing to configure:
 
-- **Flushes are deferred while the ISO is attached.** BlueVM confirms a guest flush immediately. It forces the data to the drive once the disk has been idle for 30 seconds, and always when the VM stops. If Windows crashes or loses power during installation, delete the VM and install again. Once the system boots from its own disk, every flush is durable again. This also applies to Debian.
+- **Flushes are deferred while the ISO is attached.** BlueVM confirms a guest flush immediately. It forces the data to the drive once the disk has been idle for 30 seconds, and always when the VM stops. If Windows crashes or loses power during installation, delete the VM and install again. Once the system boots from its own disk, every flush is durable again. This applies to every guest.
 - **Files are decompressed on every CPU.** A helper in the live session reads the files just ahead of the installer's single-threaded copy. The installer still reads, checks and writes every file itself.
 - **Updates are selected faster.** The installer runs Ubuntu's own `unattended-upgrades` with repeated package lookups kept in memory. It chooses and installs the same packages.
 - **Startup and shutdown waits are shorter.** BlueVM checks the ISO's SHA-256 before each live boot, so the guest does not check the media again. A live desktop that ignores the shutdown request is stopped after 10 seconds instead of 90.
@@ -122,11 +156,11 @@ If an operation is interrupted, reopen the library and check `snapshot list`. Bl
 
 Choose 1–8 vCPUs and 2048–16384 MiB of RAM. BlueVM warns if you select more vCPUs than the logical processors available to BlueVM on the host. You can still save the setting. If WHP rejects a configuration, BlueVM keeps your saved count and reports the error. All 1–8 vCPU configurations run on WHP Local APIC (`xAPIC`) with an emulated 24-pin I/O APIC and MSI-X interrupt delivery.
 
-In either guest, run `nproc` to check the available CPU count and `lscpu -e` to see each core. Multi-CPU guests use one virtual socket with one thread per core. CPU changes take effect at the next start.
+In the guest, run `nproc` to check the available CPU count and `lscpu -e` to see each core. Multi-CPU guests use one virtual socket with one thread per core. CPU changes take effect at the next start.
 
 ## Display and input
 
-New VMs use the modern **`virtio-gpu` 2D** display adapter (`1af4:1050`) by default, unifying Debian and Ubuntu on Linux DRM/KMS with dynamic resizing, flush-driven updates up to 60 fps, and a hardware cursor overlay. **VMs created with v0.1–v0.8 keep the Software framebuffer** until you switch them. Choose **Display → Display adapter** and **Initial resolution** (or **Guest resolution** in framebuffer mode) in **New VM** or **Settings**. Changes require a stopped VM and take effect at the next start.
+New VMs use the modern **`virtio-gpu` 2D** display adapter (`1af4:1050`) by default. All guests use Linux DRM/KMS with dynamic resizing, flush-driven updates up to 60 fps, and a hardware cursor overlay. **VMs created with v0.1–v0.8 keep the Software framebuffer** until you switch them. Choose **Display → Display adapter** and **Initial resolution** (or **Guest resolution** in framebuffer mode) in **New VM** or **Settings**. Changes require a stopped VM and take effect at the next start.
 
 BlueVM supports 1280×720, 1600×900 and 1920×1080 as initial or fixed resolutions, defaulting to 1280×720. In **Virtio GPU** mode, the guest starts at the selected resolution. When you open or reconnect the console, each guest pixel occupies one physical screen pixel, even with Windows display scaling above 100%. The toolbar takes up additional space. If the console would be too large for the host display, BlueVM scales down the view while keeping the guest resolution.
 
@@ -143,8 +177,8 @@ In **Software framebuffer** mode, guest resolution is fixed at boot and the cons
 
 - Select **Fullscreen** or press **Right Ctrl + F** to toggle fullscreen. Hold the pointer at the top edge briefly to reveal the toolbar.
 - In **Seamless** mode the pointer moves freely between Windows and Linux. Clicks, dragging, and vertical scrolling work inside the displayed desktop. A click also focuses the guest keyboard. Press **Right Ctrl** to release the keyboard. Changing windows releases held keys and buttons.
-- The mouse mode button switches between automatic and captured input. Automatic mode uses **Auto · PS/2** until the guest activates the virtio tablet. For relative mouse movement, select **Captured**, click the guest, and press **Right Ctrl** when finished. Scrolling requires seamless mode. Both reference images include the tablet driver.
-- With **Virtio GPU**, Ubuntu shows its first frame when the kernel loads the GPU driver. This keeps GNOME on a single display so the dock and top bar stay visible.
+- The mouse mode button switches between automatic and captured input. Automatic mode uses **Auto · PS/2** until the guest activates the virtio tablet. For relative mouse movement, select **Captured**, click the guest, and press **Right Ctrl** when finished. Scrolling requires seamless mode. All three verified images include the tablet driver.
+- With **Virtio GPU**, every guest except Debian shows its first frame when the kernel loads the GPU driver. This keeps the desktop on a single display so the dock and top bar stay visible.
 - Once **Virtio GPU** is active, frames are presented only on guest flushes (up to 60 fps visible, once per second when closed) and cursor movement updates an independent overlay. During early Debian boot or in **Software framebuffer** mode, the display samples the linear framebuffer at 30 fps visible and once per second when closed. Click the running VM's preview in the manager to reconnect.
 
 ## Audio
@@ -178,6 +212,7 @@ Choose **Settings → Clipboard** in the manager or pass `--clipboard <bidirecti
 ```
 
 - **Ubuntu Desktop 26.04.1 LTS** ships `spice-vdagent` pre-installed and works out of the box (including GNOME Wayland via Mutter's XWayland clipboard mirroring).
+- **Fedora Workstation 45** also ships `spice-vdagent`. It starts when you log in.
 - **Debian 13.8.0 Xfce** requires installing the standard package once inside the guest: `sudo apt update && sudo apt install spice-vdagent`. `systemd`/`udev` starts `spice-vdagentd` automatically when `/dev/virtio-ports/com.redhat.spice.0` is present.
 - Text line endings normalize automatically between Windows (`CRLF`) and Linux (`LF`). Images convert between Linux `PNG`/`BMP` and Windows registered `PNG`, `CF_DIB`, and `CF_DIBV5`, with a 16 MiB payload limit. Only the standard `CLIPBOARD` selection is synced; X11 `PRIMARY` / `SECONDARY` mouse-highlight selections are ignored.
 - Clipboard sync automatically pauses whenever the console window is closed and resumes when reopened. Use **Clipboard** / **Clipboard paused** in the console toolbar or press **Right Ctrl + B** to pause or resume sync live; the pause state persists across console close/reopen and guest reboots within a VM session.
@@ -185,7 +220,7 @@ Choose **Settings → Clipboard** in the manager or pass `--clipboard <bidirecti
 
 ## Shared folders
 
-Share Windows directories with either guest using an aggregate `virtio-fs` PCI device (`1af4:105a`, mount tag `bluevm`). **VMs created with v0.1–v0.6 start with no shared folders** until you add them. Changes require a stopped VM and take effect at the next start.
+Share Windows directories with a guest using an aggregate `virtio-fs` PCI device (`1af4:105a`, mount tag `bluevm`). **VMs created with v0.1–v0.6 start with no shared folders** until you add them. Changes require a stopped VM and take effect at the next start.
 
 New shared folders default to **Read-only**. Switch a folder to **Read-write** explicitly when the guest needs to modify or delete Windows files. Up to 16 folders can be attached per VM.
 
@@ -216,7 +251,7 @@ Each VM has its own virtual Ethernet network. DHCP assigns `10.0.2.2/24` with ga
 ### Connect from Windows over SSH
 
 1. In **New VM** or **Settings**, choose **NAT** and **Add TCP forward**. Enter host port `2222` and guest port `22`. Save and start the VM.
-2. In the installed guest, run `sudo apt update`, then `sudo apt install openssh-server`. Check the service with `systemctl status ssh`.
+2. In the installed guest, turn on the SSH server. On Debian or Ubuntu, run `sudo apt update`, then `sudo apt install openssh-server`, and check it with `systemctl status ssh`. On Fedora, run `sudo systemctl enable --now sshd`.
 3. From Windows, run `ssh -p 2222 username@127.0.0.1` with your guest login name.
 
 The CLI also accepts repeated `--forward HOST:GUEST` options on `create` and `network`. Supplying rules replaces the entire list. Changing the mode alone preserves the list.
@@ -234,13 +269,13 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 ## Limits and troubleshooting
 
 - BlueVM directly boots Linux with a `virtio-gpu` 2D display (or optional fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices.
-- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, 3D GPU acceleration, microphone/audio capture, per-endpoint host audio selection, live shared-folder hotplug, rich-text/HTML or file drag-and-drop clipboard transfers, USB, live snapshots and saved memory are outside v0.13.
+- Keep `/boot` on ext4. Debian and Ubuntu need it on the root partition. Disk encryption, LVM, guests other than Linux, firmware boot, 3D GPU acceleration, microphone/audio capture, per-endpoint host audio selection, live shared-folder hotplug, rich-text/HTML or file drag-and-drop clipboard transfers, USB, live snapshots and saved memory are outside v0.14.
 - All 1–8 vCPU guests require WHP Local APIC (`xAPIC`) emulation. BlueVM provides a 24-pin Intel `82093AA` I/O APIC (`0xfec0_0000`), ACPI `DSDT` `_PRT` INTx routing (GSIs 16–23), and per-device MSI-X vectors across all vCPUs. All Virtio devices use the modern Virtio 1.0 PCI transport, including multi-queue `virtio-blk` (`1af4:1042`, one queue and vector per vCPU on `/dev/vda`), `virtio-net` (`1af4:1041`, split RX/TX vectors), and `virtio-rng` (`1af4:1044`, host entropy via Windows `BCryptGenRandom`). CPU hotplug and affinity controls are unavailable.
 - Networking supports IPv4 NAT and local TCP forwards. IPv6 forwarding, UDP port forwards, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.
 - A first boot can take several minutes on slower hosts. If the display stays blank, check `serial.log` and `last-error.txt` in the directory reported by `info`. Set `RUST_LOG=info` before starting for more detail in `runner.log`.
 - The default library is `%LOCALAPPDATA%\BlueVM\VMs\<uuid>`. Set `BLUEVM_HOME` in both clients to use a different parent of `VMs`. Settings and deletion require a stopped VM. Windows releases the runner's file locks on process exit.
-- If verification fails, check the exact ISO edition, version and checksum. Before installation you can replace a moved ISO through **Settings** with a copy of the same verified image. Older Debian media may move to the [Debian CD archive](https://cdimage.debian.org/mirror/cdimage/archive/). If an installed disk becomes unreadable, preserve the disk before trying to recover it.
+- If verification fails, check the exact ISO edition, version and checksum. Before installation you can replace a moved ISO through **Settings** with a copy of the same image. Older Debian media may move to the [Debian CD archive](https://cdimage.debian.org/mirror/cdimage/archive/). If an installed disk becomes unreadable, preserve the disk before trying to recover it.
 
 ## Code organization
 

@@ -4,12 +4,17 @@ use whp::{
     Processor, Register64 as R, RegisterName, RegisterValue, abi::WHV_X64_CPUID_ACCESS_CONTEXT,
 };
 
+/// First hypervisor leaf. Its registers name BlueVM and the last such leaf.
+const HYPERVISOR: u32 = 0x4000_0000;
+
 pub fn leaves(vendor: whp::abi::WHV_PROCESSOR_VENDOR) -> &'static [u32] {
     // Leave reserved fields in the extended leaves alone on Intel.
     if vendor == whp::abi::WHvProcessorVendorIntel {
-        &[1, 4, 0xb, 0x1f]
+        &[1, 4, 0xb, 0x1f, HYPERVISOR]
     } else {
-        &[1, 4, 0xb, 0x1f, 0x80000008, 0x8000001d, 0x8000001e]
+        &[
+            1, 4, 0xb, 0x1f, HYPERVISOR, 0x80000008, 0x8000001d, 0x8000001e,
+        ]
     }
 }
 
@@ -19,6 +24,9 @@ fn topology(cpus: u32, id: u32, function: u32, index: u32, mut regs: [u32; 4]) -
         1 => {
             regs[1] = (regs[1] & 0xffff) | (cpus << 16) | (id << 24);
             regs[2] &= !(1 << 21); // xAPIC only
+            // Desktops suspend on the power button and when idle unless they
+            // know that they run in a virtual machine.
+            regs[2] |= 1 << 31;
             regs[3] |= 1 << 9; // local APIC always present
             if cpus > 1 {
                 regs[3] |= 1 << 28; // multiple logical CPUs
@@ -39,6 +47,10 @@ fn topology(cpus: u32, id: u32, function: u32, index: u32, mut regs: [u32; 4]) -
                 1 => [bits, cpus, (2 << 8) | 1, id],
                 _ => [0, 0, index & 255, id],
             };
+        }
+        HYPERVISOR => {
+            let name = |i: usize| u32::from_le_bytes(b"BlueVMBlueVM"[i..i + 4].try_into().unwrap());
+            return [HYPERVISOR, name(0), name(4), name(8)];
         }
         0x80000008 => regs[2] = (regs[2] & !0xf0ff) | (bits << 12) | (cpus - 1),
         0x8000001e => return [id, id, 0, 0],
@@ -85,6 +97,7 @@ mod tests {
                 assert_eq!(b >> 24, id);
                 assert_eq!((b >> 16) & 255, n);
                 assert_eq!(c & (1 << 21), 0);
+                assert_ne!(c & (1 << 31), 0);
                 assert_ne!(d & (1 << 9), 0);
                 assert_eq!(d & (1 << 28) != 0, n > 1);
                 let shift = n.next_power_of_two().ilog2();
@@ -114,6 +127,9 @@ mod tests {
             assert_eq!(topology(4, 2, leaf, 4, [0; 4]), [0; 4]);
         }
         assert_eq!(topology(4, 2, 7, 0, data), data);
+        let [last, b, c, d] = topology(4, 2, HYPERVISOR, 0, data);
+        assert_eq!(last, HYPERVISOR);
+        assert_eq!([b, c, d].map(u32::to_le_bytes).concat(), b"BlueVMBlueVM");
         let v = topology(4, 2, 1, 0, [u32::MAX; 4]);
         assert_eq!(v, [u32::MAX, 0x0204ffff, !(1 << 21), u32::MAX]);
         assert_eq!(topology(1, 0, 1, 0, [u32::MAX; 4])[3], !(1 << 28));

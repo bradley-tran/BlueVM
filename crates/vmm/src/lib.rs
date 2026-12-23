@@ -23,7 +23,7 @@ mod vdagent;
 mod virtio;
 use anyhow::{Context, Result, ensure};
 pub use audio::AudioSession;
-use bluevm_core::{DisplayMode, LOG, Lease};
+use bluevm_core::{DisplayMode, ERROR, LOG, Lease};
 pub use clipboard::ClipboardSession;
 use devices::Board;
 use ioapic::WhpInterruptSink;
@@ -112,19 +112,34 @@ pub fn run(
     ready: impl FnOnce(),
 ) -> Result<Exit> {
     let disk = Arc::new(lease.disk()?);
-    let (boot, iso) = if let Some(b) = boot::installed(&disk, lease.vm.installer_id)? {
-        if !lease.vm.installed {
-            lease.vm.installed = true;
-            lease.save()?;
+    let (boot, iso) = match boot::installed(&disk, lease.vm.installer_id)? {
+        boot::Installed::System(b) => {
+            // The note from an earlier attempt no longer applies.
+            let _ = std::fs::remove_file(lease.dir.join(ERROR));
+            if !lease.vm.installed {
+                lease.vm.installed = true;
+                lease.save()?;
+            }
+            (b, None)
         }
-        (b, None)
-    } else {
-        ensure!(
-            !lease.vm.installed,
-            "cannot find installed Linux root. Refusing to boot the installer over an installed disk"
-        );
-        let mut f = lease.vm.installer_id.open(&lease.vm.iso)?;
-        (boot::live(&mut f, lease.vm.installer_id)?, Some(f))
+        boot::Installed::Missing(reason) => {
+            ensure!(
+                !lease.vm.installed,
+                "cannot find installed Linux root. Refusing to boot the installer over an installed disk. {}",
+                reason.unwrap_or_default()
+            );
+            if let Some(reason) = reason {
+                tracing::warn!("{reason}");
+                let _ = std::fs::write(
+                    lease.dir.join(ERROR),
+                    format!(
+                        "{reason} BlueVM started the installer again. Complete the installation with /boot on an ext4 partition, without encryption or LVM."
+                    ),
+                );
+            }
+            let f = lease.vm.open_iso(&lease.vm.iso)?;
+            (boot::live(&f, lease.vm.installer_id)?, Some(f))
+        }
     };
     let disk = Arc::into_inner(disk).context("boot reader still holds the disk")?;
     let machine = Machine::new(lease.vm.memory_mib, lease.vm.cpus, lease.vm.resolution)?;

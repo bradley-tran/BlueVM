@@ -15,7 +15,7 @@ cargo test --workspace --locked
 
 The GUI and CLI start the `bluevm-runner.exe` beside them. After changing VM code, run `cargo build --workspace --locked` and start the VM again. Running `cargo run -p bluevm-gui` alone can leave an older runner in place. The debug profile optimizes the virtual machine monitor while keeping debug assertions enabled.
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.13.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.14.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
 ## Measuring RAW write performance
 
@@ -70,15 +70,21 @@ With the default 2 vCPUs and 6 GiB of RAM, only the file copy was measured, outs
 
 ## Hardware checks
 
-On a WHP host with enough free RAM for a 6 GiB guest, run the hardware tests separately. The live tests boot both installers at all eight CPU counts with **Virtio GPU** + NAT + audio On + bidirectional clipboard + a temporary shared folder and **Software framebuffer** + Off + audio Off + clipboard Off + no shares, rotating through all three resolutions. Each boot runs in a child process with a three-minute Debian or five-minute Ubuntu timeout. Tests check Linux CPU discovery, I/O APIC discovery (`IOAPIC[0]`), modern `virtio-blk` (`1af4:1042`), `virtio-net` (`1af4:1041`), `virtio-rng` (`1af4:1044`), display PCI ID (`1af4:1050` when using Virtio GPU), audio PCI ID, virtio-fs PCI ID, virtio-console PCI ID (`1af4:1043` when clipboard is enabled), both block devices, the tablet PCI ID, the expected display driver, framebuffer dimensions, visible output and systemd startup.
+On a WHP host with enough free RAM for a 6 GiB guest, run the hardware tests separately. The live tests boot all three installers and one unverified ISO at all eight CPU counts with **Virtio GPU** + NAT + audio On + bidirectional clipboard + a temporary shared folder and **Software framebuffer** + Off + audio Off + clipboard Off + no shares (verified installers only), rotating through all three resolutions. Each boot runs in a child process with a timeout of five minutes for Ubuntu and three for the others. Tests check Linux CPU discovery, I/O APIC discovery (`IOAPIC[0]`), modern `virtio-blk` (`1af4:1042`), `virtio-net` (`1af4:1041`), `virtio-rng` (`1af4:1044`), display PCI ID (`1af4:1050` when using Virtio GPU), audio PCI ID, virtio-fs PCI ID, virtio-console PCI ID (`1af4:1043` when clipboard is enabled), both block devices, the tablet PCI ID, the expected display driver, framebuffer dimensions, visible output, systemd startup from the root file system and that systemd detects a virtual machine (`vm-other`). Fedora also runs systemd in its initramfs, before the drivers load.
 
 ```powershell
 $env:BLUEVM_TEST_ISO = (Resolve-Path .\debian-live-13.8.0-amd64-xfce.iso).Path
 $env:BLUEVM_TEST_UBUNTU_ISO = (Resolve-Path .\ubuntu-26.04.1-desktop-amd64.iso).Path
+$env:BLUEVM_TEST_FEDORA_ISO = (Resolve-Path .\Fedora-Workstation-Live-45-1.4.x86_64.iso).Path
+$env:BLUEVM_TEST_CUSTOM_ISO = (Resolve-Path .\linuxmint-27-cinnamon-64bit.iso).Path
 cargo test --locked -p bluevm-vmm --lib -- --include-ignored --test-threads=1
 ```
 
-The boot checks stop at systemd. For release validation, complete each graphical installation and log into the installed desktop. Verify Xfce on Debian and GNOME Wayland on Ubuntu at all three resolutions. Check that the tablet appears in `/proc/bus/input/devices` and verify edge alignment, scrolling, dragging, and clicks near the letterbox bars. Switch between seamless and captured input. Test keyboard focus, Right Ctrl, fullscreen, and moving the console between monitors with different scaling. Close and reopen it from the other client and check the manager preview. Measure frame delivery during continuous movement at 1080p, then check the reduced sampling rate with the console closed.
+`BLUEVM_TEST_CUSTOM_ISO` can be any Linux ISO that is not in the catalog. On a host with enough free RAM for two guests, build once with `--no-run` and run the test binary twice at the same time with different test names. A complete Fedora or Debian matrix takes about two minutes per display mode.
+
+The boot checks stop at systemd. For release validation, complete each graphical installation and log into the installed desktop. Verify Xfce on Debian and GNOME Wayland on Ubuntu and Fedora at all three resolutions. Check that the tablet appears in `/proc/bus/input/devices` and verify edge alignment, scrolling, dragging, and clicks near the letterbox bars. Switch between seamless and captured input. Test keyboard focus, Right Ctrl, fullscreen, and moving the console between monitors with different scaling. Close and reopen it from the other client and check the manager preview. Measure frame delivery during continuous movement at 1080p, then check the reduced sampling rate with the console closed.
+
+Install Fedora with its default layout and confirm that BlueVM boots it from the separate ext4 `/boot`. Update the kernel, reboot and check `uname -r`. Then choose the older kernel with `sudo grubby --set-default` and confirm that BlueVM follows it. Install Linux Mint and Fedora KDE with `--allow-unverified`. Leave a disk with only a Btrfs partition and confirm that the installer starts again and that `last-error.txt` and the manager explain why. On an installed Fedora and Ubuntu desktop, choose **Shut down** in the manager and confirm that GNOME powers off instead of suspending.
 
 Use a separate disposable VM for each image. After installation, shut down and make the ISO unavailable. Boot the same disk at 1, 2, 4 and 8 vCPUs. Verify `nproc` and the contents of a persistent file after each boot.
 

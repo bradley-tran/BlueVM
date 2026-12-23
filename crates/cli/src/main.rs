@@ -1,7 +1,8 @@
 use anyhow::{Result, ensure};
 use bluevm_core::{
     AudioMode, ClipboardMode, DEFAULT_CPUS, DisplayMode, ERROR, Forward, GUEST_SHARE_ROOT,
-    INSTALLERS, Library, MAX_CPUS, Network, NetworkMode, Resolution, Resources, SharedFolder, Vm,
+    INSTALLERS, Library, MAX_CPUS, Network, NetworkMode, Resolution, Resources, SharedFolder,
+    UNVERIFIED_WARNING, Vm,
     control::{self, Action},
     cpu_warning,
 };
@@ -38,15 +39,18 @@ enum Command {
     Share(share::Command),
     /// List supported installation images, download links and checksums.
     Images,
-    /// Verify a supported installation ISO and provision an empty VM.
+    /// Check an installation ISO and provision an empty VM.
     Create {
         name: String,
         #[arg(long)]
         iso: PathBuf,
+        /// Use a Linux ISO that is not listed by `images`.
+        #[arg(long)]
+        allow_unverified: bool,
         /// Number of virtual CPUs (1–8).
         #[arg(long, default_value_t = DEFAULT_CPUS, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
         cpus: u32,
-        /// RAM in MiB (Debian defaults to 4096, Ubuntu to 6144).
+        /// RAM in MiB (defaults to 6144 for Ubuntu, 4096 for other guests).
         #[arg(long)]
         memory: Option<u32>,
         /// Virtual display adapter (gpu or framebuffer).
@@ -159,6 +163,7 @@ fn warn_resources(vm: &Vm, json: bool) {
         vm.installer_id
             .warning(vm.cpus, vm.memory_mib, vm.disk_gib)
             .map(str::to_owned),
+        (vm.custom_iso.is_some() && !vm.installed).then(|| UNVERIFIED_WARNING.to_owned()),
     ]
     .into_iter()
     .flatten()
@@ -189,7 +194,10 @@ async fn show(lib: &Library, vm: &Vm, json: bool) {
         lib.dir(vm.id).display(),
         vm.iso.display()
     );
-    println!("Guest      {}", vm.installer_id.image().name);
+    println!("Guest      {}", vm.guest_name());
+    if let Some(custom) = &vm.custom_iso {
+        println!("SHA-256    {}  (unverified)", custom.sha256);
+    }
     println!("Display    {}  ({})", vm.resolution, vm.display);
     println!("Audio      {}", vm.audio);
     println!("Clipboard  {}", vm.clipboard);
@@ -258,6 +266,7 @@ async fn execute(args: Args) -> Result<()> {
         Command::Create {
             name,
             iso,
+            allow_unverified,
             cpus,
             memory,
             display,
@@ -280,6 +289,7 @@ async fn execute(args: Args) -> Result<()> {
             let vm = lib.create(
                 name,
                 iso,
+                allow_unverified,
                 Resources {
                     cpus,
                     memory_mib: memory,
@@ -336,20 +346,25 @@ async fn execute(args: Args) -> Result<()> {
                 }
                 println!("{}", json!(entries))
             } else {
+                // An unverified ISO can have a longer name than the verified ones.
+                let guest = machines
+                    .iter()
+                    .map(|vm| vm.guest_name().chars().count())
+                    .fold(26, usize::max);
                 println!(
-                    "{:<28} {:<10} {:>5} {:>9} {:>9} {:>10}   {:<26} ID",
+                    "{:<28} {:<10} {:>5} {:>9} {:>9} {:>10}   {:<guest$} ID",
                     "NAME", "STATE", "vCPUs", "RAM/MiB", "DISK/GiB", "DISPLAY", "GUEST"
                 );
                 for vm in machines {
                     println!(
-                        "{:<28} {:<10} {:>5} {:>9} {:>9} {:>10}   {:<26} {}",
+                        "{:<28} {:<10} {:>5} {:>9} {:>9} {:>10}   {:<guest$} {}",
                         vm.name,
                         control::state(&lib, vm.id).await.label(),
                         vm.cpus,
                         vm.memory_mib,
                         vm.disk_gib,
                         vm.resolution.to_string(),
-                        vm.installer_id.image().name,
+                        vm.guest_name(),
                         vm.id
                     );
                 }

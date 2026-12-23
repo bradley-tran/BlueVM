@@ -1,13 +1,13 @@
 //! Direct Linux boot. Both media readers operate on the already locked files.
 use crate::machine::*;
-use anyhow::{Context, Result, bail, ensure};
-use bluevm_core::{Disk, DisplayMode, InstallerId};
-use ext4_view::{Ext4, Ext4Read};
-use std::{
-    fs::File,
-    io::{Read, Seek, SeekFrom},
-    sync::Arc,
+use anyhow::{Context, Result, ensure};
+use bluevm_core::{
+    Disk, DisplayMode, InstallerId,
+    bootcfg::{self, BootEntry, BootFs, version_key},
+    iso::{Iso, MAX_BOOT_FILE},
 };
+use ext4_view::{Ext4, Ext4Read};
+use std::{fs::File, sync::Arc};
 
 fn u32_at(d: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(d[i..i + 4].try_into().unwrap())
@@ -15,72 +15,65 @@ fn u32_at(d: &[u8], i: usize) -> u32 {
 fn u64_at(d: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(d[i..i + 8].try_into().unwrap())
 }
-fn read(f: &mut File, pos: u64, n: usize) -> Result<Vec<u8>> {
-    ensure!(n <= 256 << 20, "boot file too large");
-    let mut v = vec![0; n];
-    f.seek(SeekFrom::Start(pos))?;
-    f.read_exact(&mut v)?;
-    Ok(v)
-}
-fn extent(f: &mut File, rec: &[u8]) -> Result<Vec<u8>> {
-    read(
-        f,
-        u64::from(u32_at(rec, 2)) * 2048,
-        u32_at(rec, 10) as usize,
-    )
-}
-fn iso_entry(f: &mut File, dir: &[u8], name: &str) -> Result<Vec<u8>> {
-    for sector in dir.chunks(2048) {
-        let mut d = sector;
-        while !d.is_empty() && d[0] != 0 {
-            let n = d[0] as usize;
-            ensure!(
-                n >= 34 && n <= d.len() && 33 + d[32] as usize <= n,
-                "invalid ISO record"
-            );
-            let raw = &d[33..33 + d[32] as usize];
-            let key = raw.split(|&c| c == b';').next().unwrap();
-            if key.strip_suffix(b".").unwrap_or(key) == name.as_bytes() {
-                return extent(f, d);
-            }
-            d = &d[n..];
-        }
-    }
-    bail!("missing {name} on live ISO")
-}
 pub struct Boot {
     pub kernel: Vec<u8>,
     pub initrd: Vec<u8>,
     pub args: String,
     pub installer: InstallerId,
 }
-pub fn live(iso: &mut File, installer: InstallerId) -> Result<Boot> {
-    let pvd = read(iso, 16 * 2048, 2048)?;
-    ensure!(
-        &pvd[..6] == b"\x01CD001",
-        "invalid ISO9660 primary descriptor"
-    );
-    let root = extent(iso, &pvd[156..])?;
-    let (directory, initrd, args) = match installer {
+impl Boot {
+    fn from_entry(fs: &impl BootFs, entry: BootEntry, installer: InstallerId) -> Result<Self> {
+        let get = |path: &str| {
+            fs.read(path, MAX_BOOT_FILE)?
+                .with_context(|| format!("missing boot file {path}"))
+        };
+        // Linux unpacks concatenated archives in order. Microcode comes first.
+        let mut initrd = Vec::new();
+        for path in &entry.initrds {
+            initrd.resize(initrd.len().next_multiple_of(4), 0);
+            initrd.extend(get(path)?);
+            ensure!(initrd.len() <= MAX_BOOT_FILE, "initrd too large");
+        }
+        tracing::info!(kernel=%entry.kernel, title=%entry.title, "selected boot entry");
+        Ok(Self {
+            kernel: get(&entry.kernel)?,
+            initrd,
+            args: entry.args,
+            installer,
+        })
+    }
+}
+pub fn live(file: &File, installer: InstallerId) -> Result<Boot> {
+    let iso = Iso::open(file)?;
+    let (kernel, initrd, args) = match installer {
         InstallerId::Debian => (
-            "LIVE",
-            "INITRD.IMG",
+            "LIVE/VMLINUZ",
+            "LIVE/INITRD.IMG",
             "boot=live components live-media=/dev/vdb noeject",
         ),
         InstallerId::Ubuntu => (
-            "CASPER",
-            "INITRD",
+            "CASPER/VMLINUZ",
+            "CASPER/INITRD",
             "boot=casper live-media=/dev/vdb noprompt fsck.mode=skip systemd.condition_needs_update=0",
         ),
+        InstallerId::Fedora => (
+            "boot/x86_64/loader/linux",
+            "boot/x86_64/loader/initrd",
+            "root=live:CDLABEL=Fedora-WS-Live-45 rd.live.image",
+        ),
+        InstallerId::Other => {
+            let entry =
+                bootcfg::media(&iso)?.context("no Linux kernel and initrd in the ISO boot menu")?;
+            return Boot::from_entry(&iso, entry, installer);
+        }
     };
-    let dir = iso_entry(iso, &root, directory)?;
-    let mut initrd = iso_entry(iso, &dir, initrd)?;
+    let mut initrd = iso.require(initrd)?;
     if installer == InstallerId::Ubuntu {
         append_live_helpers(&mut initrd);
     }
     Ok(Boot {
         installer,
-        kernel: iso_entry(iso, &dir, "VMLINUZ")?,
+        kernel: iso.require(kernel)?,
         initrd,
         args: args.into(),
     })
@@ -226,6 +219,7 @@ fn matches_guest(fs: &Ext4, installer: InstallerId) -> Result<bool> {
             let expected = match installer {
                 InstallerId::Debian => "debian",
                 InstallerId::Ubuntu => "ubuntu",
+                InstallerId::Fedora | InstallerId::Other => return Ok(false),
             };
             if matches!(id, "debian" | "ubuntu") {
                 ensure!(
@@ -239,13 +233,6 @@ fn matches_guest(fs: &Ext4, installer: InstallerId) -> Result<bool> {
     }
     // Preserve older Debian disks. Ubuntu also ships debian_version.
     Ok(installer == InstallerId::Debian && fs.exists("/etc/debian_version")?)
-}
-
-// Compare numeric components so 6.10 wins over 6.9 and -101 over -99.
-fn version_key(s: &str) -> Vec<u32> {
-    s.split(|c: char| !c.is_ascii_digit())
-        .filter_map(|n| n.parse().ok())
-        .collect()
 }
 
 fn pair_versions(kernel: &str, initrd: &str) -> bool {
@@ -297,14 +284,82 @@ fn boot_pair(fs: &Ext4) -> Result<(String, String)> {
     )
 }
 
-pub fn installed(disk: &Arc<Disk>, installer: InstallerId) -> Result<Option<Boot>> {
-    for (start, len) in partitions(disk)? {
+/// Boot volumes are read-only and may need their journal replayed in memory.
+struct BootVolume(Ext4);
+impl BootFs for BootVolume {
+    fn read(&self, path: &str, cap: usize) -> Result<Option<Vec<u8>>> {
+        if !self.0.exists(path)? {
+            return Ok(None);
+        }
+        ensure!(
+            self.0.metadata(path)?.len() <= cap as u64,
+            "oversized {path}"
+        );
+        Ok(Some(self.0.read(path)?))
+    }
+    fn is_file(&self, path: &str) -> Result<bool> {
+        // A menu can name anything. An invalid path is just not there.
+        Ok(
+            ext4_view::Path::try_from(path).is_ok_and(|p| p.is_absolute())
+                && self.0.exists(path)?
+                && self.0.metadata(path)?.file_type().is_regular_file(),
+        )
+    }
+    fn list(&self, dir: &str) -> Result<Vec<String>> {
+        if !self.0.exists(dir)? {
+            return Ok(Vec::new());
+        }
+        let mut names = Vec::new();
+        for entry in self.0.read_dir(dir)? {
+            if let Ok(name) = entry?.file_name().as_str() {
+                names.push(name.to_owned());
+            }
+        }
+        Ok(names)
+    }
+}
+
+/// Name a volume that can hold `/boot` but that BlueVM cannot read.
+fn unreadable(disk: &Disk, start: u64, len: u64) -> Result<Option<&'static str>> {
+    for (offset, magic, name) in [
+        (0, &b"XFSB"[..], "XFS"),
+        (0, b"LUKS\xba\xbe", "an encrypted volume"),
+        (512, b"LABELONE", "LVM"),
+        (0x10040, b"_BHRfS_M", "Btrfs"),
+    ] {
+        let mut found = [0; 8];
+        let found = &mut found[..magic.len()];
+        if offset + magic.len() as u64 <= len {
+            disk.read_at(start + offset, found)?;
+            if found == magic {
+                return Ok(Some(name));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub enum Installed {
+    System(Boot),
+    /// What is on a partitioned disk instead of a system BlueVM can start.
+    Missing(Option<String>),
+}
+
+pub fn installed(disk: &Arc<Disk>, installer: InstallerId) -> Result<Installed> {
+    let partitions = partitions(disk)?;
+    let mut skipped = Vec::new();
+    for &(start, len) in &partitions {
         if len < 2048 {
             continue;
         }
         let mut magic = [0; 2];
         disk.read_at(start + 1080, &mut magic)?;
         if magic != [0x53, 0xef] {
+            if let Some(name) = unreadable(disk, start, len)?
+                && !skipped.contains(&name)
+            {
+                skipped.push(name);
+            }
             continue;
         }
         let fs = Ext4::load(Box::new(Slice {
@@ -312,23 +367,57 @@ pub fn installed(disk: &Arc<Disk>, installer: InstallerId) -> Result<Option<Boot
             start,
             len,
         }))
-        .context("read ext4")?;
+        .context("read ext4");
+        if matches!(installer, InstallerId::Fedora | InstallerId::Other) {
+            // The root can be on another volume, so trust only the menu here.
+            // Installers write it last, which rules out unfinished systems.
+            let found = fs.map(BootVolume).and_then(|fs| {
+                bootcfg::installed(&fs)?
+                    .map(|entry| Boot::from_entry(&fs, entry, installer))
+                    .transpose()
+            });
+            match found {
+                Ok(Some(boot)) => return Ok(Installed::System(boot)),
+                Ok(None) => (),
+                // Data volumes can use features the reader lacks. An unfinished
+                // one must not keep the installer from starting again.
+                Err(e) => {
+                    tracing::warn!(offset = start, "skipping ext4 volume: {e:#}");
+                    skipped.push("a damaged or unsupported ext4 volume");
+                }
+            }
+            continue;
+        }
+        let fs = fs?;
         if !matches_guest(&fs, installer)? {
             continue;
         }
         let (kernel, initrd) = boot_pair(&fs)?;
-        let get = |path: &str| -> Result<Vec<u8>> {
-            ensure!(fs.metadata(path)?.len() <= 256 << 20, "oversized {path}");
-            Ok(fs.read(path)?)
+        let args = format!("root=UUID={} ro rootwait", fs.uuid());
+        let fs = BootVolume(fs);
+        let get = |path: &str| {
+            fs.read(path, MAX_BOOT_FILE)?
+                .with_context(|| format!("missing {path}"))
         };
-        return Ok(Some(Boot {
+        return Ok(Installed::System(Boot {
             installer,
             kernel: get(&kernel)?,
             initrd: get(&initrd)?,
-            args: format!("root=UUID={} ro rootwait", fs.uuid()),
+            args,
         }));
     }
-    Ok(None)
+    skipped.dedup();
+    let reason = if partitions.is_empty() {
+        None
+    } else if skipped.is_empty() {
+        Some("The virtual disk has partitions but no Linux system that BlueVM can start.".into())
+    } else {
+        Some(format!(
+            "The virtual disk has no Linux system that BlueVM can start. It contains {}, which BlueVM cannot read.",
+            skipped.join(" and ")
+        ))
+    };
+    Ok(Installed::Missing(reason))
 }
 const PARAMS: u64 = 0x7000;
 const KERNEL: u64 = 0x100000;
@@ -341,12 +430,12 @@ fn cmdline(
     boot_args: &str,
     mount_shares: bool,
 ) -> String {
-    // Virtio GPU requires kernel mode setting on both Debian and Ubuntu (omitting nomodeset).
-    // In software framebuffer mode, Ubuntu GNOME uses simpledrm while Debian keeps vesafb.
+    // Virtio GPU requires kernel mode setting on every guest (omitting nomodeset).
+    // In software framebuffer mode, Debian keeps vesafb while the others use simpledrm.
     let graphics = match (display, installer) {
         (DisplayMode::Gpu, _) => "",
         (DisplayMode::Framebuffer, InstallerId::Debian) => "nomodeset ",
-        (DisplayMode::Framebuffer, InstallerId::Ubuntu) => "",
+        (DisplayMode::Framebuffer, _) => "",
     };
     let shares = if mount_shares {
         format!(
@@ -403,7 +492,7 @@ pub fn load(m: &Machine, boot: &Boot, display: DisplayMode, mount_shares: bool) 
     ] {
         p[off..off + 4].copy_from_slice(&v.to_le_bytes());
     }
-    // Ubuntu's simpledrm keeps the VESA framebuffer as a second monitor
+    // Outside Debian, simpledrm keeps the VESA framebuffer as a second monitor
     // alongside our non-VGA virtio GPU. GNOME can put the dock there.
     if display == DisplayMode::Framebuffer || boot.installer == InstallerId::Debian {
         // Linux screen_info: VESA linear XRGB8888 framebuffer.
@@ -609,8 +698,6 @@ mod tests {
             "/vmlinuz-7.0.0-31-generic",
             "/boot/initrd.img-7.0.0-30-generic"
         ));
-        assert!(version_key("6.10.0-9-amd64") > version_key("6.9.0-10-amd64"));
-        assert!(version_key("7.0.0-103-generic") > version_key("7.0.0-98-generic"));
     }
 
     // Synthetic ISO9660 records for the two live image layouts.
@@ -626,7 +713,7 @@ mod tests {
 
     #[test]
     fn installer_layouts_and_command_lines() -> Result<()> {
-        use std::io::Write;
+        use std::io::{Seek, SeekFrom, Write};
         for (id, dir, initrd, args) in [
             (
                 InstallerId::Debian,
@@ -643,7 +730,8 @@ mod tests {
         ] {
             let mut f = tempfile::tempfile()?;
             let files = [record("VMLINUZ.;1", 19, 3), record(initrd, 20, 4)].concat();
-            let root = record(dir, 18, files.len() as u32);
+            let mut root = record(dir, 18, files.len() as u32);
+            root[25] = 2; // directory
             f.seek(SeekFrom::Start(16 * 2048))?;
             f.write_all(b"\x01CD001")?;
             f.seek(SeekFrom::Start(16 * 2048 + 156))?;
@@ -656,7 +744,7 @@ mod tests {
             f.write_all(b"abc")?;
             f.seek(SeekFrom::Start(20 * 2048))?;
             f.write_all(b"init")?;
-            let boot = live(&mut f, id)?;
+            let boot = live(&f, id)?;
             assert_eq!(boot.kernel, b"abc");
             assert!(boot.initrd.starts_with(b"init"));
             assert_eq!(boot.initrd.len() > 4, id == InstallerId::Ubuntu);
@@ -713,18 +801,90 @@ mod tests {
     }
 
     #[test]
-    fn invalid_iso_records_and_large_offsets() -> Result<()> {
-        let mut f = tempfile::tempfile()?;
-        assert!(live(&mut f, InstallerId::Ubuntu).is_err());
-        assert!(iso_entry(&mut f, &[33, 1, 0], "CASPER").is_err());
-        let mut invalid = record("X", 0, 1);
-        invalid[32] = 255;
-        assert!(iso_entry(&mut f, &invalid, "X").is_err());
-        assert!(extent(&mut f, &record("X", 0, 257 << 20)).is_err());
-        let sector = 2_522_690;
-        // A zero-length extent still seeks to the same full-width offset.
-        assert!(extent(&mut f, &record("K", sector, 0))?.is_empty());
-        assert_eq!(f.stream_position()?, u64::from(sector) * 2048);
+    fn missing_systems_are_explained() -> Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        const START: u64 = 2048 * 512;
+        let explain = |parts: &[(u64, &[u8])], id| -> Result<Option<String>> {
+            let mut f = tempfile::tempfile()?;
+            f.set_len(16 << 20)?;
+            for (i, (offset, magic)) in parts.iter().enumerate() {
+                let start = START * (i as u64 + 1);
+                f.seek(SeekFrom::Start(446 + 16 * i as u64 + 4))?;
+                f.write_all(&[0x83, 0, 0, 0])?;
+                f.write_all(&((start / 512) as u32).to_le_bytes())?;
+                f.write_all(&2048u32.to_le_bytes())?;
+                f.seek(SeekFrom::Start(510))?;
+                f.write_all(&[0x55, 0xaa])?;
+                f.seek(SeekFrom::Start(start + offset))?;
+                f.write_all(magic)?;
+            }
+            match installed(&Arc::new(Disk::raw(f)?), id)? {
+                Installed::Missing(reason) => Ok(reason),
+                Installed::System(_) => panic!("an empty disk cannot boot"),
+            }
+        };
+        let ext4: (u64, &[u8]) = (1080, &[0x53, 0xef]);
+        for id in [InstallerId::Debian, InstallerId::Fedora, InstallerId::Other] {
+            // A new disk has no partitions, so there is nothing to explain.
+            assert_eq!(explain(&[], id)?, None);
+            assert!(
+                explain(&[(0, b"")], id)?
+                    .unwrap()
+                    .contains("no Linux system")
+            );
+            for (part, name) in [
+                ((0x10040, &b"_BHRfS_M"[..]), "contains Btrfs,"),
+                ((0, b"XFSB"), "contains XFS,"),
+                ((0, b"LUKS\xba\xbe"), "contains an encrypted volume,"),
+                ((512, b"LABELONE"), "contains LVM,"),
+            ] {
+                let reason = explain(&[part, part], id)?.unwrap();
+                assert!(reason.contains(name), "{reason}");
+            }
+        }
+        // A damaged volume does not hide the installer from other guests.
+        let both = [ext4, (0x10040, &b"_BHRfS_M"[..])];
+        let reason = explain(&both, InstallerId::Other)?.unwrap();
+        assert!(reason.contains("ext4 volume and Btrfs"), "{reason}");
+        assert!(explain(&both, InstallerId::Debian).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn custom_media_boots_its_first_entry() -> Result<()> {
+        struct Media;
+        impl BootFs for Media {
+            fn read(&self, path: &str, _: usize) -> Result<Option<Vec<u8>>> {
+                Ok(match path {
+                    "/k" => Some(b"kernel".to_vec()),
+                    "/ucode" => Some(vec![1; 5]),
+                    "/i" => Some(vec![2; 3]),
+                    _ => None,
+                })
+            }
+            fn is_file(&self, _: &str) -> Result<bool> {
+                Ok(true)
+            }
+            fn list(&self, _: &str) -> Result<Vec<String>> {
+                Ok(vec![])
+            }
+        }
+        let mut entry = BootEntry {
+            kernel: "/k".into(),
+            initrds: vec!["/ucode".into(), "/i".into()],
+            args: "root=live:X".into(),
+            ..Default::default()
+        };
+        let boot = Boot::from_entry(&Media, entry.clone(), InstallerId::Other)?;
+        assert_eq!(boot.kernel, b"kernel");
+        // Each archive starts on a four-byte boundary.
+        assert_eq!(boot.initrd, [1, 1, 1, 1, 1, 0, 0, 0, 2, 2, 2]);
+        for display in DisplayMode::ALL {
+            let cmd = cmdline(boot.installer, 2, display, &boot.args, false);
+            assert!(!cmd.contains("nomodeset") && cmd.ends_with(" root=live:X \0"));
+        }
+        entry.initrds.push("/gone".into());
+        assert!(Boot::from_entry(&Media, entry, InstallerId::Other).is_err());
         Ok(())
     }
 

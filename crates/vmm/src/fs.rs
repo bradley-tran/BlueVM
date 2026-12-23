@@ -764,6 +764,7 @@ mod tests {
             clipboard: bluevm_core::ClipboardMode::Off,
             disk_gib: 16,
             installer_id: Default::default(),
+            custom_iso: None,
             iso: "unused.iso".into(),
             installed: true,
             storage: None,

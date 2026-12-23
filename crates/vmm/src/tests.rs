@@ -337,6 +337,45 @@ fn ubuntu_live_boot_nat() -> Result<()> {
     )
 }
 
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_FEDORA_ISO"]
+fn fedora_live_boot() -> Result<()> {
+    boot_matrix(
+        "tests::fedora_live_boot",
+        InstallerId::Fedora,
+        bluevm_core::Network::offline(),
+        bluevm_core::DisplayMode::Framebuffer,
+        bluevm_core::AudioMode::Off,
+        bluevm_core::ClipboardMode::Off,
+    )
+}
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_FEDORA_ISO"]
+fn fedora_live_boot_nat() -> Result<()> {
+    boot_matrix(
+        "tests::fedora_live_boot_nat",
+        InstallerId::Fedora,
+        bluevm_core::Network::default(),
+        bluevm_core::DisplayMode::Gpu,
+        bluevm_core::AudioMode::On,
+        bluevm_core::ClipboardMode::Bidirectional,
+    )
+}
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_CUSTOM_ISO"]
+fn custom_live_boot() -> Result<()> {
+    boot_matrix(
+        "tests::custom_live_boot",
+        InstallerId::Other,
+        bluevm_core::Network::default(),
+        bluevm_core::DisplayMode::Gpu,
+        bluevm_core::AudioMode::On,
+        bluevm_core::ClipboardMode::Bidirectional,
+    )
+}
+
 fn boot_matrix(
     test: &str,
     installer: InstallerId,
@@ -410,6 +449,13 @@ fn supervised(
     Ok(())
 }
 
+/// Dracut also runs systemd as `/init`, before it loads the display and network
+/// drivers. Wait for the copy that starts from the real root.
+fn system_started(log: &str) -> bool {
+    log.matches("running in system mode").count()
+        > log.matches("systemd[1]: Running in initrd").count()
+}
+
 fn check_boot(
     installer: InstallerId,
     config: bluevm_core::Network,
@@ -444,6 +490,8 @@ fn check_boot(
     let variable = match installer {
         InstallerId::Debian => "BLUEVM_TEST_ISO",
         InstallerId::Ubuntu => "BLUEVM_TEST_UBUNTU_ISO",
+        InstallerId::Fedora => "BLUEVM_TEST_FEDORA_ISO",
+        InstallerId::Other => "BLUEVM_TEST_CUSTOM_ISO",
     };
     let iso = std::env::var_os(variable).context(variable)?;
     let resolution = bluevm_core::Resolution::ALL[(cpus as usize - 1) % 3];
@@ -451,6 +499,7 @@ fn check_boot(
     let vm = lib.create(
         "Live".into(),
         iso.into(),
+        installer == InstallerId::Other,
         bluevm_core::Resources {
             cpus,
             memory_mib: None,
@@ -464,10 +513,11 @@ fn check_boot(
         shares_cfg,
     )?;
     assert_eq!(vm.installer_id, installer);
-    assert_eq!(vm.memory_mib, installer.image().default_memory_mib);
+    assert_eq!(vm.memory_mib, installer.default_memory_mib());
     let mut lease = lib.acquire(vm.id)?;
     let (tx, rx) = std::sync::mpsc::channel();
     let mut has_pixels = false;
+    let mut was_started = false;
     let mut check = Instant::now();
     let log = lease.dir.join(LOG);
     let network = NetworkSession::new(&lease.vm)?;
@@ -493,9 +543,12 @@ fn check_boot(
             check = Instant::now();
             has_pixels |= data.as_chunks::<4>().0.iter().any(|p| p[..3] != [0; 3]);
             let output = std::fs::read_to_string(&log).unwrap_or_default();
-            if output.contains("systemd[1]:") || output.contains("Kernel panic") {
+            // The initramfs can announce itself just after this check, so look twice.
+            let started = system_started(&output);
+            if started && was_started || output.contains("Kernel panic") {
                 tx.send(Input::Force).unwrap();
             }
+            was_started = started;
         },
         |_| {},
         || {},
@@ -534,6 +587,10 @@ fn check_boot(
                         InstallerId::Ubuntu => {
                             output.contains("simpledrm") && output.contains("boot=casper")
                         }
+                        InstallerId::Fedora => {
+                            output.contains("simpledrm") && output.contains("rd.live.image")
+                        }
+                        InstallerId::Other => true,
                     }
             }
             && output.contains("IOAPIC[0]")
@@ -548,7 +605,8 @@ fn check_boot(
             && output.contains("[vdb]")
             && output.contains("virtio_net") == expect_nic
             && output.contains("[1af4:1041]") == expect_nic
-            && output.contains("systemd[1]:")
+            && output.contains("Detected virtualization vm-other")
+            && system_started(&output)
             && !output.contains("Kernel panic"),
         "{installer:?} live boot failed. Guest serial output follows\n{output}"
     );

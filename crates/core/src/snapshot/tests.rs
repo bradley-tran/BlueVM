@@ -22,6 +22,7 @@ fn setup() -> Result<(tempfile::TempDir, Library, Uuid)> {
         clipboard: ClipboardMode::Off,
         disk_gib: 16,
         installer_id: Default::default(),
+        custom_iso: None,
         iso: "unavailable.iso".into(),
         installed: true,
         network: Network::offline(),

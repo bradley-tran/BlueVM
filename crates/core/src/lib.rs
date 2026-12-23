@@ -1,4 +1,5 @@
 //! Shared, per-user BlueVM inventory. A file lock, never a saved PID, owns a VM.
+pub mod bootcfg;
 mod cloning;
 pub mod control;
 pub use cloning::{CLONE_WARNING, CloneOptions, CloneProgress};
@@ -7,10 +8,13 @@ pub use disk::Disk;
 mod snapshot;
 pub use snapshot::{MAX_DEPTH, SNAPSHOT_WARNING, Snapshot, Storage, validate_snapshot_name};
 mod installer;
+pub mod iso;
 mod network;
 mod share;
 use anyhow::{Context, Result, bail, ensure};
-pub use installer::{INSTALLERS, Installer, InstallerId, verified_iso};
+pub use installer::{
+    Candidate, CustomIso, INSTALLERS, Installer, InstallerId, UNVERIFIED_WARNING, detect_iso,
+};
 pub use network::{Forward, Network, NetworkMode};
 use serde::{Deserialize, Serialize};
 pub use share::{
@@ -264,6 +268,8 @@ pub struct Vm {
     pub iso: PathBuf,
     #[serde(default)]
     pub installer_id: InstallerId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_iso: Option<CustomIso>,
     pub installed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<Storage>,
@@ -286,12 +292,27 @@ pub fn validate_name(name: &str) -> Result<()> {
 }
 
 impl Vm {
+    pub fn guest_name(&self) -> &str {
+        match (self.installer_id.image(), &self.custom_iso) {
+            (Some(image), _) => image.name,
+            (None, Some(custom)) => &custom.label,
+            (None, None) => "Linux",
+        }
+    }
+    /// Open an ISO after checking that it is this VM's installation image.
+    pub fn open_iso(&self, path: &Path) -> Result<File> {
+        installer::open_iso(path, self.installer_id, self.custom_iso.as_ref())
+    }
     fn validate(&self) -> Result<()> {
         match (self.version, &self.storage) {
             (1, None) => (),
             (2, Some(storage)) if self.installed => storage.validate()?,
             _ => bail!("unsupported VM configuration version or missing storage metadata"),
         }
+        ensure!(
+            (self.installer_id == InstallerId::Other) == self.custom_iso.is_some(),
+            "missing or unexpected installation image details"
+        );
         self.network.validate()?;
         validate_shares(&self.shares)?;
         validate_name(&self.name)?;
@@ -416,10 +437,12 @@ impl Library {
     pub fn busy(&self, id: Uuid) -> bool {
         lock(&self.dir(id).join("run.lock")).is_err()
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         &self,
         name: String,
         iso: PathBuf,
+        allow_unverified: bool,
         resources: Resources<impl Into<Option<u32>>>,
         disk_gib: u32,
         network: Network,
@@ -430,7 +453,7 @@ impl Library {
         validate_shares(&shares)?;
         let shares = share::resolve_all(shares, &vm_dir)?;
         let iso = iso.canonicalize().context("locate installation ISO")?;
-        let (installer_id, _file) = verified_iso(&iso)?;
+        let (installer_id, custom_iso) = installer::identify_iso(&iso, allow_unverified)?;
         let vm = Vm {
             version: 1,
             id,
@@ -439,7 +462,7 @@ impl Library {
             memory_mib: resources
                 .memory_mib
                 .into()
-                .unwrap_or(installer_id.image().default_memory_mib),
+                .unwrap_or(installer_id.default_memory_mib()),
             display: resources.display,
             resolution: resources.resolution,
             audio: resources.audio,
@@ -447,6 +470,7 @@ impl Library {
             disk_gib,
             iso,
             installer_id,
+            custom_iso,
             installed: false,
             storage: None,
             network,
@@ -566,7 +590,7 @@ impl Library {
                 !lease.vm.installed,
                 "cannot replace the ISO of an installed VM"
             );
-            lease.vm.installer_id.open(&path)?;
+            lease.vm.open_iso(&path)?;
             lease.vm.iso = path;
         }
         lease.save()
@@ -719,6 +743,7 @@ mod tests {
             clipboard: ClipboardMode::default(),
             disk_gib: 32,
             installer_id: InstallerId::Debian,
+            custom_iso: None,
             iso: "missing.iso".into(),
             installed: false,
             storage: None,
@@ -734,6 +759,22 @@ mod tests {
         assert_eq!(legacy["audio"], "on");
         assert_eq!(legacy["clipboard"], "bidirectional");
         assert_eq!(legacy["shares"], serde_json::json!([]));
+        assert!(legacy.get("custom_iso").is_none());
+        // Only an image outside the catalog carries its own details.
+        let mut custom = vm.clone();
+        custom.installer_id = InstallerId::Other;
+        assert!(custom.validate().is_err());
+        custom.custom_iso = Some(CustomIso {
+            label: "Example 1.0".into(),
+            size_bytes: 1,
+            sha256: "0".repeat(64),
+        });
+        custom.validate()?;
+        assert_eq!(custom.guest_name(), "Example 1.0");
+        let copy: Vm = serde_json::from_value(serde_json::to_value(&custom)?)?;
+        assert_eq!(copy.custom_iso, custom.custom_iso);
+        custom.installer_id = InstallerId::Fedora;
+        assert!(custom.validate().is_err());
         legacy.as_object_mut().unwrap().remove("clipboard");
         let v09: Vm = serde_json::from_value(legacy.clone())?;
         assert_eq!(v09.clipboard, ClipboardMode::Off);
