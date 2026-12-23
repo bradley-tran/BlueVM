@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{
     os::windows::process::CommandExt,
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -16,6 +16,10 @@ use windows_sys::Win32::{
     Security::{Authorization::*, SECURITY_ATTRIBUTES},
     System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW},
 };
+
+/// Bytes per second that a hard disk reads even when it is busy.
+const SLOWEST_LOAD: u64 = 20 << 20;
+
 #[derive(Debug, Clone, Copy)]
 pub enum Action {
     Status,
@@ -24,6 +28,7 @@ pub enum Action {
     Force,
     Restart,
     Preview,
+    Suspend,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +36,7 @@ pub enum State {
     Stopped,
     Busy,
     Running,
+    Suspended,
 }
 impl State {
     pub fn label(self) -> &'static str {
@@ -38,6 +44,7 @@ impl State {
             Self::Stopped => "stopped",
             Self::Busy => "busy",
             Self::Running => "running",
+            Self::Suspended => "suspended",
         }
     }
 }
@@ -46,7 +53,10 @@ impl State {
 /// console controls when a runner actually answers on its control pipe.
 pub async fn state(lib: &Library, id: Uuid) -> State {
     if !lib.busy(id) {
-        State::Stopped
+        match lib.get(id) {
+            Ok(vm) if vm.suspended.is_some() => State::Suspended,
+            _ => State::Stopped,
+        }
     } else if request(id, Action::Status).await.is_ok() {
         State::Running
     } else {
@@ -62,6 +72,7 @@ impl Action {
             Self::Force => 3,
             Self::Restart => 4,
             Self::Preview => 5,
+            Self::Suspend => 6,
         }
     }
     fn decode(v: u8) -> Result<Self> {
@@ -72,6 +83,7 @@ impl Action {
             3 => Self::Force,
             4 => Self::Restart,
             5 => Self::Preview,
+            6 => Self::Suspend,
             _ => bail!("invalid action"),
         })
     }
@@ -189,6 +201,9 @@ pub async fn start(lib: &Library, id: Uuid) -> Result<()> {
     if lib.busy(id) {
         return Err(InventoryError::Busy.into());
     }
+    // Loading a large saved state from a hard disk can take minutes.
+    let saved = lib.get(id)?.suspended.map_or(0, |s| s.bytes);
+    let limit = Duration::from_secs(120 + saved / SLOWEST_LOAD);
     let mut child = runner()?
         .arg(id.to_string())
         .stdin(Stdio::null())
@@ -196,10 +211,10 @@ pub async fn start(lib: &Library, id: Uuid) -> Result<()> {
         .stderr(Stdio::null())
         .spawn()
         .context("launch bluevm-runner.exe. Build or extract the entire workspace together")?;
-    for _ in 0..1200 {
+    let started = Instant::now();
+    while started.elapsed() < limit {
         if let Some(status) = child.try_wait()? {
-            let detail = std::fs::read_to_string(lib.dir(id).join(ERROR)).unwrap_or_default();
-            bail!("runner exited ({status}) {detail}")
+            bail!("runner exited ({status}) {}", last_error(lib, id))
         }
         if let Ok(data) = request(id, Action::Status).await
             && data == child.id().to_le_bytes()
@@ -209,6 +224,30 @@ pub async fn start(lib: &Library, id: Uuid) -> Result<()> {
         sleep(Duration::from_millis(100)).await;
     }
     bail!("VM has not signaled readiness. Check the runner log before retrying")
+}
+
+/// Suspend a running VM and wait until its runner has let go of it.
+pub async fn suspend(lib: &Library, id: Uuid) -> Result<()> {
+    request(id, Action::Suspend).await?;
+    loop {
+        if !lib.busy(id) {
+            ensure!(
+                lib.get(id)?.suspended.is_some(),
+                "the VM stopped before it could be suspended. {}",
+                last_error(lib, id)
+            );
+            return Ok(());
+        }
+        // The runner only answers again if the guest had to continue.
+        if request(id, Action::Status).await.is_ok() {
+            bail!("{}", last_error(lib, id));
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn last_error(lib: &Library, id: Uuid) -> String {
+    std::fs::read_to_string(lib.dir(id).join(ERROR)).unwrap_or_default()
 }
 
 #[cfg(test)]

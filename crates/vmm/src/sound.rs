@@ -4,9 +4,11 @@ use crate::{
     ioapic::InterruptSink,
     machine::Ram,
     pci::extract,
+    state::saved,
     virtio::{DeviceSpec, NO_VECTOR, PciCore, PciStep},
 };
 use anyhow::{Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 pub const SLOT: u8 = 5;
@@ -63,7 +65,7 @@ const MAX_TX_WRITE: usize = 256;
 const PCM_INFO_SIZE: usize = 32;
 const CHMAP_INFO_SIZE: usize = 24;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum SampleFormat {
     S16,
     S32,
@@ -110,7 +112,7 @@ fn rate_hz(code: u8) -> Option<u32> {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StreamParams {
     pub(crate) format: SampleFormat,
     pub(crate) rate_hz: u32,
@@ -183,7 +185,7 @@ fn write_out(ram: &Ram, segs: &[(u64, usize)], data: &[u8]) -> Result<usize> {
     Ok(written)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Ring {
     size: u16,
     enabled: bool,
@@ -299,7 +301,7 @@ impl Ring {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum StreamState {
     Idle,
     Prepared,
@@ -328,6 +330,26 @@ struct Transport {
     pending_tx: VecDeque<PendingTx>,
     tx_avail_cursor: u16,
     backend: Box<dyn AudioBackend>,
+}
+
+saved! {
+    struct Fields of Transport {
+        feature_select: u32,
+        driver_select: u32,
+        features: u64,
+        status: u8,
+        isr: u8,
+        selected: u16,
+        queues: [Ring; NUM_QUEUES],
+        params: Option<StreamParams>,
+        stream_state: StreamState,
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SavedSound {
+    pci: PciCore,
+    fields: Fields,
 }
 
 impl Transport {
@@ -909,6 +931,43 @@ impl Sound {
         }
     }
 
+    /// Hand every buffer back to the guest, including those still playing.
+    pub fn quiesce(&mut self, ram: &Ram, sink: &dyn InterruptSink) {
+        if self.state.enabled() {
+            let result = self.state.flush_tx(&mut self.pci, ram, sink).map(|_| 0);
+            let _ = self.finish(result, sink);
+        }
+    }
+
+    pub fn save(&self) -> SavedSound {
+        SavedSound {
+            pci: self.pci.clone(),
+            fields: self.state.save_fields(),
+        }
+    }
+
+    pub fn restore(&mut self, mut saved: SavedSound, ram: &Ram) -> Result<()> {
+        for q in saved.fields.queues.iter_mut().filter(|q| q.enabled) {
+            q.enable(ram)?;
+        }
+        self.pci.restore(saved.pci)?;
+        self.state.load_fields(saved.fields);
+        self.state.tx_avail_cursor = self.state.queues[TXQ].last;
+        // Bring the new audio stream to where the guest left the old one.
+        let generation = self.state.generation;
+        if self.state.stream_state != StreamState::Idle
+            && let Some(params) = self.state.params
+        {
+            self.state
+                .backend
+                .send(AudioCmd::Prepare { generation, params });
+            if self.state.stream_state == StreamState::Started {
+                self.state.backend.send(AudioCmd::Start { generation });
+            }
+        }
+        Ok(())
+    }
+
     pub fn intx_asserted(&self) -> bool {
         self.pci.intx_asserted(self.state.isr)
     }
@@ -1254,6 +1313,73 @@ mod tests {
         dev.io(&ram, 20, 1, Some(0), &sink);
         assert_eq!(dev.io(&ram, 20, 1, None, &sink), 0);
         assert_eq!(dev.io(&ram, 28, 2, None, &sink), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn playback_continues_after_a_restore() -> Result<()> {
+        let ram = Ram::new(8 << 20)?;
+        let sink = crate::ioapic::TestSink::new();
+        let (mut dev, _) = setup(&ram);
+        let words =
+            |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let mut set = words(&[R_PCM_SET_PARAMS, 0, 16384, 4096, 0]);
+        set.extend([2, FMT_S16, 7, 0]);
+        let commands = [set, words(&[R_PCM_PREPARE, 0]), words(&[R_PCM_START, 0])];
+        for (i, command) in commands.iter().enumerate() {
+            let resp = control_cmd(&ram, &mut dev, i as u16, command, 4);
+            assert_eq!(Transport::u32_at(&resp, 0), S_OK);
+        }
+        let play = |dev: &mut Sound, i: u16| -> Result<()> {
+            ram.put(0x60000, &[0; 4])?;
+            ram.put(0x60010, &[1, 2, 3, 4])?;
+            let d = i * 3;
+            put_desc(&ram, TXQ, d % Q_SIZE, 0x60000, 4, 1, (d + 1) % Q_SIZE);
+            put_desc(&ram, TXQ, (d + 1) % Q_SIZE, 0x60010, 4, 1, (d + 2) % Q_SIZE);
+            put_desc(&ram, TXQ, (d + 2) % Q_SIZE, 0x60020, 8, 2, 0);
+            post_avail(&ram, TXQ, i, d % Q_SIZE);
+            dev.io(&ram, NOTIFY + TXQ * 2, 2, Some(TXQ as u32), &sink);
+            Ok(())
+        };
+        play(&mut dev, 0)?;
+        play(&mut dev, 1)?;
+        assert_eq!(ram.load_index(queue_base(TXQ) + 0x2002)?, 0);
+
+        // The host's audio stream does not outlive the process, so the guest
+        // gets back what was still playing.
+        dev.quiesce(&ram, &sink);
+        assert_eq!(ram.load_index(queue_base(TXQ) + 0x2002)?, 2);
+        assert_eq!(Transport::u32_at(&ram.read::<8>(0x60020)?, 0), S_OK);
+
+        let saved = dev.save();
+        let mock = Arc::new(Mutex::new(MockState::default()));
+        let mut dev = Sound::new(Box::new(MockBackend(mock.clone())));
+        dev.restore(crate::state::reload(saved), &ram)?;
+        play(&mut dev, 2)?;
+        let cmds = std::mem::take(&mut mock.lock().unwrap().cmds);
+        let [
+            AudioCmd::Prepare { generation, params },
+            AudioCmd::Start {
+                generation: started,
+            },
+            AudioCmd::Write {
+                generation: written,
+                seq,
+                pcm,
+            },
+        ] = cmds.as_slice()
+        else {
+            panic!("{cmds:?}")
+        };
+        assert_eq!((params.channels, pcm.as_slice()), (2, &[1, 2, 3, 4][..]));
+        assert_eq!((generation, generation), (started, written));
+        mock.lock().unwrap().done.push_back(AudioDone {
+            generation: *generation,
+            seq: *seq,
+            latency_bytes: 0,
+        });
+        dev.poll(&ram, &sink);
+        assert_eq!(ram.load_index(queue_base(TXQ) + 0x2002)?, 3);
         Ok(())
     }
 }

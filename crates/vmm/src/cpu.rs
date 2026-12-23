@@ -34,7 +34,7 @@ pub fn run(
     display: &DisplayState,
     present: &mut impl FnMut(u32, u32, &mut Vec<u8>),
     present_cursor: &mut impl FnMut(CursorUpdate),
-    ready: impl FnOnce(),
+    ready: &mut impl FnMut(),
 ) -> Result<(Exit, Board)> {
     let board = Mutex::new(board);
     let partition = m.partition.as_ref();
@@ -88,8 +88,13 @@ pub fn run(
             result.context("vCPU 0 failed")
         })
     });
-    let board = board.into_inner().expect("board mutex poisoned");
-    result.map(|exit| (exit, board))
+    let mut board = board.into_inner().expect("board mutex poisoned");
+    let mut exit = result?;
+    if exit == Exit::Suspended {
+        // Another vCPU can still have powered off or reset the machine.
+        exit = board.exit.take().unwrap_or(exit);
+    }
+    Ok((exit, board))
 }
 
 fn secondary(m: &Machine, id: u32, board: &Mutex<Board>, stop: &AtomicBool) -> Result<()> {
@@ -123,6 +128,8 @@ fn primary(
     let mut frame = Vec::new();
     let mut visible = false;
     let mut requested = false;
+    // An earlier run may have stopped while waiting for an interrupt window.
+    vp.set_register(R::DeliverabilityNotifications, 0)?;
     while !stop.load(Ordering::Acquire) {
         let active = display.visible.load(Ordering::Relaxed);
         let mut pending_frame: Option<(u32, u32)> = None;
@@ -144,7 +151,7 @@ fn primary(
             if display.gpu_ready.load(Ordering::Relaxed) != gpu_active {
                 display.gpu_ready.store(gpu_active, Ordering::Release);
             }
-            let clip_active = b.pci.serial.as_ref().is_some_and(|s| s.ready());
+            let clip_active = b.pci.serial.ready();
             if display.clipboard_ready.load(Ordering::Relaxed) != clip_active {
                 display
                     .clipboard_ready

@@ -4,17 +4,21 @@
 //! children are independently anchored `LxVolume` handles. Each share has its
 //! own read-only flag and namespaced inode numbers under the single FUSE
 //! superblock.
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use bluevm_core::SharedFolder;
-use fuse::{CreateOut, DirEntryWriter, Fuse, Request, SessionInfo, check_name, protocol::*};
+use fuse::{
+    CreateOut, DirEntryWriter, Fuse, Request, SessionInfo, SessionInfoState, SessionState,
+    check_name, protocol::*,
+};
 use lx::{LxStr, LxString};
 use lxutil::{
     LxCreateOptions, LxFile, LxVolume, LxVolumeOptions, PathBufExt, SetAttributes, SetTime,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -75,8 +79,10 @@ enum DedupKey {
     Path(u32, PathBuf),
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct Inode {
     vol_idx: usize,
+    #[serde(with = "windows_path")]
     rel_path: PathBuf,
     raw_ino: u64,
     guest_ino: u64,
@@ -86,9 +92,145 @@ struct Inode {
 
 struct OpenFile {
     vol_idx: usize,
+    node_id: u64,
     guest_ino: u64,
     read_only: bool,
-    file: LxFile,
+    flags: i32,
+    /// Missing if the file was gone when the VM resumed.
+    file: Option<LxFile>,
+}
+
+impl OpenFile {
+    fn file(&self) -> lx::Result<&LxFile> {
+        self.file.as_ref().ok_or(lx::Error::EIO)
+    }
+}
+
+/// Tells whether a path still leads to the file that the guest had open.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct Identity {
+    inode: u64,
+    file_type: u32,
+    // Not every file system has lasting file IDs. Without them, compare what
+    // else would show that this is another file.
+    unstable: Option<(u64, i64, u32)>,
+}
+
+impl Identity {
+    fn of(file: &LxFile, stable: bool) -> lx::Result<Self> {
+        let stat: lx::Stat = file.fstat()?.into();
+        Ok(Self {
+            inode: if stable { stat.inode_nr } else { 0 },
+            file_type: stat.mode & lx::S_IFMT,
+            unstable: (!stable).then_some((
+                stat.file_size,
+                stat.write_time.seconds as i64,
+                stat.write_time.nanoseconds as u32,
+            )),
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedFile {
+    fh: u64,
+    node_id: u64,
+    flags: i32,
+    identity: Option<Identity>,
+}
+
+/// The negotiated FUSE session, which has no serde support of its own.
+#[derive(Serialize, Deserialize)]
+struct SavedSession {
+    major: u32,
+    minor: u32,
+    max_readahead: u32,
+    capable: u32,
+    capable2: u32,
+    want: u32,
+    want2: u32,
+    max_background: u16,
+    congestion_threshold: u16,
+    max_write: u32,
+    time_gran: u32,
+}
+
+impl From<SessionInfoState> for SavedSession {
+    fn from(info: SessionInfoState) -> Self {
+        Self {
+            major: info.major,
+            minor: info.minor,
+            max_readahead: info.max_readahead,
+            capable: info.capable,
+            capable2: info.capable2,
+            want: info.want,
+            want2: info.want2,
+            max_background: info.max_background,
+            congestion_threshold: info.congestion_threshold,
+            max_write: info.max_write,
+            time_gran: info.time_gran,
+        }
+    }
+}
+
+impl From<SavedSession> for SessionInfoState {
+    fn from(info: SavedSession) -> Self {
+        Self {
+            major: info.major,
+            minor: info.minor,
+            max_readahead: info.max_readahead,
+            capable: info.capable,
+            capable2: info.capable2,
+            want: info.want,
+            want2: info.want2,
+            max_background: info.max_background,
+            congestion_threshold: info.congestion_threshold,
+            max_write: info.max_write,
+            time_gran: info.time_gran,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SavedShares {
+    shares: Vec<SharedFolder>,
+    session: Option<SavedSession>,
+    /// Node, inode, and whether a lookup still finds it by its key.
+    inodes: Vec<(u64, Inode, bool)>,
+    files: Vec<SavedFile>,
+    next_node: u64,
+    next_fh: u64,
+}
+
+/// Paths are nearly always valid Unicode, but Windows does not guarantee it.
+mod windows_path {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::{
+        ffi::OsString,
+        os::windows::ffi::{OsStrExt, OsStringExt},
+        path::{Path, PathBuf},
+    };
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        Text(String),
+        Wide(Vec<u16>),
+    }
+
+    pub fn serialize<S: Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
+        match path.to_str() {
+            Some(text) => text.serialize(s),
+            None => Repr::Wide(path.as_os_str().encode_wide().collect()).serialize(s),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PathBuf, D::Error> {
+        Ok(match Repr::deserialize(d)? {
+            Repr::Text(text) => text.into(),
+            Repr::Wide(wide) => OsString::from_wide(&wide).into(),
+        })
+    }
 }
 
 struct FsState {
@@ -186,9 +328,12 @@ impl FsState {
     }
 }
 
+/// Clones share their state, so the worker can save what its session uses.
+#[derive(Clone)]
 pub(crate) struct AggregateFs {
-    volumes: Vec<ShareVolume>,
-    state: Mutex<FsState>,
+    shares: Arc<[SharedFolder]>,
+    volumes: Arc<[ShareVolume]>,
+    state: Arc<Mutex<FsState>>,
 }
 
 impl AggregateFs {
@@ -198,8 +343,103 @@ impl AggregateFs {
             volumes.push(ShareVolume::new(u32::try_from(i + 1)?, share)?);
         }
         Ok(Self {
-            volumes,
-            state: Mutex::new(FsState::new()),
+            shares: shares.into(),
+            volumes: volumes.into(),
+            state: Arc::new(Mutex::new(FsState::new())),
+        })
+    }
+
+    pub(crate) fn save(&self, session: SessionState) -> Result<SavedShares> {
+        let state = self.state.lock().unwrap();
+        let mut inodes: Vec<_> = state
+            .inodes
+            .iter()
+            .map(|(&id, inode)| {
+                let key = self.volumes[inode.vol_idx].dedup_key(inode.raw_ino, &inode.rel_path);
+                (id, inode.clone(), state.dedup.get(&key) == Some(&id))
+            })
+            .collect();
+        inodes.sort_unstable_by_key(|(id, ..)| *id);
+        let mut files: Vec<_> = state
+            .files
+            .iter()
+            .map(|(&fh, open)| SavedFile {
+                fh,
+                node_id: open.node_id,
+                flags: open.flags,
+                identity: open
+                    .file
+                    .as_ref()
+                    .and_then(|f| Identity::of(f, self.volumes[open.vol_idx].stable_ids).ok()),
+            })
+            .collect();
+        files.sort_unstable_by_key(|f| f.fh);
+        Ok(SavedShares {
+            shares: self.shares.to_vec(),
+            session: match session {
+                SessionState::Uninitialized => None,
+                SessionState::Initialized(info) => Some(info.into()),
+            },
+            inodes,
+            files,
+            next_node: state.next_node,
+            next_fh: state.next_fh,
+        })
+    }
+
+    pub(crate) fn restore(&self, saved: SavedShares) -> Result<SessionState> {
+        ensure!(
+            *saved.shares == *self.shares,
+            "the shared folders have changed"
+        );
+        let mut state = self.state.lock().unwrap();
+        state.clear();
+        for (id, inode, known) in saved.inodes {
+            let vol = self
+                .volumes
+                .get(inode.vol_idx)
+                .context("saved shared folder mismatch")?;
+            if known {
+                state
+                    .dedup
+                    .insert(vol.dedup_key(inode.raw_ino, &inode.rel_path), id);
+            }
+            state.inodes.insert(id, inode);
+        }
+        for saved in saved.files {
+            // The guest keeps a node for as long as it has the file open.
+            let Some(inode) = state.inodes.get(&saved.node_id) else {
+                tracing::warn!(fh = saved.fh, "dropping a shared file without a node");
+                continue;
+            };
+            let vol = &self.volumes[inode.vol_idx];
+            // Never let the guest continue in a file that took this one's place.
+            let file = saved.identity.and_then(|identity| {
+                let file = vol.volume.open(&inode.rel_path, saved.flags, None).ok()?;
+                (Identity::of(&file, vol.stable_ids).ok()? == identity).then_some(file)
+            });
+            if file.is_none() {
+                tracing::warn!(
+                    share = vol.name,
+                    path = %inode.rel_path.display(),
+                    "a file that the guest had open is gone or was replaced"
+                );
+            }
+            let open = OpenFile {
+                vol_idx: inode.vol_idx,
+                node_id: saved.node_id,
+                guest_ino: inode.guest_ino,
+                read_only: vol.read_only,
+                flags: saved.flags,
+                file,
+            };
+            state.files.insert(saved.fh, open);
+        }
+        state.next_node = saved.next_node;
+        state.next_fh = saved.next_fh;
+        Ok(match saved.session {
+            None => SessionState::Uninitialized,
+            Some(info) => SessionState::Initialized(info.into()),
         })
     }
 
@@ -412,7 +652,8 @@ impl AggregateFs {
             ..
         } = &mut *state;
         let open = files.get_mut(&fh).ok_or(lx::Error::EBADF)?;
-        let result = open.file.read_dir(offset as lx::off_t, |entry| {
+        let file = open.file.as_mut().ok_or(lx::Error::EIO)?;
+        let result = file.read_dir(offset as lx::off_t, |entry| {
             entry_count += 1;
             if plus {
                 let fuse_entry = if entry.name == "." || entry.name == ".." {
@@ -591,7 +832,7 @@ impl Fuse for AggregateFs {
         {
             let state = self.state.lock().unwrap();
             let open = state.files.get(&fh).ok_or(lx::Error::EBADF)?;
-            let stat: lx::Stat = open.file.fstat()?.into();
+            let stat: lx::Stat = open.file()?.fstat()?.into();
             stat_to_fuse_attr(&stat, open.guest_ino)
         } else if node_id == FUSE_ROOT_ID {
             self.synthetic_root_attr()
@@ -617,7 +858,7 @@ impl Fuse for AggregateFs {
         {
             let state = self.state.lock().unwrap();
             let open = state.files.get(&fh).ok_or(lx::Error::EBADF)?;
-            statx_to_fuse_statx(&open.file.fstat()?, open.guest_ino)
+            statx_to_fuse_statx(&open.file()?.fstat()?, open.guest_ino)
         } else if node_id == FUSE_ROOT_ID {
             self.synthetic_root_statx(mask)
         } else {
@@ -640,8 +881,8 @@ impl Fuse for AggregateFs {
             if mutating && open.read_only {
                 return Err(lx::Error::EROFS);
             }
-            open.file.set_attr(attrs)?;
-            let stat: lx::Stat = open.file.fstat()?.into();
+            open.file()?.set_attr(attrs)?;
+            let stat: lx::Stat = open.file()?.fstat()?.into();
             stat_to_fuse_attr(&stat, open.guest_ino)
         } else {
             let (vol_idx, rel_path, guest_ino) = self.get_inode(node_id)?;
@@ -674,9 +915,11 @@ impl Fuse for AggregateFs {
         let file = vol.volume.open(&rel_path, opts, None)?;
         let fh = self.state.lock().unwrap().alloc_fh(OpenFile {
             vol_idx,
+            node_id: request.node_id(),
             guest_ino,
             read_only: vol.read_only,
-            file,
+            flags: reopen_flags(opts),
+            file: Some(file),
         })?;
         Ok(fuse_open_out::new(fh, FOPEN_DIRECT_IO))
     }
@@ -703,9 +946,11 @@ impl Fuse for AggregateFs {
             state.insert_or_lookup(vol_idx, vol, child_path, stat.inode_nr, stat.mode)?;
         let fh = state.alloc_fh(OpenFile {
             vol_idx,
+            node_id,
             guest_ino,
             read_only: false,
-            file,
+            flags: reopen_flags(opts),
+            file: Some(file),
         })?;
         Ok(CreateOut {
             entry: fuse_entry_out::new(
@@ -853,7 +1098,7 @@ impl Fuse for AggregateFs {
         let n = {
             let state = self.state.lock().unwrap();
             let open = state.files.get(&arg.fh).ok_or(lx::Error::EBADF)?;
-            open.file.pread(&mut buffer, arg.offset as lx::off_t)?
+            open.file()?.pread(&mut buffer, arg.offset as lx::off_t)?
         };
         buffer.truncate(n);
         Ok(buffer)
@@ -865,7 +1110,7 @@ impl Fuse for AggregateFs {
         if open.read_only {
             return Err(lx::Error::EROFS);
         }
-        open.file
+        open.file()?
             .pwrite(data, arg.offset as lx::off_t, request.uid())
     }
 
@@ -916,13 +1161,13 @@ impl Fuse for AggregateFs {
     fn fsync(&self, _request: &Request, fh: u64, flags: u32) -> lx::Result<()> {
         let state = self.state.lock().unwrap();
         let open = state.files.get(&fh).ok_or(lx::Error::EBADF)?;
-        open.file.fsync(flags & FUSE_FSYNC_FDATASYNC != 0)
+        open.file()?.fsync(flags & FUSE_FSYNC_FDATASYNC != 0)
     }
 
     fn fsync_dir(&self, _request: &Request, fh: u64, flags: u32) -> lx::Result<()> {
         let state = self.state.lock().unwrap();
         let open = state.files.get(&fh).ok_or(lx::Error::EBADF)?;
-        open.file.fsync_dir(flags & FUSE_FSYNC_FDATASYNC != 0)
+        open.file()?.fsync_dir(flags & FUSE_FSYNC_FDATASYNC != 0)
     }
 
     fn destroy(&self) {
@@ -944,6 +1189,11 @@ fn open_flags(flags: u32) -> lx::Result<i32> {
         return Err(lx::Error::EINVAL);
     }
     create_flags(flags)
+}
+
+/// Flags to open an existing file again without changing it.
+fn reopen_flags(flags: i32) -> i32 {
+    flags & !(lx::O_CREAT | lx::O_EXCL | lx::O_TRUNC)
 }
 
 fn create_flags(flags: u32) -> lx::Result<i32> {

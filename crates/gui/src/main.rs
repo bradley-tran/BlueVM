@@ -76,6 +76,7 @@ enum Page {
     Edit,
     Delete,
     Force,
+    Discard,
     Snapshots,
     Restore(Uuid),
     DeleteSnapshot(Uuid),
@@ -777,11 +778,16 @@ impl App {
                 let form = self.form.clone();
                 let snapshot_name = self.snapshot_name.clone();
                 let keep = self.keep_current;
+                let resuming = self
+                    .selected()
+                    .is_some_and(|item| item.state == State::Suspended);
                 self.pending = true;
                 self.error = None;
                 self.notice = Some(
                     match msg {
+                        Msg::Start if resuming => "Resuming the VM…",
                         Msg::Start => "Starting the VM…",
+                        Msg::Control(Action::Suspend) => "Suspending the VM…",
                         Msg::Submit if page == Page::Compact => "Consolidating disk layers…",
                         Msg::Submit if page == Page::Create => {
                             "Verifying the installation image and creating the disk…"
@@ -857,6 +863,9 @@ impl App {
                                 if page == Page::Delete {
                                     lib.delete(id)?;
                                     Ok((id, "VM and disk deleted.".into()))
+                                } else if page == Page::Discard {
+                                    lib.discard_state(id)?;
+                                    Ok((id, "Saved state discarded. The VM is stopped.".into()))
                                 } else {
                                     let network = form.network()?;
                                     let shares = form.shares()?;
@@ -881,7 +890,19 @@ impl App {
                             control::start(&lib, id)
                                 .await
                                 .map_err(|e| format!("{e:#}"))?;
-                            return Ok((id, "VM started.".into()));
+                            let note = if resuming {
+                                "VM resumed."
+                            } else {
+                                "VM started."
+                            };
+                            return Ok((id, note.into()));
+                        }
+                        if matches!(msg, Msg::Control(Action::Suspend)) {
+                            let lib = Library::open().map_err(|e| e.to_string())?;
+                            control::suspend(&lib, id)
+                                .await
+                                .map_err(|e| format!("{e:#}"))?;
+                            return Ok((id, "VM suspended.".into()));
                         }
                         let action = if let Msg::Control(a) = msg {
                             a

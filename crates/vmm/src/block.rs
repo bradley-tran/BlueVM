@@ -4,6 +4,7 @@ use crate::{
     ioapic::InterruptSink,
     machine::Ram,
     pci::extract,
+    state::saved,
     virtio::{
         DRIVER_OK, DescChain, DeviceSpec, FAILED, FEATURES_OK, NEEDS_RESET, NO_VECTOR, PciCore,
         PciStep, Ring, VIRTIO_F_VERSION_1, VIRTIO_RING_F_INDIRECT_DESC,
@@ -11,6 +12,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use bluevm_core::Disk;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     sync::{
@@ -64,6 +66,8 @@ enum Op {
     Write,
     Flush,
     GetId,
+    /// Flush for a suspend, regardless of the flush policy.
+    Sync,
     Invalid,
 }
 
@@ -110,8 +114,8 @@ impl Batch {
                 stats.owed = true;
                 Ok(())
             }
-            Op::Flush if !ro => stats.flush(disk),
-            Op::Flush => Ok(()),
+            Op::Flush | Op::Sync if !ro => stats.flush(disk).inspect(|()| stats.owed = false),
+            Op::Flush | Op::Sync => Ok(()),
             Op::GetId => {
                 self.data.copy_from_slice(if ro {
                     b"BlueVM installer    "
@@ -125,6 +129,20 @@ impl Batch {
         if let Err(error) = result {
             tracing::warn!(%error, "block I/O failed");
             req.status = 1;
+        }
+    }
+
+    fn sync() -> Self {
+        Self {
+            op: Op::Sync,
+            requests: vec![Request {
+                head: 0,
+                chain: DescChain { descs: Vec::new() },
+                offset: 0,
+                len: 0,
+                status: 0,
+            }],
+            ..Self::new()
         }
     }
 
@@ -188,6 +206,8 @@ trait BlockBackend: Send {
     fn batch_writes(&self) -> bool;
     fn submit(&mut self, batch: Batch) -> Result<()>;
     fn try_recv(&mut self) -> Option<Batch>;
+    /// Wait for a completion. Only call this with a batch in flight.
+    fn recv(&mut self) -> Result<Batch>;
     fn close(self: Box<Self>) -> Result<()>;
 }
 
@@ -285,6 +305,10 @@ impl BlockBackend for AsyncBackend {
         self.done_rx.try_recv().ok()
     }
 
+    fn recv(&mut self) -> Result<Batch> {
+        self.done_rx.recv().context("block worker stopped")
+    }
+
     fn close(mut self: Box<Self>) -> Result<()> {
         self.finish()
     }
@@ -324,6 +348,10 @@ impl BlockBackend for SyncBackend {
 
     fn try_recv(&mut self) -> Option<Batch> {
         self.done.pop_front()
+    }
+
+    fn recv(&mut self) -> Result<Batch> {
+        self.done.pop_front().context("nothing in flight")
     }
 
     fn close(self: Box<Self>) -> Result<()> {
@@ -375,6 +403,26 @@ struct Transport {
     notify_len: usize,
     isr_off: usize,
     device_off: usize,
+}
+
+saved! {
+    struct Fields of Transport {
+        feature_select: u32,
+        driver_select: u32,
+        features: u64,
+        status: u8,
+        isr: u8,
+        selected: u16,
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SavedBlock {
+    pci: PciCore,
+    capacity: u64,
+    fields: Fields,
+    // Ring and used index. No request is in flight.
+    queues: Vec<(Ring, u16)>,
 }
 
 impl Transport {
@@ -812,6 +860,50 @@ impl Block {
                 capacity, ro, num_queues, backend, notify_len, isr_off, device_off,
             ),
         }
+    }
+
+    /// Whether every request that the guest announced has completed.
+    pub fn idle(&self) -> bool {
+        self.state.in_flight == 0 && (self.state.pending.is_empty() || !self.state.enabled())
+    }
+
+    /// Make completed writes durable. The device must be idle.
+    pub fn sync(&mut self) -> Result<()> {
+        ensure!(self.idle(), "block device is busy");
+        let backend = self.state.backend.as_mut().context("block worker closed")?;
+        backend.submit(Batch::sync())?;
+        let done = backend.recv()?;
+        ensure!(done.requests[0].status == 0, "could not flush the disk");
+        Ok(())
+    }
+
+    pub fn save(&self) -> SavedBlock {
+        SavedBlock {
+            pci: self.pci.clone(),
+            capacity: self.state.capacity,
+            fields: self.state.save_fields(),
+            queues: self
+                .state
+                .queues
+                .iter()
+                .map(|q| (q.ring, q.used_idx))
+                .collect(),
+        }
+    }
+
+    pub fn restore(&mut self, saved: SavedBlock, ram: &Ram) -> Result<()> {
+        ensure!(
+            saved.capacity == self.state.capacity && saved.queues.len() == self.state.queues.len(),
+            "saved disk mismatch"
+        );
+        self.pci.restore(saved.pci)?;
+        self.state.load_fields(saved.fields);
+        for (q, (ring, used_idx)) in self.state.queues.iter_mut().zip(saved.queues) {
+            q.ring.restore(ring, ram)?;
+            q.used_idx = used_idx;
+            q.notified = ring.last;
+        }
+        Ok(())
     }
 
     pub fn close(mut self) -> Result<()> {

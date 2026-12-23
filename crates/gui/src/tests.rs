@@ -37,6 +37,7 @@ fn library(running: bool) -> App {
         storage: None,
         network: Network::offline(),
         shares: Vec::new(),
+        suspended: None,
     };
     drop(app.update(Msg::Loaded(Ok(vec![Item {
         vm,
@@ -164,11 +165,52 @@ fn running_controls() {
     let mut app = library(true);
     let mut ui = Simulator::new(app.view());
     assert!(ui.find("Open console").is_ok());
+    assert!(ui.find("Suspend").is_ok());
     assert!(ui.find("Delete VM").is_err());
     assert!(ui.find("Settings").is_err());
     drop(ui);
     click(&mut app, "Force off");
     assert_eq!(app.page, Page::Force);
+}
+
+fn suspend(app: &mut App) {
+    let item = &mut app.items[0];
+    item.state = State::Suspended;
+    item.vm.suspended = serde_json::from_value(serde_json::json!({
+        "created_utc": "2026-12-24T17:05:12Z",
+        "bytes": 1_161_822_208_u64,
+        "disk": {"len": 34_359_738_368_u64, "modified": 1}
+    }))
+    .unwrap();
+}
+
+#[test]
+fn suspended_vm_can_only_be_resumed_or_discarded() {
+    let mut app = library(false);
+    with_snapshots(&mut app);
+    suspend(&mut app);
+    let mut ui = Simulator::new(app.view());
+    for label in ["Suspended", "Resume", "Discard saved state", "Snapshots"] {
+        assert!(ui.find(label).is_ok(), "{label}");
+    }
+    for label in ["Start VM", "Settings", "Clone VM", "Open console"] {
+        assert!(ui.find(label).is_err(), "{label}");
+    }
+    drop(ui);
+    click(&mut app, "Snapshots");
+    let mut ui = Simulator::new(app.view());
+    for label in ["Restore", "Clone", "Create snapshot"] {
+        assert!(ui.find(label).is_err(), "{label}");
+    }
+    drop(ui);
+    click(&mut app, "Back to VM");
+    click(&mut app, "Discard saved state");
+    assert_eq!(app.page, Page::Discard);
+    click(&mut app, "Cancel");
+    assert_eq!(app.page, Page::Home);
+    // Drop the Task before it can start a runner.
+    drop(app.update(Msg::Start));
+    assert_eq!(app.notice.as_deref(), Some("Resuming the VM…"));
 }
 
 #[test]
@@ -346,6 +388,8 @@ fn render_views() {
         "custom",
         "unverified",
         "refused",
+        "suspended",
+        "discard",
     ];
     // Drawing in software is slow, and the views do not depend on each other.
     // Drawing on the GPU from several threads can abort the process.
@@ -417,7 +461,12 @@ fn render_view(name: &str) {
     if name == "running" {
         app.items[0].vm.installed = true
     }
+    if matches!(name, "suspended" | "discard") {
+        with_snapshots(&mut app);
+        suspend(&mut app);
+    }
     let page = match name {
+        "discard" => Page::Discard,
         "create" | "unverified" | "refused" => Page::Create,
         "settings" => Page::Edit,
         "snapshots" => {
@@ -468,7 +517,7 @@ fn render_view(name: &str) {
                 size,
                 app.view(),
             );
-            let path = format!("../../target/ui/v014-{name}-{mode}-{label}");
+            let path = format!("../../target/ui/v015-{name}-{mode}-{label}");
             assert!(
                 ui.snapshot(&theme).unwrap().matches_image(&path).unwrap(),
                 "Remove stale snapshot to review changes to {path}"

@@ -30,7 +30,7 @@ pub struct Storage {
     snapshots: Vec<Snapshot>,
 }
 
-fn timestamp() -> String {
+pub(crate) fn timestamp() -> String {
     let mut t = SYSTEMTIME::default();
     // SAFETY: GetSystemTime fills the supplied SYSTEMTIME with UTC.
     unsafe { GetSystemTime(&mut t) };
@@ -212,7 +212,7 @@ impl Lease {
 
 impl Library {
     pub fn create_snapshot(&self, id: Uuid, name: String) -> Result<Snapshot> {
-        let lease = self.acquire(id)?;
+        let lease = self.edit(id)?;
         ensure!(
             lease.vm.installed,
             "boot the installed system once and shut down before taking a snapshot"
@@ -227,7 +227,7 @@ impl Library {
     }
 
     pub fn restore_snapshot(&self, id: Uuid, target: Uuid, keep: bool) -> Result<Option<Snapshot>> {
-        let lease = self.acquire(id)?;
+        let lease = self.edit(id)?;
         let mut storage = lease.vm.storage.clone().context("no snapshots")?;
         let chain = storage
             .snapshots
@@ -245,7 +245,7 @@ impl Library {
     }
 
     pub fn delete_snapshot(&self, id: Uuid, target: Uuid) -> Result<()> {
-        let lease = self.acquire(id)?;
+        let lease = self.edit(id)?;
         let mut storage = lease.vm.storage.clone().context("no snapshots")?;
         let Some(index) = storage.snapshots.iter().position(|s| s.id == target) else {
             bail!("snapshot no longer exists");
@@ -256,7 +256,7 @@ impl Library {
     }
 
     pub fn compact(&self, id: Uuid) -> Result<()> {
-        let lease = self.acquire(id)?;
+        let lease = self.edit(id)?;
         ensure!(lease.vm.depth() > 1, "nothing to consolidate");
         let mut storage = lease.vm.storage.clone().context("no layers")?;
         storage.active.clear();

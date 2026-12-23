@@ -3,9 +3,11 @@ use crate::{
     ioapic::InterruptSink,
     machine::Ram,
     pci::extract,
+    state::saved,
     virtio::{DeviceSpec, NO_VECTOR, PciCore, PciStep},
 };
 use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 pub const SLOT: u8 = 4;
@@ -26,7 +28,7 @@ const AXIS_MAX: u16 = 32767;
 // Modern split queues have three independent 64-bit guest addresses. Validate
 // each region before doing address arithmetic, even for a guest that never
 // follows the normal initialization sequence.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Ring {
     size: u16,
     enabled: bool,
@@ -102,7 +104,7 @@ impl Ring {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Report {
     x: u16,
     y: u16,
@@ -150,6 +152,27 @@ struct Transport {
     posted: bool,
     pending: VecDeque<Report>,
 }
+saved! {
+    struct Fields of Transport {
+        feature_select: u32,
+        driver_select: u32,
+        features: u64,
+        status: u8,
+        isr: u8,
+        selected: u16,
+        queues: [Ring; 2],
+        select: u8,
+        subsel: u8,
+        buttons: u8,
+        posted: bool,
+        pending: VecDeque<Report>,
+    }
+}
+#[derive(Serialize, Deserialize)]
+pub struct SavedTablet {
+    pci: PciCore,
+    fields: Fields,
+}
 pub struct Tablet {
     pci: PciCore,
     state: Transport,
@@ -174,6 +197,20 @@ impl Tablet {
             pci,
             state: Transport::default(),
         }
+    }
+    pub fn save(&self) -> SavedTablet {
+        SavedTablet {
+            pci: self.pci.clone(),
+            fields: self.state.save_fields(),
+        }
+    }
+    pub fn restore(&mut self, mut saved: SavedTablet, ram: &Ram) -> Result<()> {
+        for q in saved.fields.queues.iter_mut().filter(|q| q.enabled) {
+            q.enable(ram)?;
+        }
+        self.pci.restore(saved.pci)?;
+        self.state.load_fields(saved.fields);
+        Ok(())
     }
     pub fn intx_asserted(&self) -> bool {
         self.pci.intx_asserted(self.state.isr)
@@ -603,6 +640,36 @@ mod tests {
             assert_ne!(dev.state.status & NEEDS_RESET, 0);
             assert!(!dev.ready());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn unsent_reports_survive_a_restore() -> Result<()> {
+        let ram = Ram::new(8 << 20)?;
+        let sink = TestSink::new();
+        let mut dev = setup(&ram)?;
+        ram.store_index(0x2002, 1)?;
+        dev.io(&ram, NOTIFY, 2, Some(0), &sink);
+        dev.push(42, 65535, 1, 0);
+        dev.poll(&ram, &sink);
+        assert_eq!(ram.load_index(0x3002)?, 0);
+
+        let saved = dev.save();
+        let mut dev = Tablet::new();
+        dev.restore(crate::state::reload(saved), &ram)?;
+        assert!(dev.ready());
+        ram.store_index(0x2002, 8)?;
+        dev.poll(&ram, &sink);
+        assert!(dev.intx_asserted());
+        assert_eq!(ram.load_index(0x3002)?, 4);
+        assert_eq!(ram.read::<8>(0x4000)?, [3, 0, 0, 0, 42, 0, 0, 0]);
+        assert_eq!(ram.read::<8>(0x4010)?, [1, 0, 16, 1, 1, 0, 0, 0]);
+
+        // A ring outside the guest's memory must not be used.
+        let mut bad = serde_json::to_value(dev.save())?;
+        bad["fields"]["queues"][0]["desc"] = (1u64 << 40).into();
+        let bad = serde_json::from_value(bad)?;
+        assert!(Tablet::new().restore(bad, &ram).is_err());
         Ok(())
     }
 }

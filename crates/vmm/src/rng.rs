@@ -2,12 +2,14 @@
 use crate::{
     ioapic::InterruptSink,
     machine::Ram,
+    state::saved,
     virtio::{
         DRIVER_OK, DeviceSpec, FAILED, FEATURES_OK, NEEDS_RESET, PciCore, PciStep, Ring,
         VIRTIO_F_VERSION_1, VIRTIO_RING_F_INDIRECT_DESC,
     },
 };
 use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
 };
@@ -49,6 +51,24 @@ struct Transport {
     selected: u16,
     queue: Ring,
     fill: FillFn,
+}
+
+saved! {
+    struct Fields of Transport {
+        feature_select: u32,
+        driver_select: u32,
+        features: u64,
+        status: u8,
+        isr: u8,
+        selected: u16,
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SavedRng {
+    pci: PciCore,
+    fields: Fields,
+    queue: Ring,
 }
 
 impl Transport {
@@ -229,6 +249,20 @@ impl Rng {
             pci,
             state: Transport::new(fill),
         }
+    }
+
+    pub fn save(&self) -> SavedRng {
+        SavedRng {
+            pci: self.pci.clone(),
+            fields: self.state.save_fields(),
+            queue: self.state.queue,
+        }
+    }
+
+    pub fn restore(&mut self, saved: SavedRng, ram: &Ram) -> Result<()> {
+        self.pci.restore(saved.pci)?;
+        self.state.load_fields(saved.fields);
+        self.state.queue.restore(saved.queue, ram)
     }
 
     pub fn intx_asserted(&self) -> bool {
@@ -419,6 +453,50 @@ mod tests {
         dev.io(&ram, NOTIFY, 2, Some(0), &sink);
         assert_ne!(dev.io(&ram, 20, 1, None, &sink) as u8 & NEEDS_RESET, 0);
         assert_eq!(dev.io(&ram, ISR, 1, None, &sink), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn requests_continue_after_a_restore() -> Result<()> {
+        let ram = Ram::new(8 << 20)?;
+        let sink = TestSink::new();
+        let new = || {
+            Rng::with_filler(Box::new(|buf| {
+                buf.fill(0x5a);
+                Ok(())
+            }))
+        };
+        let mut dev = new();
+        for (off, w, v) in [
+            (20, 1, 3),
+            (8, 4, 1),
+            (12, 4, 1),
+            (20, 1, 11),
+            (24, 2, 8),
+            (32, 4, 0x1000),
+            (40, 4, 0x2000),
+            (48, 4, 0x3000),
+            (28, 2, 1),
+            (20, 1, 15),
+        ] {
+            dev.io(&ram, off, w, Some(v), &sink);
+        }
+        ram.put(0x1000, &0x4000u64.to_le_bytes())?;
+        ram.put(0x1008, &16u32.to_le_bytes())?;
+        ram.put(0x100c, &2u16.to_le_bytes())?;
+        for index in 1..=3 {
+            ram.put(0x4000, &[0; 16])?;
+            ram.store_index(0x2002, index)?;
+            dev.io(&ram, NOTIFY, 2, Some(0), &sink);
+            assert_eq!(ram.read::<16>(0x4000)?, [0x5a; 16]);
+            assert_eq!(ram.load_index(0x3002)?, index);
+            let saved = dev.save();
+            dev = new();
+            dev.restore(crate::state::reload(saved), &ram)?;
+            // The guest has not acknowledged the interrupt yet.
+            assert!(dev.intx_asserted());
+            assert_eq!(dev.io(&ram, ISR, 1, None, &sink), 1);
+        }
         Ok(())
     }
 }

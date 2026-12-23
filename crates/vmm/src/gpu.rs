@@ -6,10 +6,12 @@ use crate::{
     ioapic::InterruptSink,
     machine::Ram,
     pci::extract,
+    state::saved,
     virtio::{DeviceSpec, NO_VECTOR, PciCore, PciStep},
 };
 use anyhow::{Result, ensure};
 use bluevm_core::Resolution;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const SLOT: u8 = 7;
@@ -79,7 +81,7 @@ const MAX_SCANOUTS: usize = 16;
 const DISPLAY_INFO_LEN: usize = HDR_LEN + MAX_SCANOUTS * 24;
 const EDID_RESP_LEN: usize = HDR_LEN + 8 + 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum PixelFormat {
     B8G8R8A8,
     B8G8R8X8,
@@ -131,7 +133,7 @@ impl PixelFormat {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Rect {
     x: u32,
     y: u32,
@@ -160,6 +162,7 @@ impl Rect {
     }
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct BackingSeg {
     offset: u64,
     addr: u64,
@@ -175,13 +178,13 @@ struct Resource {
     backing_len: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Scanout {
     resource_id: u32,
     rect: Rect,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct CursorState {
     visible: bool,
     x: i32,
@@ -190,6 +193,8 @@ struct CursorState {
     width: u32,
     height: u32,
     generation: u64,
+    // Saved as a blob.
+    #[serde(skip)]
     rgba: Vec<u8>,
     dirty: bool,
     shape_dirty: bool,
@@ -365,7 +370,7 @@ fn resp_header(resp_type: u32, req_flags: u32, req_fence_id: u64) -> [u8; HDR_LE
     hdr
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Ring {
     max_size: u16,
     size: u16,
@@ -537,7 +542,49 @@ struct Transport {
     cursor: CursorState,
 }
 
+saved! {
+    struct Fields of Transport {
+        feature_select: u32,
+        driver_select: u32,
+        features: u64,
+        status: u8,
+        isr: u8,
+        selected: u16,
+        config_generation: u8,
+        events_read: u32,
+        queues: [Ring; NUM_QUEUES],
+        preferred: (u32, u32),
+        scanout: Option<Scanout>,
+        activated: bool,
+        last_frame_size: (u32, u32),
+        cursor: CursorState,
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedResource {
+    id: u32,
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+    backing: Vec<BackingSeg>,
+}
+
+/// Pixels travel separately, in the order that `Gpu::blobs` returns them.
+#[derive(Serialize, Deserialize)]
+pub struct SavedGpu {
+    pci: PciCore,
+    fields: Fields,
+    resources: Vec<SavedResource>,
+}
+
 impl Transport {
+    fn sorted(&self) -> Vec<(&u32, &Resource)> {
+        let mut resources: Vec<_> = self.resources.iter().collect();
+        resources.sort_unstable_by_key(|(id, _)| **id);
+        resources
+    }
+
     fn new(initial: Resolution) -> Self {
         let (w, h) = initial.dimensions();
         Self {
@@ -1132,6 +1179,84 @@ impl Gpu {
         }
     }
 
+    pub fn save(&self) -> SavedGpu {
+        SavedGpu {
+            pci: self.pci.clone(),
+            fields: self.state.save_fields(),
+            resources: self
+                .state
+                .sorted()
+                .into_iter()
+                .map(|(&id, r)| SavedResource {
+                    id,
+                    format: r.format,
+                    width: r.width,
+                    height: r.height,
+                    backing: r.backing.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// The pixels of every resource, then those of the cursor.
+    pub fn blobs(&self) -> Vec<&[u8]> {
+        let resources = self.state.sorted();
+        resources
+            .into_iter()
+            .map(|(_, r)| r.pixels.as_slice())
+            .chain([self.state.cursor.rgba.as_slice()])
+            .collect()
+    }
+
+    pub fn restore(&mut self, mut saved: SavedGpu, blobs: Vec<Vec<u8>>, ram: &Ram) -> Result<()> {
+        ensure!(
+            blobs.len() == saved.resources.len() + 1,
+            "saved GPU resource mismatch"
+        );
+        for q in saved.fields.queues.iter_mut().filter(|q| q.enabled) {
+            q.enable(ram)?;
+        }
+        self.pci.restore(saved.pci)?;
+        let state = &mut self.state;
+        state.load_fields(saved.fields);
+        let mut blobs = blobs.into_iter();
+        for (r, pixels) in saved.resources.into_iter().zip(&mut blobs) {
+            ensure!(
+                pixels.len() == r.width as usize * r.height as usize * 4,
+                "saved GPU resource mismatch"
+            );
+            for seg in &r.backing {
+                ram.check_range(seg.addr, seg.len)?;
+            }
+            state.total_bytes += pixels.len();
+            let resource = Resource {
+                format: r.format,
+                width: r.width,
+                height: r.height,
+                pixels,
+                backing_len: r.backing.last().map_or(0, |s| s.offset + s.len as u64),
+                backing: r.backing,
+            };
+            state.resources.insert(r.id, resource);
+        }
+        if let Some(scanout) = state.scanout {
+            ensure!(
+                state
+                    .resources
+                    .get(&scanout.resource_id)
+                    .is_some_and(|r| scanout.rect.fits_in(r.width, r.height)),
+                "saved GPU scanout mismatch"
+            );
+        }
+        // The console is new and has not seen anything yet.
+        state.cursor.rgba = blobs.next().unwrap_or_default();
+        state.cursor.dirty = true;
+        state.cursor.shape_dirty = state.cursor.visible;
+        state.dirty = true;
+        state.size_changed = true;
+        Ok(())
+    }
+
     pub fn activated(&self) -> bool {
         self.state.activated
     }
@@ -1659,5 +1784,77 @@ mod tests {
         send_cmd(&mut gpu, &ram, CURSORQ, &hide, 0);
         let c = gpu.take_cursor().unwrap();
         assert!(!c.visible && c.shape.is_none());
+    }
+
+    #[test]
+    fn picture_and_cursor_survive_a_restore() -> Result<()> {
+        let ram = Ram::new(8 << 20)?;
+        let command = |kind, values: &[u32]| {
+            let mut req = cmd_hdr(kind, 0, 0);
+            for v in values {
+                req.extend_from_slice(&v.to_le_bytes());
+            }
+            req
+        };
+        let mut gpu = setup_gpu(&ram, OFFERED);
+        let pixels: [u8; 16] = std::array::from_fn(|i| i as u8 | 128);
+        ram.put(PIX_BUF, &pixels)?;
+        let address = PIX_BUF as u32;
+        // Resource 1 is the screen (2x2), resource 7 the cursor (2x1).
+        for req in [
+            command(CMD_RESOURCE_CREATE_2D, &[1, 2, 2, 2]),
+            command(CMD_RESOURCE_ATTACH_BACKING, &[1, 1, address, 0, 16, 0]),
+            command(CMD_TRANSFER_TO_HOST_2D, &[0, 0, 2, 2, 0, 0, 1, 0]),
+            command(CMD_SET_SCANOUT, &[0, 0, 2, 2, 0, 1]),
+            command(CMD_RESOURCE_CREATE_2D, &[7, 1, 2, 1]),
+            command(CMD_RESOURCE_ATTACH_BACKING, &[7, 1, address, 0, 8, 0]),
+            command(CMD_TRANSFER_TO_HOST_2D, &[0, 0, 2, 1, 0, 0, 7, 0]),
+        ] {
+            let resp = send_cmd(&mut gpu, &ram, CONTROLQ, &req, HDR_LEN);
+            assert_eq!(u32_at(&resp, 0), RESP_OK_NODATA);
+        }
+        let show = command(CMD_UPDATE_CURSOR, &[0, 5, 6, 0, 7, 1, 0, 0]);
+        send_cmd(&mut gpu, &ram, CURSORQ, &show, 0);
+        let mut before = Vec::new();
+        assert_eq!(gpu.take_frame(&mut before), Some((2, 2)));
+        let shape = gpu.take_cursor().unwrap().shape.unwrap();
+        assert!(!gpu.is_dirty() && gpu.take_cursor().is_none());
+
+        let blobs = |gpu: &Gpu| gpu.blobs().into_iter().map(<[u8]>::to_vec).collect();
+        let restore = |saved: SavedGpu, blobs: Vec<Vec<u8>>| -> Result<Gpu> {
+            let mut gpu = Gpu::new(Resolution::Hd);
+            gpu.restore(crate::state::reload(saved), blobs, &ram)?;
+            Ok(gpu)
+        };
+        let mut new = restore(gpu.save(), blobs(&gpu))?;
+        // The new console gets everything without help from the guest.
+        assert!(new.activated() && new.is_dirty() && new.size_changed());
+        let mut after = Vec::new();
+        assert_eq!(new.take_frame(&mut after), Some((2, 2)));
+        assert_eq!(after, before);
+        let cursor = new.take_cursor().unwrap();
+        assert_eq!((cursor.visible, cursor.x, cursor.y), (true, 5, 6));
+        let copy = cursor.shape.unwrap();
+        assert_eq!((copy.width, copy.height), (shape.width, shape.height));
+        assert_eq!((copy.rgba, copy.generation), (shape.rgba, shape.generation));
+
+        // The guest draws on without attaching its memory again.
+        ram.put(PIX_BUF, &[9; 16])?;
+        for req in [
+            command(CMD_TRANSFER_TO_HOST_2D, &[0, 0, 2, 2, 0, 0, 1, 0]),
+            command(CMD_RESOURCE_FLUSH, &[0, 0, 2, 2, 1, 0]),
+        ] {
+            let resp = send_cmd(&mut new, &ram, CONTROLQ, &req, HDR_LEN);
+            assert_eq!(u32_at(&resp, 0), RESP_OK_NODATA);
+        }
+        assert_eq!(new.take_frame(&mut after), Some((2, 2)));
+        assert_eq!(after[..4], [9, 9, 9, 255]);
+
+        // Pixels that do not match the resources are refused.
+        assert!(restore(gpu.save(), Vec::new()).is_err());
+        let mut short: Vec<Vec<u8>> = blobs(&gpu);
+        short[0].pop();
+        assert!(restore(gpu.save(), short).is_err());
+        Ok(())
     }
 }

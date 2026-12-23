@@ -384,14 +384,23 @@ impl Console {
             return Task::none();
         }
         let boot = self.shared.boot.load(Ordering::Acquire);
-        if boot != self.boot || !self.shared.ready.load(Ordering::Acquire) {
-            let (rw, rh) = self.shared.resolution.dimensions();
+        let ready = self.shared.ready.load(Ordering::Acquire);
+        // A VM that is being suspended keeps its last picture.
+        if boot != self.boot || !(ready || self.shared.suspending.load(Ordering::Acquire)) {
+            // A resumed guest keeps the size that it had.
+            let size = self.shared.frame.lock().unwrap().as_ref().map_or_else(
+                || {
+                    let (w, h) = self.shared.resolution.dimensions();
+                    (w as u32, h as u32)
+                },
+                |frame| (frame.width, frame.height),
+            );
             self.release();
             self.host_key = false;
             self.frame = None;
             self.shown = None;
-            self.frame_size = (rw as u32, rh as u32);
-            self.last_requested = (rw as u32, rh as u32);
+            self.frame_size = size;
+            self.last_requested = size;
             self.pending_resize = None;
             self.cursor_handle = None;
             self.cursor_gen = 0;
@@ -435,7 +444,8 @@ impl Console {
                 ));
             }
         }
-        if self.auto_resize
+        if ready
+            && self.auto_resize
             && self.shared.display.gpu_ready.load(Ordering::Acquire)
             && let Some((w, h, since)) = self.pending_resize
             && since.elapsed() >= RESIZE_DEBOUNCE
@@ -737,6 +747,23 @@ impl Console {
         } else {
             mouse::Interaction::Idle
         });
+        let suspending =
+            self.shared.suspending.load(Ordering::Acquire).then(|| {
+                // Zero until the first part of the state is written.
+                let status = match self.shared.display.suspending.load(Ordering::Acquire) {
+                    0 => "Suspending…".to_owned(),
+                    n => format!("Suspending…  {}%", n - 1),
+                };
+                container(container(text(status).size(18)).padding([14, 24]).style(
+                    |theme: &Theme| container::Style {
+                        background: Some(theme.extended_palette().background.weak.color.into()),
+                        border: iced::border::rounded(8),
+                        ..Default::default()
+                    },
+                ))
+                .center(Fill)
+            });
+        let area = stack![area].push(suspending);
         let status = if self.focused {
             "Right Ctrl to release"
         } else if self.seamless {
@@ -853,18 +880,8 @@ mod tests {
             display_mode,
             resolution,
             audio,
-            muted: Arc::new(AtomicBool::new(false)),
             clipboard,
-            clipboard_paused: Arc::new(AtomicBool::new(false)),
-            display: DisplayState::default(),
-            boot: 0.into(),
-            frame: Mutex::new(None),
-            cursor: Mutex::new(CursorState::default()),
-            show: false.into(),
-            ready: true.into(),
-            done: false.into(),
-            restart: false.into(),
-            tx,
+            ..Shared::sample(tx)
         });
         let (mut ui, _) = Console::new(state);
         // Keep event tests independent of the host monitor's DPI.

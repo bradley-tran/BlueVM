@@ -1,19 +1,26 @@
 //! Modern virtio-console (`virtio-serial`) PCI device (`1af4:1043`) with
-//! `VIRTIO_CONSOLE_F_MULTIPORT`, MSI-X, and level INTx fallback. Exposes a
-//! single named port `com.redhat.spice.0` for the SPICE VDAgent clipboard protocol.
+//! `VIRTIO_CONSOLE_F_MULTIPORT`, MSI-X, and level INTx fallback. Port 0,
+//! `com.redhat.spice.0`, carries the SPICE VDAgent clipboard protocol and is only
+//! announced with a clipboard. Port 1 connects the QEMU guest agent.
 use crate::{
+    agent::{self, Agent},
     ioapic::InterruptSink,
     machine::Ram,
     pci::extract,
+    state::saved,
+    vdagent::SavedEngine,
     virtio::{DeviceSpec, NO_VECTOR, PciCore, PciStep},
 };
 use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc::{SyncSender, sync_channel},
     },
+    time::Duration,
 };
 
 pub const SLOT: u8 = 8;
@@ -31,20 +38,28 @@ const FAILED: u8 = 128;
 
 const MAX_QUEUE: u16 = 128;
 const MAX_INDIRECT: usize = 512;
-const NUM_QUEUES: usize = 4;
-const PORT0_RX: usize = 0;
-const PORT0_TX: usize = 1;
+const NUM_QUEUES: usize = 6;
 const CTRL_RX: usize = 2;
 const CTRL_TX: usize = 3;
+
+const NUM_PORTS: usize = 2;
+const CLIPBOARD: usize = 0;
+const AGENT: usize = 1;
+// The control queues sit between those of the first and the second port.
+const PORT_RX: [usize; NUM_PORTS] = [0, 4];
+const PORT_TX: [usize; NUM_PORTS] = [1, 5];
 
 const MAX_TX_CHAIN: usize = 1 << 20;
 const MAX_RX_CHAIN: usize = 1 << 20;
 const MAX_RX_BUFFER: usize = 20 << 20;
 
 const NOTIFY: usize = 56;
-const ISR: usize = 64;
-const DEVICE: usize = 68;
+const NOTIFY_LEN: usize = 2 * NUM_QUEUES;
+const ISR: usize = NOTIFY + NOTIFY_LEN;
+const DEVICE: usize = ISR + 4;
 const DEVICE_LEN: usize = 12;
+
+const SAVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const CTRL_DEVICE_READY: u16 = 0;
 const CTRL_PORT_ADD: u16 = 1;
@@ -58,6 +73,9 @@ pub(crate) enum ClipboardCmd {
     GuestBytes(Vec<u8>),
     SyncActive(bool),
     Reset,
+    /// Answered after every earlier command.
+    Save(SyncSender<SavedEngine>),
+    Restore(Box<SavedEngine>),
 }
 
 pub(crate) enum ClipboardDone {
@@ -97,7 +115,7 @@ fn encode_ctrl(id: u32, event: u16, value: u16, extra: &[u8]) -> Vec<u8> {
     out
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Ring {
     size: u16,
     enabled: bool,
@@ -247,6 +265,12 @@ impl Ring {
     }
 }
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Port {
+    open: bool,
+    to_guest: VecDeque<u8>,
+}
+
 struct Transport {
     feature_select: u32,
     driver_select: u32,
@@ -255,17 +279,40 @@ struct Transport {
     isr: u8,
     selected: u16,
     queues: [Ring; NUM_QUEUES],
-    guest_open: bool,
+    ports: [Port; NUM_PORTS],
     ready: bool,
     ctrl_to_guest: VecDeque<Vec<u8>>,
-    rx_to_guest: VecDeque<u8>,
     paused: Arc<AtomicBool>,
     last_sync_active: Option<bool>,
-    backend: Box<dyn ClipboardBackend>,
+    backend: Option<Box<dyn ClipboardBackend>>,
+    agent: Agent,
+}
+
+saved! {
+    struct Fields of Transport {
+        feature_select: u32,
+        driver_select: u32,
+        features: u64,
+        status: u8,
+        isr: u8,
+        selected: u16,
+        queues: [Ring; NUM_QUEUES],
+        ports: [Port; NUM_PORTS],
+        ready: bool,
+        ctrl_to_guest: VecDeque<Vec<u8>>,
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SavedSerial {
+    pci: PciCore,
+    fields: Fields,
+    /// Missing if the clipboard did not respond in time.
+    clipboard: Option<SavedEngine>,
 }
 
 impl Transport {
-    fn new(backend: Box<dyn ClipboardBackend>, paused: Arc<AtomicBool>) -> Self {
+    fn new(backend: Option<Box<dyn ClipboardBackend>>, paused: Arc<AtomicBool>) -> Self {
         Self {
             feature_select: 0,
             driver_select: 0,
@@ -274,18 +321,48 @@ impl Transport {
             isr: 0,
             selected: 0,
             queues: [Ring::default(); NUM_QUEUES],
-            guest_open: false,
+            ports: Default::default(),
             ready: false,
             ctrl_to_guest: VecDeque::new(),
-            rx_to_guest: VecDeque::new(),
             paused,
             last_sync_active: None,
             backend,
+            agent: Agent::default(),
+        }
+    }
+
+    fn send(&mut self, cmd: ClipboardCmd) {
+        if let Some(backend) = &mut self.backend {
+            backend.send(cmd);
+        }
+    }
+
+    fn port_name(&self, port: usize) -> Option<&'static [u8]> {
+        match port {
+            CLIPBOARD if self.backend.is_some() => Some(PORT_NAME_BYTES),
+            AGENT => Some(agent::PORT_NAME),
+            _ => None,
+        }
+    }
+
+    fn set_open(&mut self, port: usize, open: bool) {
+        if self.ports[port].open == open {
+            return;
+        }
+        self.ports[port].open = open;
+        self.ports[port].to_guest.clear();
+        match port {
+            AGENT => self.agent.reconnect(),
+            _ if open => self.send(ClipboardCmd::GuestConnected),
+            _ => {
+                self.ready = false;
+                self.send(ClipboardCmd::GuestDisconnected);
+            }
         }
     }
 
     fn reset(&mut self) {
-        self.backend.send(ClipboardCmd::Reset);
+        self.send(ClipboardCmd::Reset);
         self.feature_select = 0;
         self.driver_select = 0;
         self.features = 0;
@@ -293,11 +370,11 @@ impl Transport {
         self.isr = 0;
         self.selected = 0;
         self.queues = [Ring::default(); NUM_QUEUES];
-        self.guest_open = false;
+        self.ports = Default::default();
         self.ready = false;
         self.ctrl_to_guest.clear();
-        self.rx_to_guest.clear();
         self.last_sync_active = None;
+        self.agent = Agent::default();
     }
 
     fn driver_ok(&self) -> bool {
@@ -306,7 +383,7 @@ impl Transport {
 
     fn device_config(&self) -> [u8; DEVICE_LEN] {
         let mut cfg = [0u8; DEVICE_LEN];
-        cfg[4..8].copy_from_slice(&1u32.to_le_bytes()); // max_nr_ports = 1
+        cfg[4..8].copy_from_slice(&(NUM_PORTS as u32).to_le_bytes()); // max_nr_ports
         cfg
     }
 
@@ -314,7 +391,7 @@ impl Transport {
         let active = console_visible && !self.paused.load(Ordering::Acquire);
         if self.last_sync_active != Some(active) {
             self.last_sync_active = Some(active);
-            self.backend.send(ClipboardCmd::SyncActive(active));
+            self.send(ClipboardCmd::SyncActive(active));
         }
     }
 
@@ -343,32 +420,24 @@ impl Transport {
                 let value = u16::from_le_bytes(chain.read[6..8].try_into().unwrap());
                 match event {
                     CTRL_DEVICE_READY if value != 0 => {
-                        self.ctrl_to_guest
-                            .push_back(encode_ctrl(0, CTRL_PORT_ADD, 0, &[]));
-                    }
-                    CTRL_PORT_READY if id == 0 && value != 0 => {
-                        self.ctrl_to_guest.push_back(encode_ctrl(
-                            0,
-                            CTRL_PORT_NAME,
-                            1,
-                            PORT_NAME_BYTES,
-                        ));
-                        self.ctrl_to_guest
-                            .push_back(encode_ctrl(0, CTRL_PORT_OPEN, 1, &[]));
-                    }
-                    CTRL_PORT_OPEN if id == 0 => {
-                        if value != 0 {
-                            if !self.guest_open {
-                                self.guest_open = true;
-                                self.rx_to_guest.clear();
-                                self.backend.send(ClipboardCmd::GuestConnected);
+                        for port in 0..NUM_PORTS {
+                            if self.port_name(port).is_some() {
+                                let msg = encode_ctrl(port as u32, CTRL_PORT_ADD, 0, &[]);
+                                self.ctrl_to_guest.push_back(msg);
                             }
-                        } else if self.guest_open {
-                            self.guest_open = false;
-                            self.ready = false;
-                            self.rx_to_guest.clear();
-                            self.backend.send(ClipboardCmd::GuestDisconnected);
                         }
+                    }
+                    CTRL_PORT_READY if value != 0 => {
+                        if let Some(name) = self.port_name(id as usize) {
+                            self.ctrl_to_guest
+                                .push_back(encode_ctrl(id, CTRL_PORT_NAME, 1, name));
+                            // An agent would poll a port without a host side.
+                            self.ctrl_to_guest
+                                .push_back(encode_ctrl(id, CTRL_PORT_OPEN, 1, &[]));
+                        }
+                    }
+                    CTRL_PORT_OPEN if self.port_name(id as usize).is_some() => {
+                        self.set_open(id as usize, value != 0);
                     }
                     _ => (),
                 }
@@ -419,55 +488,64 @@ impl Transport {
         Ok(())
     }
 
-    fn handle_port0_tx(
+    fn handle_port_tx(
         &mut self,
         pci: &mut PciCore,
         ram: &Ram,
+        port: usize,
         sink: &dyn InterruptSink,
     ) -> Result<()> {
-        let mut q = self.queues[PORT0_TX];
+        let queue = PORT_TX[port];
+        let mut q = self.queues[queue];
         if !q.enabled {
             return Ok(());
         }
         let allow_indirect = self.features & INDIRECT_DESC != 0;
         let avail_idx = ram.load_index(q.avail + 2)?;
         let pending = avail_idx.wrapping_sub(q.last);
-        ensure!(pending <= q.size, "virtio-console port0_tx overflow");
+        ensure!(pending <= q.size, "virtio-console port_tx overflow");
         let mut changed = false;
         for _ in 0..pending {
             let slot = u64::from(q.last) % u64::from(q.size);
             let head = u16::from_le_bytes(ram.read(q.avail + 4 + 2 * slot)?);
             let chain = q.chain(ram, head, allow_indirect, MAX_TX_CHAIN, 0)?;
-            if self.guest_open && !chain.read.is_empty() {
-                self.backend.send(ClipboardCmd::GuestBytes(chain.read));
+            if self.ports[port].open && !chain.read.is_empty() {
+                if port == AGENT {
+                    let next = self.agent.receive(&chain.read);
+                    self.ports[port].to_guest.extend(next.unwrap_or_default());
+                } else {
+                    self.send(ClipboardCmd::GuestBytes(chain.read));
+                }
             }
             q.complete(ram, head, 0)?;
             changed = true;
         }
-        self.queues[PORT0_TX] = q;
-        if changed && self.queues[PORT0_TX].publish(ram)? {
-            pci.signal_queue(PORT0_TX, &mut self.isr, sink);
+        self.queues[queue] = q;
+        if changed && self.queues[queue].publish(ram)? {
+            pci.signal_queue(queue, &mut self.isr, sink);
         }
         Ok(())
     }
 
-    fn flush_port0_rx(
+    fn flush_port_rx(
         &mut self,
         pci: &mut PciCore,
         ram: &Ram,
+        port: usize,
         sink: &dyn InterruptSink,
     ) -> Result<()> {
-        let mut q = self.queues[PORT0_RX];
-        if !q.enabled || self.rx_to_guest.is_empty() {
+        let queue = PORT_RX[port];
+        let mut q = self.queues[queue];
+        if !q.enabled || self.ports[port].to_guest.is_empty() {
             return Ok(());
         }
         let allow_indirect = self.features & INDIRECT_DESC != 0;
         let avail_idx = ram.load_index(q.avail + 2)?;
         let pending = avail_idx.wrapping_sub(q.last);
-        ensure!(pending <= q.size, "virtio-console port0_rx overflow");
+        ensure!(pending <= q.size, "virtio-console port_rx overflow");
         let mut changed = false;
         for _ in 0..pending {
-            if self.rx_to_guest.is_empty() {
+            if self.ports[port].to_guest.is_empty() {
                 break;
             }
             let slot = u64::from(q.last) % u64::from(q.size);
@@ -475,22 +553,37 @@ impl Transport {
             let chain = q.chain(ram, head, allow_indirect, 0, MAX_RX_CHAIN)?;
             let mut written = 0usize;
             for &(addr, len) in &chain.write {
-                if self.rx_to_guest.is_empty() {
+                if self.ports[port].to_guest.is_empty() {
                     break;
                 }
-                let take = len.min(self.rx_to_guest.len());
-                let buf: Vec<u8> = self.rx_to_guest.drain(..take).collect();
+                let take = len.min(self.ports[port].to_guest.len());
+                let buf: Vec<u8> = self.ports[port].to_guest.drain(..take).collect();
                 ram.put(addr, &buf)?;
                 written += take;
             }
             q.complete(ram, head, written as u32)?;
             changed = true;
         }
-        self.queues[PORT0_RX] = q;
-        if changed && self.queues[PORT0_RX].publish(ram)? {
-            pci.signal_queue(PORT0_RX, &mut self.isr, sink);
+        self.queues[queue] = q;
+        if changed && self.queues[queue].publish(ram)? {
+            pci.signal_queue(queue, &mut self.isr, sink);
         }
         Ok(())
+    }
+
+    fn receive(&mut self) {
+        while let Some(done) = self.backend.as_mut().and_then(|b| b.try_recv()) {
+            let port = &mut self.ports[CLIPBOARD];
+            match done {
+                ClipboardDone::Ready(r) => self.ready = r && port.open,
+                ClipboardDone::HostBytes(bytes) => {
+                    if port.open && port.to_guest.len().saturating_add(bytes.len()) <= MAX_RX_BUFFER
+                    {
+                        port.to_guest.extend(bytes);
+                    }
+                }
+            }
+        }
     }
 
     fn poll_backend(
@@ -499,23 +592,20 @@ impl Transport {
         ram: &Ram,
         sink: &dyn InterruptSink,
     ) -> Result<()> {
-        while let Some(done) = self.backend.try_recv() {
-            match done {
-                ClipboardDone::Ready(r) => self.ready = r && self.guest_open,
-                ClipboardDone::HostBytes(bytes) => {
-                    if self.guest_open
-                        && self.rx_to_guest.len().saturating_add(bytes.len()) <= MAX_RX_BUFFER
-                    {
-                        self.rx_to_guest.extend(bytes);
-                    }
-                }
-            }
-        }
+        self.receive();
         if !self.driver_ok() {
             return Ok(());
         }
+        if self.ports[AGENT].open
+            && let Some(command) = self.agent.poll()
+        {
+            self.ports[AGENT].to_guest.extend(command);
+        }
         self.flush_ctrl_rx(pci, ram, sink)?;
-        self.flush_port0_rx(pci, ram, sink)
+        for port in 0..NUM_PORTS {
+            self.flush_port_rx(pci, ram, port, sink)?;
+        }
+        Ok(())
     }
 
     fn process(
@@ -529,11 +619,18 @@ impl Transport {
             return Ok(());
         }
         match index {
-            PORT0_RX => self.flush_port0_rx(pci, ram, sink),
-            PORT0_TX => self.handle_port0_tx(pci, ram, sink),
             CTRL_RX => self.flush_ctrl_rx(pci, ram, sink),
             CTRL_TX => self.handle_ctrl_tx(pci, ram, sink),
-            _ => Ok(()),
+            _ => {
+                let port = index / PORT_RX[AGENT];
+                if index == PORT_RX[port] {
+                    self.flush_port_rx(pci, ram, port, sink)
+                } else {
+                    self.handle_port_tx(pci, ram, port, sink)?;
+                    // The guest agent may need its next command now.
+                    self.flush_port_rx(pci, ram, port, sink)
+                }
+            }
         }
     }
 
@@ -642,7 +739,7 @@ pub struct Serial {
 }
 
 impl Serial {
-    pub(crate) fn new(backend: Box<dyn ClipboardBackend>, paused: Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(backend: Option<Box<dyn ClipboardBackend>>, paused: Arc<AtomicBool>) -> Self {
         let pci = PciCore::new(DeviceSpec {
             slot: SLOT,
             device_id: 0x1043,
@@ -650,7 +747,7 @@ impl Serial {
             class: 0x07,
             subclass: 0x80,
             notify_off: NOTIFY,
-            notify_len: 8,
+            notify_len: NOTIFY_LEN as u8,
             isr_off: ISR,
             device_off: DEVICE,
             device_len: DEVICE_LEN as u8,
@@ -661,6 +758,43 @@ impl Serial {
             pci,
             state: Transport::new(backend, paused),
         }
+    }
+
+    /// Ask the guest agent to set the clock, now or once it connects.
+    pub fn correct_clock(&mut self) {
+        self.state.agent.correct_clock();
+    }
+
+    pub fn save(&mut self) -> SavedSerial {
+        let clipboard = self.state.backend.as_mut().and_then(|backend| {
+            let (tx, rx) = sync_channel(1);
+            backend.send(ClipboardCmd::Save(tx));
+            rx.recv_timeout(SAVE_TIMEOUT)
+                .inspect_err(|error| tracing::warn!(%error, "could not save the clipboard state"))
+                .ok()
+        });
+        // Collect what the engine sent before it was saved.
+        self.state.receive();
+        SavedSerial {
+            pci: self.pci.clone(),
+            fields: self.state.save_fields(),
+            clipboard,
+        }
+    }
+
+    pub fn restore(&mut self, mut saved: SavedSerial, ram: &Ram) -> Result<()> {
+        for q in saved.fields.queues.iter_mut().filter(|q| q.enabled) {
+            q.enable(ram)?;
+        }
+        self.pci.restore(saved.pci)?;
+        self.state.load_fields(saved.fields);
+        if let Some(engine) = saved.clipboard {
+            self.state.send(ClipboardCmd::Restore(Box::new(engine)));
+        } else if self.state.ports[CLIPBOARD].open {
+            self.state.ready = false;
+            self.state.send(ClipboardCmd::GuestConnected);
+        }
+        Ok(())
     }
 
     pub fn ready(&self) -> bool {
@@ -709,7 +843,9 @@ impl Serial {
             tracing::warn!(%error, "disabling invalid virtio-console queue");
             self.state.status |= NEEDS_RESET;
             self.state.ctrl_to_guest.clear();
-            self.state.rx_to_guest.clear();
+            for port in &mut self.state.ports {
+                port.to_guest.clear();
+            }
             self.pci.signal_config(&mut self.state.isr, sink);
             0
         })
@@ -808,6 +944,10 @@ mod tests {
 
     impl ClipboardBackend for MockBackend {
         fn send(&mut self, cmd: ClipboardCmd) {
+            if let ClipboardCmd::Save(reply) = &cmd {
+                let engine = crate::vdagent::VdaEngine::new(Default::default());
+                reply.send(engine.save()).unwrap();
+            }
             self.0.lock().unwrap().cmds.push(cmd);
         }
         fn try_recv(&mut self) -> Option<ClipboardDone> {
@@ -821,20 +961,20 @@ mod tests {
         let sink = crate::ioapic::TestSink::new();
         let state = Arc::new(Mutex::new(MockState::default()));
         let paused = Arc::new(AtomicBool::new(false));
-        let mut dev = Serial::new(Box::new(MockBackend(state.clone())), paused.clone());
+        let mut dev = Serial::new(Some(Box::new(MockBackend(state.clone()))), paused.clone());
 
         assert_eq!(dev.pci(&ram, 0, 4, None, &sink), 0x1043_1af4);
         assert_eq!(dev.pci(&ram, 10, 2, None, &sink), 0x0780);
         assert_eq!(dev.pci(&ram, 44, 4, None, &sink), 0x0003_1af4);
         assert_eq!(dev.pci(&ram, 16, 4, None, &sink), 0x1701);
         assert_eq!(dev.pci(&ram, 60, 1, None, &sink), 23); // GSI 16 + (8-1)
-        assert_eq!(dev.pci(&ram, 0x5c, 4, None, &sink), 8); // notify cap len = 8
-        assert_eq!(dev.io(&ram, DEVICE + 4, 4, None, &sink), 1); // max_nr_ports
+        assert_eq!(dev.pci(&ram, 0x5c, 4, None, &sink), 12); // notify cap len = 12
+        assert_eq!(dev.io(&ram, DEVICE + 4, 4, None, &sink), 2); // max_nr_ports
 
         configure(&mut dev, &ram);
 
-        // Post 3 CTRL_RX buffers.
-        for i in 0..3u16 {
+        // Post 6 CTRL_RX buffers.
+        for i in 0..6u16 {
             put_desc(
                 &ram,
                 q_base(CTRL_RX),
@@ -855,11 +995,15 @@ mod tests {
         assert!(dev.intx_asserted());
         dev.io(&ram, ISR, 1, None, &sink);
 
-        // Verify PORT_ADD(0).
+        // Verify PORT_ADD(0) and PORT_ADD(1).
         assert_eq!(pop_used(&ram, CTRL_RX, 0), (0, 8));
         assert_eq!(
             ram.read::<8>(0x30000).unwrap(),
             encode_ctrl(0, CTRL_PORT_ADD, 0, &[])[..]
+        );
+        assert_eq!(
+            ram.read::<8>(0x30100).unwrap(),
+            encode_ctrl(1, CTRL_PORT_ADD, 0, &[])[..]
         );
 
         // Send PORT_READY(0, 1).
@@ -870,13 +1014,13 @@ mod tests {
         dev.io(&ram, NOTIFY, 2, Some(CTRL_TX as u32), &sink);
 
         // Verify PORT_NAME("com.redhat.spice.0") then PORT_OPEN(1).
-        let (_, name_len) = pop_used(&ram, CTRL_RX, 1);
+        let (_, name_len) = pop_used(&ram, CTRL_RX, 2);
         let mut name_buf = vec![0u8; name_len as usize];
-        ram.get(0x30100, &mut name_buf).unwrap();
+        ram.get(0x30200, &mut name_buf).unwrap();
         assert_eq!(&name_buf[8..], PORT_NAME_BYTES);
-        assert_eq!(pop_used(&ram, CTRL_RX, 2), (2, 8));
+        assert_eq!(pop_used(&ram, CTRL_RX, 3), (3, 8));
         assert_eq!(
-            ram.read::<8>(0x30200).unwrap(),
+            ram.read::<8>(0x30300).unwrap(),
             encode_ctrl(0, CTRL_PORT_OPEN, 1, &[])[..]
         );
 
@@ -891,7 +1035,7 @@ mod tests {
             Some(ClipboardCmd::GuestConnected)
         ));
 
-        // Stream 10 bytes across two 6-byte PORT0_RX buffers (testing refill).
+        // Stream 10 bytes across two 6-byte PORT_RX[0] buffers (testing refill).
         state
             .lock()
             .unwrap()
@@ -902,21 +1046,21 @@ mod tests {
             .unwrap()
             .done
             .push_back(ClipboardDone::HostBytes(b"0123456789".to_vec()));
-        put_desc(&ram, q_base(PORT0_RX), 0, 0x50000, 6, 2);
-        post_avail(&ram, PORT0_RX, 0);
+        put_desc(&ram, q_base(PORT_RX[0]), 0, 0x50000, 6, 2);
+        post_avail(&ram, PORT_RX[0], 0);
         dev.io(&ram, ISR, 1, None, &sink);
         dev.poll(&ram, &sink);
         assert!(dev.intx_asserted());
         assert!(dev.ready());
-        assert_eq!(pop_used(&ram, PORT0_RX, 0), (0, 6));
+        assert_eq!(pop_used(&ram, PORT_RX[0], 0), (0, 6));
         assert_eq!(&ram.read::<6>(0x50000).unwrap(), b"012345");
 
-        put_desc(&ram, q_base(PORT0_RX), 1, 0x50100, 6, 2);
-        post_avail(&ram, PORT0_RX, 1);
+        put_desc(&ram, q_base(PORT_RX[0]), 1, 0x50100, 6, 2);
+        post_avail(&ram, PORT_RX[0], 1);
         dev.io(&ram, ISR, 1, None, &sink);
-        dev.io(&ram, NOTIFY, 2, Some(PORT0_RX as u32), &sink);
+        dev.io(&ram, NOTIFY, 2, Some(PORT_RX[0] as u32), &sink);
         assert!(dev.intx_asserted());
-        assert_eq!(pop_used(&ram, PORT0_RX, 1), (1, 4));
+        assert_eq!(pop_used(&ram, PORT_RX[0], 1), (1, 4));
         assert_eq!(&ram.read::<4>(0x50100).unwrap(), b"6789");
 
         // sync_active transitions respect both console visibility and paused.
@@ -944,14 +1088,137 @@ mod tests {
             2
         );
 
-        // Guest sends PORT0_TX bytes.
+        // Guest sends PORT_TX[0] bytes.
         ram.put(0x60000, b"hello").unwrap();
-        put_desc(&ram, q_base(PORT0_TX), 0, 0x60000, 5, 0);
-        post_avail(&ram, PORT0_TX, 0);
-        dev.io(&ram, NOTIFY, 2, Some(PORT0_TX as u32), &sink);
+        put_desc(&ram, q_base(PORT_TX[0]), 0, 0x60000, 5, 0);
+        post_avail(&ram, PORT_TX[0], 0);
+        dev.io(&ram, NOTIFY, 2, Some(PORT_TX[0] as u32), &sink);
         assert!(matches!(
             state.lock().unwrap().cmds.last(),
             Some(ClipboardCmd::GuestBytes(b)) if b == b"hello"
+        ));
+    }
+
+    fn send_ctrl(dev: &mut Serial, ram: &Ram, i: u16, msg: &[u8]) {
+        let addr = 0x40000 + u64::from(i) * 256;
+        ram.put(addr, msg).unwrap();
+        put_desc(ram, q_base(CTRL_TX), i, addr, msg.len() as u32, 0);
+        post_avail(ram, CTRL_TX, i);
+        let sink = crate::ioapic::TestSink::new();
+        dev.io(ram, NOTIFY, 2, Some(CTRL_TX as u32), &sink);
+    }
+
+    fn text(ram: &Ram, queue: usize, i: u16, addr: u64) -> Vec<u8> {
+        let mut buf = vec![0; pop_used(ram, queue, i).1 as usize];
+        ram.get(addr, &mut buf).unwrap();
+        buf
+    }
+
+    #[test]
+    fn guest_agent_corrects_the_clock_after_a_restore() {
+        let ram = Ram::new(4 << 20).unwrap();
+        let sink = crate::ioapic::TestSink::new();
+        let mut dev = Serial::new(None, Default::default());
+        configure(&mut dev, &ram);
+        for i in 0..6u16 {
+            let addr = 0x30000 + u64::from(i) * 256;
+            put_desc(&ram, q_base(CTRL_RX), i, addr, 256, 2);
+            post_avail(&ram, CTRL_RX, i);
+        }
+        // Without a clipboard only the agent's port exists.
+        send_ctrl(
+            &mut dev,
+            &ram,
+            0,
+            &encode_ctrl(0, CTRL_DEVICE_READY, 1, &[]),
+        );
+        assert_eq!(
+            text(&ram, CTRL_RX, 0, 0x30000),
+            encode_ctrl(1, CTRL_PORT_ADD, 0, &[])
+        );
+        send_ctrl(&mut dev, &ram, 1, &encode_ctrl(0, CTRL_PORT_READY, 1, &[]));
+        send_ctrl(&mut dev, &ram, 2, &encode_ctrl(1, CTRL_PORT_READY, 1, &[]));
+        assert_eq!(
+            text(&ram, CTRL_RX, 1, 0x30100),
+            encode_ctrl(1, CTRL_PORT_NAME, 1, agent::PORT_NAME)
+        );
+        assert_eq!(
+            text(&ram, CTRL_RX, 2, 0x30200),
+            encode_ctrl(1, CTRL_PORT_OPEN, 1, &[])
+        );
+        send_ctrl(&mut dev, &ram, 3, &encode_ctrl(1, CTRL_PORT_OPEN, 1, &[]));
+        for i in 0..2u16 {
+            let addr = 0x50000 + u64::from(i) * 256;
+            put_desc(&ram, q_base(PORT_RX[AGENT]), i, addr, 256, 2);
+            post_avail(&ram, PORT_RX[AGENT], i);
+        }
+        // Nothing is sent unless the clock needs it.
+        dev.poll(&ram, &sink);
+        assert_eq!(ram.load_index(q_base(PORT_RX[AGENT]) + 0x2002).unwrap(), 0);
+
+        let saved = serde_json::to_vec(&dev.save()).unwrap();
+        let mut dev = Serial::new(None, Default::default());
+        dev.restore(serde_json::from_slice(&saved).unwrap(), &ram)
+            .unwrap();
+        dev.correct_clock();
+        dev.poll(&ram, &sink);
+        let sync = text(&ram, PORT_RX[AGENT], 0, 0x50000);
+        assert!(sync.starts_with(b"\xff{\"execute\":\"guest-sync-delimited\""));
+        let reply = b"\xff{\"return\": 1}\n";
+        ram.put(0x60000, reply).unwrap();
+        put_desc(
+            &ram,
+            q_base(PORT_TX[AGENT]),
+            0,
+            0x60000,
+            reply.len() as u32,
+            0,
+        );
+        post_avail(&ram, PORT_TX[AGENT], 0);
+        dev.io(&ram, NOTIFY, 2, Some(PORT_TX[AGENT] as u32), &sink);
+        let set = text(&ram, PORT_RX[AGENT], 1, 0x50100);
+        assert!(set.starts_with(b"{\"execute\":\"guest-set-time\""));
+    }
+
+    #[test]
+    fn clipboard_survives_a_restore() {
+        let ram = Ram::new(4 << 20).unwrap();
+        let sink = crate::ioapic::TestSink::new();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let backend = || Some(Box::new(MockBackend(state.clone())) as Box<dyn ClipboardBackend>);
+        let mut dev = Serial::new(backend(), Default::default());
+        configure(&mut dev, &ram);
+        send_ctrl(&mut dev, &ram, 0, &encode_ctrl(0, CTRL_PORT_OPEN, 1, &[]));
+        // One byte reaches the guest, the rest waits for buffers.
+        put_desc(&ram, q_base(PORT_RX[0]), 0, 0x50000, 1, 2);
+        post_avail(&ram, PORT_RX[0], 0);
+        state.lock().unwrap().done.extend([
+            ClipboardDone::Ready(true),
+            ClipboardDone::HostBytes(b"abc".to_vec()),
+        ]);
+        dev.poll(&ram, &sink);
+        // Output that is still in the channel must not get lost either.
+        let late = ClipboardDone::HostBytes(b"def".to_vec());
+        state.lock().unwrap().done.push_back(late);
+        let saved = serde_json::to_vec(&dev.save()).unwrap();
+        state.lock().unwrap().cmds.clear();
+
+        let mut dev = Serial::new(backend(), Default::default());
+        dev.restore(serde_json::from_slice(&saved).unwrap(), &ram)
+            .unwrap();
+        assert!(dev.ready());
+        assert!(matches!(
+            state.lock().unwrap().cmds[..],
+            [ClipboardCmd::Restore(_)]
+        ));
+        put_desc(&ram, q_base(PORT_RX[0]), 1, 0x50100, 16, 2);
+        post_avail(&ram, PORT_RX[0], 1);
+        dev.io(&ram, NOTIFY, 2, Some(PORT_RX[0] as u32), &sink);
+        assert_eq!(text(&ram, PORT_RX[0], 1, 0x50100), b"bcdef");
+        dev.sync_active(true);
+        assert!(matches!(
+            state.lock().unwrap().cmds.last(),
+            Some(ClipboardCmd::SyncActive(true))
         ));
     }
 
@@ -961,7 +1228,7 @@ mod tests {
         let sink = crate::ioapic::TestSink::new();
         let state = Arc::new(Mutex::new(MockState::default()));
         let mut dev = Serial::new(
-            Box::new(MockBackend(state)),
+            Some(Box::new(MockBackend(state))),
             Arc::new(AtomicBool::new(false)),
         );
         dev.io(&ram, 22, 2, Some(0), &sink);

@@ -11,6 +11,7 @@ mod installer;
 pub mod iso;
 mod network;
 mod share;
+mod suspend;
 use anyhow::{Context, Result, bail, ensure};
 pub use installer::{
     Candidate, CustomIso, INSTALLERS, Installer, InstallerId, UNVERIFIED_WARNING, detect_iso,
@@ -26,6 +27,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+pub use suspend::{DISCARD_WARNING, Suspended};
 pub use uuid::Uuid;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
 pub const DISK: &str = "disk.raw";
@@ -245,6 +247,8 @@ pub enum InventoryError {
     Missing(String),
     #[error("a VM named {0} already exists")]
     Duplicate(String),
+    #[error("the VM is suspended. Resume it and shut it down, or discard its saved state first")]
+    Suspended,
     #[error("clone canceled")]
     CloneCanceled,
 }
@@ -277,6 +281,8 @@ pub struct Vm {
     pub network: Network,
     #[serde(default)]
     pub shares: Vec<SharedFolder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspended: Option<Suspended>,
 }
 pub fn validate_name(name: &str) -> Result<()> {
     ensure!(!name.is_empty(), "Enter a VM name.");
@@ -475,6 +481,7 @@ impl Library {
             storage: None,
             network,
             shares,
+            suspended: None,
         };
         vm.validate()?;
         self.insert(vm)
@@ -515,7 +522,7 @@ impl Library {
         mode: NetworkMode,
         forwards: Option<Vec<Forward>>,
     ) -> Result<Vm> {
-        let mut lease = self.acquire(id)?;
+        let mut lease = self.edit(id)?;
         lease.vm.network.mode = mode;
         if let Some(rules) = forwards {
             lease.vm.network.forwards = rules;
@@ -543,7 +550,7 @@ impl Library {
                 || clipboard.is_some(),
             "specify CPU count, memory, display, resolution, audio or clipboard"
         );
-        let mut lease = self.acquire(id)?;
+        let mut lease = self.edit(id)?;
         if let Some(n) = cpus {
             lease.vm.cpus = n;
         }
@@ -573,7 +580,7 @@ impl Library {
         network: Network,
         shares: Vec<SharedFolder>,
     ) -> Result<()> {
-        let mut lease = self.acquire(id)?;
+        let mut lease = self.edit(id)?;
         validate_shares(&shares)?;
         let shares = share::resolve_all(shares, &lease.dir)?;
         lease.vm.network = network;
@@ -596,7 +603,7 @@ impl Library {
         lease.save()
     }
     pub fn add_share(&self, id: Uuid, mut share: SharedFolder) -> Result<Vm> {
-        let mut lease = self.acquire(id)?;
+        let mut lease = self.edit(id)?;
         validate_share_name(&share.name)?;
         ensure!(
             lease.vm.shares.len() < MAX_SHARES,
@@ -627,7 +634,7 @@ impl Library {
             path.is_some() || read_only.is_some(),
             "specify --path, --read-only or --read-write"
         );
-        let mut lease = self.acquire(id)?;
+        let mut lease = self.edit(id)?;
         let index = lease
             .vm
             .shares
@@ -656,7 +663,7 @@ impl Library {
         Ok(lease.vm)
     }
     pub fn remove_share(&self, id: Uuid, name: &str) -> Result<Vm> {
-        let mut lease = self.acquire(id)?;
+        let mut lease = self.edit(id)?;
         let index = lease
             .vm
             .shares
@@ -679,6 +686,8 @@ impl Library {
             "vm.tmp",
             "run.lock",
             "runner.log",
+            suspend::STATE,
+            suspend::STATE_TEMP,
         ];
         lease.check_layers()?;
         let layers = lease.vm.layer_files();
@@ -727,11 +736,8 @@ mod tests {
         assert!(cpu_warning_for(2, 8).is_none());
         assert!(cpu_warning_for(8, 4).unwrap().contains("8 vCPUs"));
     }
-    #[test]
-    fn inventory_round_trip() -> Result<()> {
-        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
-        let lib = Library::at(root.clone())?;
-        let vm = Vm {
+    pub(crate) fn sample() -> Vm {
+        Vm {
             version: 1,
             id: Uuid::new_v4(),
             name: "Test".into(),
@@ -749,7 +755,14 @@ mod tests {
             storage: None,
             network: Network::default(),
             shares: Vec::new(),
-        };
+            suspended: None,
+        }
+    }
+    #[test]
+    fn inventory_round_trip() -> Result<()> {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let lib = Library::at(root.clone())?;
+        let vm = sample();
         let id = vm.id;
         vm.validate()?;
         let mut legacy = serde_json::to_value(&vm)?;
@@ -760,6 +773,7 @@ mod tests {
         assert_eq!(legacy["clipboard"], "bidirectional");
         assert_eq!(legacy["shares"], serde_json::json!([]));
         assert!(legacy.get("custom_iso").is_none());
+        assert!(legacy.get("suspended").is_none());
         // Only an image outside the catalog carries its own details.
         let mut custom = vm.clone();
         custom.installer_id = InstallerId::Other;
