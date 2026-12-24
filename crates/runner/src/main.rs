@@ -6,7 +6,7 @@ use bluevm_core::{
     AudioMode, ClipboardMode, Desktop, DisplayMode, ERROR, Library, Resolution, Uuid,
     control::{self, Action},
 };
-use bluevm_vmm::{CursorUpdate, DisplayState, Exit, Input, Reclaim};
+use bluevm_vmm::{CursorUpdate, DisplayState, Exit, Input, Reclaim, Rect};
 use bytes::Bytes;
 use std::{
     fs::{self, File},
@@ -17,6 +17,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::Notify;
 
 // Return the storage only when the preview and iced have both released it.
 // The VM thread never waits for the renderer, even when the console is closed.
@@ -32,14 +33,33 @@ impl Drop for Pixels {
     }
 }
 
+struct Pool(mpsc::SyncSender<Vec<u8>>, mpsc::Receiver<Vec<u8>>);
+impl Pool {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::sync_channel(3);
+        Self(tx, rx)
+    }
+
+    /// Swap a finished picture for free storage.
+    fn exchange(&self, frame: &mut Vec<u8>) -> Bytes {
+        let free = self.1.try_recv().unwrap_or_default();
+        Bytes::from_owner(Pixels(std::mem::replace(frame, free), self.0.clone()))
+    }
+}
+
 const PREVIEW_W: usize = 320;
 const PREVIEW_H: usize = 180;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct Frame {
     pub width: u32,
     pub height: u32,
     pub pixels: Bytes,
+    /// Goes up with every frame, also across restarts of the guest.
+    pub serial: u64,
+    /// The frames from this one on differ from `serial` only in `changed`.
+    pub since: u64,
+    pub changed: Rect,
 }
 
 #[derive(Clone, Default)]
@@ -94,7 +114,15 @@ struct Shared {
     display: DisplayState,
     boot: AtomicU64,
     frame: Mutex<Option<Frame>>,
+    /// The number of frames so far.
+    frames: AtomicU64,
+    /// The last frame that reached the console's graphics card.
+    drawn: Arc<AtomicU64>,
     cursor: Mutex<CursorState>,
+    /// Wakes the console for a new frame or pointer.
+    news: Notify,
+    /// The console has been told about news and has not looked yet.
+    told: AtomicBool,
     show: AtomicBool,
     ready: AtomicBool,
     /// Set from the request until the VM has stopped or has to continue.
@@ -119,6 +147,43 @@ impl Shared {
         if self.suspending.load(Ordering::SeqCst) {
             self.ready.store(false, Ordering::SeqCst);
         }
+    }
+
+    /// Show a frame in the console and the preview. `changed` is `None` if the
+    /// display adapter cannot tell which part is new.
+    fn publish(
+        &self,
+        (width, height): (u32, u32),
+        changed: Option<Rect>,
+        pixels: &mut Vec<u8>,
+        pool: &Pool,
+    ) {
+        let mut slot = self.frame.lock().unwrap();
+        let before = slot
+            .as_ref()
+            .filter(|f| (f.width, f.height) == (width, height));
+        if changed.is_none() && before.is_some_and(|f| f.pixels == *pixels) {
+            return;
+        }
+        let serial = self.frames.fetch_add(1, Ordering::Relaxed) + 1;
+        let (since, changed) = match (before, changed) {
+            (Some(f), Some(part)) if self.drawn.load(Ordering::Acquire) >= f.serial => {
+                (f.serial, part)
+            }
+            // The console has skipped the frame before, so it needs both parts.
+            (Some(f), Some(part)) => (f.since, f.changed.union(part)),
+            _ => (serial, Rect::full(width, height)),
+        };
+        *slot = Some(Frame {
+            width,
+            height,
+            pixels: pool.exchange(pixels),
+            serial,
+            since,
+            changed,
+        });
+        drop(slot);
+        self.news.notify_one();
     }
 
     fn handle(&self, action: Action) -> Result<Vec<u8>> {
@@ -190,7 +255,11 @@ fn run() -> Result<()> {
         },
         boot: 0.into(),
         frame: Mutex::new(None),
+        frames: 0.into(),
+        drawn: Default::default(),
         cursor: Mutex::new(CursorState::default()),
+        news: Notify::new(),
+        told: false.into(),
         show: false.into(),
         ready: false.into(),
         suspending: false.into(),
@@ -232,7 +301,7 @@ fn run() -> Result<()> {
             let shares = bluevm_vmm::ShareSession::new(&lease.vm)?;
             let clipboard =
                 bluevm_vmm::ClipboardSession::new(&lease.vm, worker.clipboard_paused.clone());
-            let (recycle, pool) = mpsc::sync_channel(3);
+            let pool = Pool::new();
             loop {
                 let mut started = false;
                 let exit = bluevm_vmm::run(
@@ -243,24 +312,8 @@ fn run() -> Result<()> {
                     &clipboard,
                     &rx,
                     &worker.display,
-                    |width, height, frame| {
-                        let mut slot = worker.frame.lock().unwrap();
-                        let unchanged = slot.as_ref().is_some_and(|prev| {
-                            prev.width == width
-                                && prev.height == height
-                                && prev.pixels.as_ref() == frame.as_slice()
-                        });
-                        if !unchanged {
-                            *slot = Some(Frame {
-                                width,
-                                height,
-                                pixels: Bytes::from_owner(Pixels(
-                                    std::mem::take(frame),
-                                    recycle.clone(),
-                                )),
-                            });
-                            *frame = pool.try_recv().unwrap_or_default();
-                        }
+                    |width, height, changed, frame| {
+                        worker.publish((width, height), changed, frame, &pool);
                     },
                     |update: CursorUpdate| {
                         let mut cur = worker.cursor.lock().unwrap();
@@ -273,6 +326,8 @@ fn run() -> Result<()> {
                             cur.height = shape.height;
                             cur.pixels = Some(Bytes::from(shape.rgba));
                         }
+                        drop(cur);
+                        worker.news.notify_one();
                     },
                     || {
                         if std::mem::replace(&mut started, true) {
@@ -352,6 +407,20 @@ fn main() -> std::process::ExitCode {
 mod tests {
     use super::*;
 
+    impl Frame {
+        /// A frame that has nothing in common with the ones before.
+        pub(crate) fn sample(serial: u64, width: u32, height: u32, pixels: Bytes) -> Self {
+            Self {
+                width,
+                height,
+                pixels,
+                serial,
+                since: serial,
+                changed: Rect::full(width, height),
+            }
+        }
+    }
+
     impl Shared {
         /// A running VM with a GPU, audio and a clipboard.
         pub(crate) fn sample(tx: mpsc::Sender<Input>) -> Self {
@@ -366,7 +435,11 @@ mod tests {
                 display: DisplayState::default(),
                 boot: 0.into(),
                 frame: Mutex::new(None),
+                frames: 0.into(),
+                drawn: Default::default(),
                 cursor: Mutex::new(CursorState::default()),
+                news: Notify::new(),
+                told: false.into(),
                 show: false.into(),
                 ready: true.into(),
                 suspending: false.into(),
@@ -375,6 +448,61 @@ mod tests {
                 tx,
             }
         }
+    }
+
+    #[test]
+    fn frames_know_what_the_console_still_needs() {
+        let part = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let shared = Shared::sample(mpsc::channel().0);
+        let pool = Pool::new();
+        let publish = |size: (u32, u32), changed, value: u8| {
+            let mut pixels = vec![value; (size.0 * size.1 * 4) as usize];
+            shared.publish(size, changed, &mut pixels, &pool);
+            let frame = shared.frame.lock().unwrap().clone().unwrap();
+            assert_eq!(frame.pixels[0], value);
+            (frame.serial, frame.since, frame.changed)
+        };
+        let drawn = |serial| shared.drawn.store(serial, Ordering::Release);
+        let (size, small) = ((20, 10), part(1, 2, 3, 4));
+        // Nothing to build on, whatever the guest says.
+        assert_eq!(publish(size, Some(small), 1), (1, 1, Rect::full(20, 10)));
+        drawn(1);
+        assert_eq!(publish(size, Some(small), 2), (2, 1, small));
+        // The console has not drawn frame 2, so frame 3 has to include it.
+        let other = part(10, 1, 2, 2);
+        assert_eq!(publish(size, Some(other), 3), (3, 1, part(1, 1, 11, 5)));
+        drawn(3);
+        assert_eq!(publish(size, Some(other), 4), (4, 3, other));
+        // Another size, and a restarted guest.
+        assert_eq!(publish((5, 5), Some(small), 5), (5, 5, Rect::full(5, 5)));
+        drawn(5);
+        *shared.frame.lock().unwrap() = None;
+        assert_eq!(publish((5, 5), Some(small), 6), (6, 6, Rect::full(5, 5)));
+
+        // Without help from the guest, only the same picture is left out.
+        drawn(6);
+        assert_eq!(publish((5, 5), None, 6), (6, 6, Rect::full(5, 5)));
+        assert_eq!(publish((5, 5), None, 7), (7, 7, Rect::full(5, 5)));
+    }
+
+    #[test]
+    fn storage_goes_around() {
+        let shared = Shared::sample(mpsc::channel().0);
+        let pool = Pool::new();
+        let mut pixels = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for value in 0..50 {
+            pixels.resize(400, 0);
+            pixels.fill(value);
+            seen.insert(pixels.as_ptr());
+            shared.publish((10, 10), None, &mut pixels, &pool);
+        }
+        assert!(seen.len() <= 4, "{} buffers", seen.len());
     }
 
     #[test]
@@ -432,11 +560,7 @@ mod tests {
             let sx = (cx * w as usize / dst_w).min(w as usize - 1) as u32;
             let sy = (cy * h as usize / dst_h).min(h as usize - 1) as u32;
             set(&mut data, sx, sy, 2);
-            let result = preview(&Frame {
-                width: w,
-                height: h,
-                pixels: Bytes::from(data),
-            });
+            let result = preview(&Frame::sample(1, w, h, data.into()));
             assert_eq!(result.len(), 320 * 180 * 4);
             assert_eq!(
                 result[((oy + cy) * PREVIEW_W + (ox + cx)) * 4],
@@ -455,11 +579,7 @@ mod tests {
             }
         }
         // Empty/malformed frame returns opaque black without panicking.
-        let empty = preview(&Frame {
-            width: 0,
-            height: 0,
-            pixels: Bytes::new(),
-        });
+        let empty = preview(&Frame::sample(1, 0, 0, Bytes::new()));
         assert_eq!(empty.len(), 320 * 180 * 4);
         assert_eq!(&empty[..4], &[0, 0, 0, 255]);
     }

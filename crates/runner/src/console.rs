@@ -1,4 +1,5 @@
 mod keys;
+mod picture;
 use super::*;
 use iced::{
     Element, Event, Fill, Length, Point, Rectangle, Size, Subscription, Task, Theme,
@@ -8,15 +9,21 @@ use iced::{
         layout, renderer,
         widget::Tree,
     },
+    futures::{SinkExt, Stream},
     keyboard::{
         self,
         key::{Code, Physical},
     },
     mouse,
-    widget::{button, column, container, image, mouse_area, row, space, stack, text},
+    widget::{button, column, container, image, mouse_area, row, shader, space, stack, text},
     window,
 };
-use std::{collections::HashSet, time::Instant};
+use picture::Picture;
+use std::{
+    collections::HashSet,
+    hash::{Hash, Hasher},
+    time::Instant,
+};
 use windows_sys::Win32::{
     Foundation::POINT,
     System::Threading::GetCurrentThreadId,
@@ -61,24 +68,16 @@ enum Msg {
     ToggleMute,
 }
 
-#[derive(Clone)]
-struct CursorOverlay {
+/// The guest's pointer, on top of its picture.
+struct Pointer {
     handle: image::Handle,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-}
-
-struct Screen {
-    frame: image::Handle,
-    width: u32,
-    height: u32,
+    position: (i32, i32),
+    size: (u32, u32),
+    frame_size: (u32, u32),
     scale_factor: f32,
-    cursor: Option<CursorOverlay>,
 }
 
-impl Widget<Msg, Theme, iced::Renderer> for Screen {
+impl Widget<Msg, Theme, iced::Renderer> for Pointer {
     fn size(&self) -> Size<Length> {
         Size::new(Fill, Fill)
     }
@@ -102,36 +101,77 @@ impl Widget<Msg, Theme, iced::Renderer> for Screen {
         _cursor: mouse::Cursor,
         _viewport: &Rectangle,
     ) {
-        if self.width == 0 || self.height == 0 {
-            return;
-        }
         let bounds = layout.bounds();
-        let shown = fit((self.width, self.height), bounds.size(), self.scale_factor);
-        let scale = shown.width / self.width as f32;
+        let shown = fit(self.frame_size, bounds.size(), self.scale_factor);
+        let scale = shown.width / self.frame_size.0 as f32;
         if scale <= 0. {
             return;
         }
-        let display_rect = shown + iced::Vector::new(bounds.x, bounds.y);
-        renderer.draw_image(Image::new(self.frame.clone()), display_rect, display_rect);
-        if let Some(c) = &self.cursor
-            && c.width > 0
-            && c.height > 0
-        {
-            let cursor_rect = Rectangle {
-                x: display_rect.x + c.x as f32 * scale,
-                y: display_rect.y + c.y as f32 * scale,
-                width: c.width as f32 * scale,
-                height: c.height as f32 * scale,
-            };
-            renderer.draw_image(Image::new(c.handle.clone()), cursor_rect, display_rect);
-        }
+        let picture = shown + iced::Vector::new(bounds.x, bounds.y);
+        let pointer = Rectangle {
+            x: picture.x + self.position.0 as f32 * scale,
+            y: picture.y + self.position.1 as f32 * scale,
+            width: self.size.0 as f32 * scale,
+            height: self.size.1 as f32 * scale,
+        };
+        renderer.draw_image(Image::new(self.handle.clone()), pointer, picture);
     }
 }
 
-impl<'a> From<Screen> for Element<'a, Msg> {
-    fn from(screen: Screen) -> Self {
-        Self::new(screen)
+/// Everything the console shows or acts on besides the picture and pointer.
+#[derive(PartialEq)]
+struct Flags([bool; 6], u64, u32);
+impl Flags {
+    fn read(shared: &Shared) -> Self {
+        let display = &shared.display;
+        Self(
+            [
+                &shared.done,
+                &shared.show,
+                &shared.ready,
+                &shared.suspending,
+                &display.tablet_ready,
+                &display.gpu_ready,
+            ]
+            .map(|flag| flag.load(Ordering::Acquire)),
+            shared.boot.load(Ordering::Acquire),
+            display.suspending.load(Ordering::Acquire),
+        )
     }
+}
+
+/// Lets iced recognize the subscription of this VM.
+struct Watched(Arc<Shared>);
+impl Hash for Watched {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
+/// A message whenever the VM has something new for the console. iced draws the
+/// window again after every message, so there are none without a reason.
+fn watch(watched: &Watched) -> impl Stream<Item = Msg> + use<> {
+    let shared = watched.0.clone();
+    iced::stream::channel(1, async move |mut console| {
+        let mut flags = None;
+        let mut look = tokio::time::interval(Duration::from_millis(50));
+        look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let news = tokio::select! {
+                () = shared.news.notified() => !shared.told.swap(true, Ordering::AcqRel),
+                _ = look.tick() => {
+                    let now = Some(Flags::read(&shared));
+                    let changed = flags != now;
+                    flags = now;
+                    // Without a window, iced can need more than one to exit.
+                    changed || shared.done.load(Ordering::Acquire)
+                }
+            };
+            if news && console.send(Msg::Tick).await.is_err() {
+                return;
+            }
+        }
+    })
 }
 
 /// DPI of the primary monitor, where the console opens.
@@ -257,8 +297,7 @@ fn position(
 struct Console {
     shared: Arc<Shared>,
     id: Option<window::Id>,
-    frame: Option<image::Handle>,
-    shown: Option<Bytes>,
+    frame: Option<Frame>,
     frame_size: (u32, u32),
     cursor_handle: Option<image::Handle>,
     cursor_gen: u64,
@@ -284,7 +323,6 @@ struct Console {
     anchor: Option<POINT>,
     pointer: Option<(u16, u16)>,
     last: (u16, u16),
-    motion: bool,
     scroll: f32,
 }
 impl Console {
@@ -296,7 +334,6 @@ impl Console {
             shared,
             id: None,
             frame: None,
-            shown: None,
             frame_size: initial_dims,
             cursor_handle: None,
             cursor_gen: 0,
@@ -321,7 +358,6 @@ impl Console {
             anchor: None,
             pointer: None,
             last: (0, 0),
-            motion: false,
             scroll: 0.,
         };
         let task = this.open();
@@ -374,14 +410,20 @@ impl Console {
             None
         };
     }
+    /// Whether something happens later without a message from the VM or iced.
+    fn waits(&self) -> bool {
+        self.anchor.is_some()
+            || self.edge.is_some()
+            || (self.pending_resize.is_some() && self.can_resize())
+    }
     fn subscription(&self) -> Subscription<Msg> {
         Subscription::batch([
-            iced::time::every(Duration::from_millis(if self.id.is_some() {
-                16
+            Subscription::run_with(Watched(self.shared.clone()), watch),
+            if self.waits() {
+                iced::time::every(Duration::from_millis(16)).map(|_| Msg::Tick)
             } else {
-                150
-            }))
-            .map(|_| Msg::Tick),
+                Subscription::none()
+            },
             iced::event::listen_with(|event, _, _| match event {
                 Event::Keyboard(_) | Event::Mouse(_) | Event::Window(_) => Some(Msg::Event(event)),
                 _ => None,
@@ -402,7 +444,6 @@ impl Console {
         self.send(Input::Key(scan as u8 | if down { 0 } else { 128 }));
     }
     fn tablet(&mut self, wheel: i16) {
-        self.motion = false;
         let (x, y) = self.last;
         self.send(Input::Tablet {
             x,
@@ -421,7 +462,6 @@ impl Console {
             }
         }
         self.scroll = 0.;
-        self.motion = false;
     }
     fn release(&mut self) {
         for k in std::mem::take(&mut self.keys) {
@@ -442,10 +482,19 @@ impl Console {
             self.release();
             tracing::debug!(seamless = tablet, "console pointer mode changed");
             self.seamless = tablet;
-            self.motion = tablet && self.pointer.is_some();
+            if tablet && self.pointer.is_some() {
+                self.tablet(0);
+            }
         }
     }
+    fn can_resize(&self) -> bool {
+        self.auto_resize
+            && self.shared.ready.load(Ordering::Acquire)
+            && self.shared.display.gpu_ready.load(Ordering::Acquire)
+    }
     fn tick(&mut self) -> Task<Msg> {
+        // Before looking, so that nothing new stays unnoticed.
+        self.shared.told.store(false, Ordering::Release);
         if self.shared.done.load(Ordering::Acquire) {
             // Wake winit's Win32 wait when the last window has already closed.
             // SAFETY: post a payload-free message to this UI thread.
@@ -473,7 +522,6 @@ impl Console {
             self.release();
             self.host_key = false;
             self.frame = None;
-            self.shown = None;
             self.frame_size = size;
             let dpi = self.shared.display.dpi.load(Ordering::Acquire);
             self.last_requested = (size.0, size.1, dpi);
@@ -487,20 +535,9 @@ impl Console {
         }
         self.sync_mode();
         let latest = self.shared.frame.lock().unwrap().clone();
-        if let Some(f) = latest
-            && (self.frame_size != (f.width, f.height)
-                || self
-                    .shown
-                    .as_ref()
-                    .is_none_or(|prev| prev.as_ptr() != f.pixels.as_ptr()))
-        {
+        if let Some(f) = latest {
             self.frame_size = (f.width, f.height);
-            self.frame = Some(image::Handle::from_rgba(
-                f.width,
-                f.height,
-                f.pixels.clone(),
-            ));
-            self.shown = Some(f.pixels);
+            self.frame = Some(f);
         }
         {
             let cur = self.shared.cursor.lock().unwrap();
@@ -520,9 +557,7 @@ impl Console {
                 ));
             }
         }
-        if ready
-            && self.auto_resize
-            && self.shared.display.gpu_ready.load(Ordering::Acquire)
+        if self.can_resize()
             && let Some((w, h, since)) = self.pending_resize
             && since.elapsed() >= RESIZE_DEBOUNCE
         {
@@ -545,9 +580,6 @@ impl Console {
             self.reveal = true;
             self.pointer = None;
             self.release_buttons();
-        }
-        if self.motion && self.seamless {
-            self.tablet(0)
         }
         if let (Some(a), Some(p)) = (self.anchor, Self::cursor())
             && (a.x != p.x || a.y != p.y)
@@ -589,7 +621,9 @@ impl Console {
         };
         if let Some(xy) = self.pointer {
             self.last = xy;
-            self.motion = self.seamless;
+            if self.seamless {
+                self.tablet(0);
+            }
         } else {
             self.release_buttons()
         }
@@ -719,7 +753,6 @@ impl Console {
                 self.fullscreen = false;
                 self.id = None;
                 self.frame = None;
-                self.shown = None;
                 self.shared.display.visible.store(false, Ordering::Release);
             }
             Msg::Event(Event::Window(window::Event::Unfocused)) => {
@@ -796,26 +829,27 @@ impl Console {
     }
     fn view(&self, _: window::Id) -> Element<'_, Msg> {
         let screen: Element<'_, Msg> = match &self.frame {
-            Some(f) => {
-                let cursor = if self.cursor_visible {
-                    self.cursor_handle.as_ref().map(|h| CursorOverlay {
-                        handle: h.clone(),
-                        x: self.cursor_pos.0,
-                        y: self.cursor_pos.1,
-                        width: self.cursor_size.0,
-                        height: self.cursor_size.1,
-                    })
-                } else {
-                    None
-                };
-                Screen {
-                    frame: f.clone(),
-                    width: self.frame_size.0,
-                    height: self.frame_size.1,
-                    scale_factor: self.scale_factor,
-                    cursor,
-                }
-                .into()
+            Some(frame) => {
+                let picture = shader(Picture {
+                    frame: frame.clone(),
+                    drawn: self.shared.drawn.clone(),
+                });
+                let pointer = self
+                    .cursor_handle
+                    .as_ref()
+                    .filter(|_| self.cursor_visible)
+                    .map(|handle| {
+                        Element::new(Pointer {
+                            handle: handle.clone(),
+                            position: self.cursor_pos,
+                            size: self.cursor_size,
+                            frame_size: self.frame_size,
+                            scale_factor: self.scale_factor,
+                        })
+                    });
+                stack![picture.width(Fill).height(Fill)]
+                    .push(pointer)
+                    .into()
             }
             None => container(text("Waiting for the guest display…"))
                 .center(Fill)
@@ -946,6 +980,13 @@ impl Console {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::futures::StreamExt;
+
+    fn show_frame(shared: &Shared, width: u32, height: u32) {
+        let mut pixels = vec![255; (width * height * 4) as usize];
+        let changed = Some(Rect::full(width, height));
+        shared.publish((width, height), changed, &mut pixels, &Pool::new());
+    }
     fn console() -> (Console, mpsc::Receiver<Input>) {
         console_with(
             DisplayMode::Gpu,
@@ -978,6 +1019,75 @@ mod tests {
         ui.sync_mode();
         (ui, rx)
     }
+    #[test]
+    fn the_console_only_hears_about_news() {
+        let shared = Arc::new(Shared::sample(mpsc::channel().0));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut messages = std::pin::pin!(watch(&Watched(shared.clone())));
+            let mut told = async || {
+                let limit = Duration::from_millis(200);
+                tokio::time::timeout(limit, messages.next()).await.is_ok()
+            };
+            let looked = || shared.told.store(false, Ordering::Release);
+            // Once to begin with.
+            assert!(told().await);
+            assert!(!told().await);
+            show_frame(&shared, 4, 4);
+            assert!(told().await);
+            // The console has not looked yet, and will then see both frames.
+            show_frame(&shared, 4, 4);
+            assert!(!told().await);
+            looked();
+            assert!(!told().await);
+            show_frame(&shared, 4, 4);
+            assert!(told().await);
+            looked();
+            for flag in [&shared.display.gpu_ready, &shared.show] {
+                flag.store(true, Ordering::Release);
+                assert!(told().await);
+                assert!(!told().await);
+            }
+            shared.display.suspending.store(7, Ordering::Release);
+            assert!(told().await);
+            assert!(!told().await);
+            shared.done.store(true, Ordering::Release);
+            assert!(told().await && told().await);
+        });
+    }
+
+    #[test]
+    fn the_console_only_looks_by_itself_when_it_has_to() {
+        let (mut ui, _rx) = console();
+        assert!(!ui.waits());
+        // A resize waits for the guest's driver first and then for its time.
+        ui.pending_resize = Some((1440, 900, Instant::now()));
+        assert!(!ui.waits());
+        ui.shared.display.gpu_ready.store(true, Ordering::Release);
+        assert!(ui.waits());
+        drop(ui.tick());
+        assert!(ui.waits());
+        ui.pending_resize = Some((1440, 900, Instant::now() - RESIZE_DEBOUNCE));
+        drop(ui.tick());
+        assert!(!ui.waits());
+        // The toolbar is about to appear.
+        drop(ui.update(Msg::Fullscreen));
+        ui.pending_resize = None;
+        ui.moved(Point::new(100., 0.));
+        assert!(ui.waits());
+        ui.edge = Some(Instant::now() - Duration::from_secs(1));
+        drop(ui.tick());
+        assert!(ui.reveal && !ui.waits());
+        // Nobody reports the movements of a captured mouse.
+        ui.anchor = Some(POINT::default());
+        assert!(ui.waits());
+        ui.release();
+        assert!(!ui.waits());
+    }
+
     #[test]
     fn toolbar_buttons_work_windowed_and_fullscreen() {
         fn click(ui: &mut Console, label: &str) {
@@ -1211,11 +1321,7 @@ mod tests {
     fn reopening_gpu_console_fits_the_current_frame() {
         let (mut ui, rx) = console();
         drop(ui.update(Msg::Event(Event::Window(window::Event::Closed))));
-        *ui.shared.frame.lock().unwrap() = Some(Frame {
-            width: 800,
-            height: 600,
-            pixels: Bytes::from(vec![0; 800 * 600 * 4]),
-        });
+        show_frame(&ui.shared, 800, 600);
         drop(ui.open());
         let (available, scale) = primary_client_size();
         assert_eq!(ui.size, gpu_window_size((800, 600), available, scale));
@@ -1386,12 +1492,8 @@ mod tests {
             })
         ));
 
-        // Render Screen widget with cursor overlay using tiny-skia.
-        *ui.shared.frame.lock().unwrap() = Some(Frame {
-            width: 64,
-            height: 36,
-            pixels: Bytes::from(vec![255u8; 64 * 36 * 4]),
-        });
+        // Render the pointer using tiny-skia, which cannot draw the picture.
+        show_frame(&ui.shared, 64, 36);
         {
             let mut cur = ui.shared.cursor.lock().unwrap();
             cur.visible = true;
@@ -1422,7 +1524,17 @@ mod tests {
             ui.size.width / 2.,
             (ui.size.height + TOOLBAR) / 2.,
         ));
+        // The pointer moves at once, but the keyboard needs a click.
         drop(ui.shortcut(Code::KeyA, true, false));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Input::Tablet {
+                x: 16384,
+                y: 16384,
+                buttons: 0,
+                wheel: 0
+            })
+        ));
         assert!(rx.try_recv().is_err());
         ui.click(mouse::Button::Left, true);
         assert!(matches!(
@@ -1452,6 +1564,7 @@ mod tests {
     fn scroll_mode_toggle_reboot_and_fullscreen() {
         let (mut ui, rx) = console();
         ui.moved(Point::new(50., 100.));
+        assert!(matches!(rx.try_recv(), Ok(Input::Tablet { wheel: 0, .. })));
         for _ in 0..2 {
             drop(
                 ui.update(Msg::Event(Event::Mouse(mouse::Event::WheelScrolled {
@@ -1473,6 +1586,11 @@ mod tests {
         ));
         drop(ui.update(Msg::MouseMode));
         assert!(ui.seamless);
+        // The guest learns where the pointer is without another movement.
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Input::Tablet { buttons: 0, .. })
+        ));
         ui.click(mouse::Button::Left, true);
         drop(ui.shortcut(Code::ControlRight, true, false));
         assert!(!ui.focused && ui.buttons == 0);

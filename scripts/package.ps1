@@ -53,6 +53,7 @@ try {
         'Cargo.toml'
         'Cargo.lock'
         'crates'
+        'docs'
         'scripts'
     )
     Compress-Archive -LiteralPath $files -DestinationPath $archive -Force

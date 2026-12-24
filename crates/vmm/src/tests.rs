@@ -67,7 +67,7 @@ fn whp_secondary_exit() -> Result<()> {
                 board,
                 &rx,
                 &DisplayState::default(),
-                &mut |_, _, _| {},
+                &mut |_, _, _, _| {},
                 &mut |_| {},
                 &mut || {},
             );
@@ -272,7 +272,7 @@ fn whp_ioapic_and_msix() -> Result<()> {
             board,
             &rx,
             &DisplayState::default(),
-            &mut |_, _, _| {},
+            &mut |_, _, _, _| {},
             &mut |_| {},
             &mut || {},
         )?;
@@ -694,7 +694,7 @@ fn check_boot(
             &clipboard,
             &rx,
             &DisplayState::default(),
-            |w, h, data| {
+            |w, h, _, data| {
                 if !expect_gpu {
                     assert_eq!((w as usize, h as usize), (width, height));
                 }

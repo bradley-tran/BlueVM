@@ -1,7 +1,13 @@
 # Revision history of BlueVM
 
-## Unreleased
+## 0.17.0 -- 2026-12-24
 
+- Stop the picture from flashing black while something moves. The console skipped the guest's picture until each new frame had reached the graphics card. In captures of a moving picture, up to 44% of the time was black. Now none is.
+- Show motion evenly at up to 60 frames per second. The VM dropped some frames of a 60 Hz animation, and the console could miss others. In a Debian test animation at 1920×998, the console now shows 60 different frames per second instead of 44. See [the measurements](docs/development.md#measuring-frame-delivery).
+- Draw the console only when there is something new. With a still picture, it used to redraw about 60 times per second.
+- Take less processor time from the guest. With **Virtio GPU**, BlueVM no longer compares every frame with the one before.
+- Add opt-in counters for the console's frames with `RUST_LOG=bluevm=info,bluevm_runner=debug`.
+- VMs that you suspended with v0.16 resume in v0.17. Existing VMs need no changes for the smoother picture.
 - Scale GNOME, KDE Plasma and Xfce to match Windows. With **Virtio GPU**, they now use the display scaling of the monitor that shows the console, for example 125%, instead of 100%. GNOME and Plasma also follow while they run, for example when you move the console to another monitor. There is nothing to install in the guest. **Existing VMs change their scale as well.** A DPI that you chose in Xfce stays, but in GNOME and Plasma, you may have to choose your own scale again. See [Display scaling](README.md#display-scaling) for the limits of each desktop.
 - Keep the picture sharp if the guest is a few pixels smaller than the console. BlueVM used to stretch it, and now leaves a narrow border.
 

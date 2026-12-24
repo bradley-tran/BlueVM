@@ -213,7 +213,7 @@ fn run_until(m: &Machine, board: Board, suspend: bool) -> Result<(Exit, Board)> 
             board,
             &rx,
             &DisplayState::default(),
-            &mut |_, _, _| {},
+            &mut |_, _, _, _| {},
             &mut |_| {},
             &mut || {},
         )
@@ -439,11 +439,15 @@ fn drive(tx: &Sender<Input>, work: &Path, suspended: &AtomicU32) -> Result<()> {
 
 const TEST_DPI: u32 = 144;
 
+/// For tests that do not look at the picture.
+pub(super) fn unseen(_: u32, _: u32, _: Option<Rect>, _: &mut Vec<u8>) {}
+
 /// Start a VM and let `drive` control it until it powers off.
 pub(super) fn drive_vm(
     lib: &bluevm_core::Library,
     id: bluevm_core::Uuid,
     drive: impl FnOnce(&Sender<Input>, &DisplayState, &AtomicU32) -> Result<()> + Send,
+    mut present: impl FnMut(u32, u32, Option<Rect>, &mut Vec<u8>),
 ) -> Result<()> {
     let (tx, rx) = channel();
     let suspended = AtomicU32::new(0);
@@ -472,7 +476,7 @@ pub(super) fn drive_vm(
                 &clipboard,
                 &rx,
                 &display,
-                |_, _, _| {},
+                &mut present,
                 |_| {},
                 || {},
             )?;
@@ -493,6 +497,7 @@ fn live_script(
     cpus: u32,
     script: &str,
     drive: impl FnOnce(&Sender<Input>, &Path, &AtomicU32) -> Result<()> + Send,
+    present: impl FnMut(u32, u32, Option<Rect>, &mut Vec<u8>),
 ) -> Result<PathBuf> {
     let work = tempfile::tempdir_in(dir)?;
     std::fs::write(work.path().join("go"), script)?;
@@ -518,9 +523,8 @@ fn live_script(
             read_only: false,
         }],
     )?;
-    let driven = drive_vm(&lib, vm.id, |tx, _, suspended| {
-        drive(tx, work.path(), suspended)
-    });
+    let drive = |tx: &_, _: &_, suspended: &_| drive(tx, work.path(), suspended);
+    let driven = drive_vm(&lib, vm.id, drive, present);
     let vm_dir = lib.dir(vm.id);
     let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
     let output = read(work.path().join("output"));
@@ -538,7 +542,7 @@ fn live_script(
 fn live_workload_suspend() -> Result<()> {
     let test = "tests::suspend::live_workload_suspend";
     supervised(test, [4], 600, |dir, cpus| {
-        live_script(dir, cpus, WORKLOAD, drive).map(drop)
+        live_script(dir, cpus, WORKLOAD, drive, unseen).map(drop)
     })
 }
 
@@ -573,10 +577,16 @@ echo passed
 #[ignore = "requires WHP and BLUEVM_TEST_ISO"]
 fn live_discard() -> Result<()> {
     supervised("tests::suspend::live_discard", [2], 120, |dir, cpus| {
-        let vm = live_script(dir, cpus, DISCARD, |tx, work, _| {
-            start_script(tx, work)?;
-            wait("the script", 90, || work.join("finished").exists())
-        })?;
+        let vm = live_script(
+            dir,
+            cpus,
+            DISCARD,
+            |tx, work, _| {
+                start_script(tx, work)?;
+                wait("the script", 90, || work.join("finished").exists())
+            },
+            unseen,
+        )?;
         // Closing the disk made Windows store everything that is still needed.
         let used = bluevm_core::host_bytes(&vm)? >> 20;
         eprintln!("{used} MiB on the host after writing 1280 and keeping 256");
@@ -616,10 +626,86 @@ echo passed
 #[ignore = "requires WHP and BLUEVM_TEST_ISO"]
 fn live_scaling() -> Result<()> {
     supervised("tests::suspend::live_scaling", [2], 150, |dir, cpus| {
-        live_script(dir, cpus, SCALING, |tx, work, _| {
+        live_script(
+            dir,
+            cpus,
+            SCALING,
+            |tx, work, _| {
+                start_script(tx, work)?;
+                wait("the script", 60, || work.join("finished").exists())
+            },
+            unseen,
+        )
+        .map(drop)
+    })
+}
+
+/// Shows numbered frames, without a desktop.
+const FRAMES: &str = r#"
+cd /mnt/shared/work
+mkdir running || exit
+trap 'touch /mnt/shared/work/finished' EXIT
+exec > output 2>&1
+set -ex
+python3 frames.py 20 60
+echo passed
+"#;
+
+/// The number that `frames.py` has drawn at this height, in 16 cells between
+/// two dark ones.
+fn frame_number(width: usize, data: &[u8], y: usize) -> Option<u32> {
+    let cells = (0..18).map(|cell| {
+        let x = (cell * 2 + 1) * (width / 20) / 2;
+        match data[(y * width + x) * 4..][..3] {
+            [0x30, 0x30, 0x30] => Some(0),
+            [0xe0, 0xe0, 0xe0] => Some(1),
+            _ => None,
+        }
+    });
+    let cells: Vec<u32> = cells.collect::<Option<_>>()?;
+    let number = (1..17).map(|cell| cells[cell] << (cell - 1)).sum();
+    (cells[0] == 0 && cells[17] == 0).then_some(number)
+}
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_ISO"]
+fn live_frames() -> Result<()> {
+    supervised("tests::suspend::live_frames", [2], 200, |dir, cpus| {
+        let mut frames: Vec<(Instant, u32)> = Vec::new();
+        let present = |width: u32, height: u32, _: Option<Rect>, data: &mut Vec<u8>| {
+            let (width, height) = (width as usize, height as usize);
+            let numbers =
+                [height / 8, height / 2, height * 7 / 8].map(|y| frame_number(width, data, y));
+            if let Some(number) = numbers[1] {
+                assert_eq!(numbers, [Some(number); 3], "a mix of two frames");
+                frames.push((Instant::now(), number));
+            }
+        };
+        let drive = |tx: &_, work: &Path, _: &_| {
+            std::fs::write(work.join("frames.py"), include_str!("frames.py"))?;
             start_script(tx, work)?;
             wait("the script", 60, || work.join("finished").exists())
-        })
-        .map(drop)
+        };
+        ARGS.set("systemd.unit=multi-user.target".into());
+        live_script(dir, cpus, FRAMES, drive, present)?;
+
+        assert!(frames.len() > 1100, "only {} frames", frames.len());
+        let (first, last) = (frames[0], frames[frames.len() - 1]);
+        let lost = (last.1 - first.1) as usize + 1 - frames.len();
+        let mut intervals: Vec<Duration> = frames.windows(2).map(|w| w[1].0 - w[0].0).collect();
+        intervals.sort_unstable();
+        let at = |percent: usize| intervals[(intervals.len() - 1) * percent / 100];
+        let rate = intervals.len() as f64 / (last.0 - first.0).as_secs_f64();
+        eprintln!(
+            "{} frames at {rate:.1} Hz, {lost} lost, intervals {:?} (median), {:?} (p99), {:?}",
+            frames.len(),
+            at(50),
+            at(99),
+            at(100)
+        );
+        assert!(frames.windows(2).all(|w| w[0].1 < w[1].1), "out of order");
+        assert!(lost <= 12 && (59. ..61.).contains(&rate));
+        assert!(at(99) <= Duration::from_millis(25));
+        Ok(())
     })
 }
