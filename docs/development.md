@@ -15,7 +15,7 @@ cargo test --workspace --locked
 
 The GUI and CLI start the `bluevm-runner.exe` beside them. After changing VM code, run `cargo build --workspace --locked` and start the VM again. Running `cargo run -p bluevm-gui` alone can leave an older runner in place. The debug profile optimizes the virtual machine monitor while keeping debug assertions enabled.
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.15.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.16.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
 ## Measuring RAW write performance
 
@@ -83,6 +83,15 @@ cargo test --locked -p bluevm-vmm --lib -- --include-ignored --test-threads=1
 `BLUEVM_TEST_CUSTOM_ISO` can be any Linux ISO that is not in the catalog. On a host with enough free RAM for two guests, build once with `--no-run` and run the test binary twice at the same time with different test names. A complete Fedora or Debian matrix takes about two minutes per display mode.
 
 The tests that end in `_suspend` cover suspend and resume. The boot tests suspend each guest as the kernel starts, in the initramfs and after systemd starts, at 1, 2, 4 and 8 vCPUs, and resume it with new host sessions. Their first attempt cannot write its file, so they also check that the guest continues after a failed save. `live_workload_suspend` suspends a Debian live guest 20 times while it writes checksummed files to its disk and to a shared folder, then verifies every file and runs `e2fsck`. It takes about four minutes.
+
+`live_discard` writes, deletes and trims files in a Debian live guest and checks that the disk file shrinks. It takes about a minute.
+
+`installed_growth` grows the disk of an installed VM, directly and above a snapshot, restores that snapshot on the larger disk and boots a clone of it. After every start, the guest checks its partitions, file system and swap. It also deletes a 1 GiB file and has the guest agent free the space. If the agent is missing, it installs the package from the network. **The test changes the VM**, so set `BLUEVM_TEST_VM` to the directory of a copy, in a library with 15 GiB of free space. Run it for a default installation of each guest.
+
+```powershell
+$env:BLUEVM_TEST_VM = 'E:\BlueVM-test\VMs\<uuid>'
+cargo test --locked -p bluevm-vmm --lib -- --ignored --exact tests::growth::installed_growth --nocapture
+```
 
 The boot checks stop at systemd. For release validation, complete each graphical installation and log into the installed desktop. Verify Xfce on Debian and GNOME Wayland on Ubuntu and Fedora at all three resolutions. Check that the tablet appears in `/proc/bus/input/devices` and verify edge alignment, scrolling, dragging, and clicks near the letterbox bars. Switch between seamless and captured input. Test keyboard focus, Right Ctrl, fullscreen, and moving the console between monitors with different scaling. Close and reopen it from the other client and check the manager preview. Measure frame delivery during continuous movement at 1080p, then check the reduced sampling rate with the console closed.
 

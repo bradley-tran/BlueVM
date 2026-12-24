@@ -3,7 +3,7 @@
 //! `com.redhat.spice.0`, carries the SPICE VDAgent clipboard protocol and is only
 //! announced with a clipboard. Port 1 connects the QEMU guest agent.
 use crate::{
-    agent::{self, Agent},
+    agent::{self, Agent, Reclaim},
     ioapic::InterruptSink,
     machine::Ram,
     pci::extract,
@@ -374,7 +374,7 @@ impl Transport {
         self.ready = false;
         self.ctrl_to_guest.clear();
         self.last_sync_active = None;
-        self.agent = Agent::default();
+        self.agent.reset();
     }
 
     fn driver_ok(&self) -> bool {
@@ -758,6 +758,17 @@ impl Serial {
             pci,
             state: Transport::new(backend, paused),
         }
+    }
+
+    /// Ask the guest agent to discard unused blocks of the disk.
+    pub fn trim(&mut self) {
+        let connected = self.state.ports[AGENT].open;
+        self.state.agent.trim(connected);
+    }
+
+    /// News about the last `trim`.
+    pub fn take_reclaim(&mut self) -> Option<Reclaim> {
+        self.state.agent.take_report()
     }
 
     /// Ask the guest agent to set the clock, now or once it connects.

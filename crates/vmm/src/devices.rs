@@ -428,6 +428,7 @@ impl Board {
                 self.exit.get_or_insert(Exit::Suspended);
             }
             Input::Force => self.exit = Some(Exit::Off),
+            Input::Reclaim => self.pci.serial.trim(),
             Input::Key(scan) => self.ps.send(false, &[scan]),
             Input::Mouse(x, y, buttons) => self.ps.motion(x, y, buttons),
             Input::Tablet {

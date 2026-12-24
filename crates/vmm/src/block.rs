@@ -36,6 +36,16 @@ const VIRTIO_BLK_F_RO: u64 = 1 << 5;
 const VIRTIO_BLK_F_BLK_SIZE: u64 = 1 << 6;
 const VIRTIO_BLK_F_FLUSH: u64 = 1 << 9;
 const VIRTIO_BLK_F_MQ: u64 = 1 << 12;
+const VIRTIO_BLK_F_DISCARD: u64 = 1 << 13;
+const VIRTIO_BLK_F_WRITE_ZEROES: u64 = 1 << 14;
+
+const DEVICE_LEN: usize = 60;
+// Freeing space holds up other requests, so a guest has to split large ranges.
+const MAX_SPAN: u32 = (256 << 20) / 512;
+// NTFS frees the space of a sparse file in units of 64 KiB.
+const SPAN_ALIGN: u32 = (64 << 10) / 512;
+const S_IOERR: u8 = 1;
+const S_UNSUPP: u8 = 2;
 
 #[cfg(test)]
 #[path = "block_tests.rs"]
@@ -66,16 +76,22 @@ enum Op {
     Write,
     Flush,
     GetId,
+    Discard,
+    WriteZeroes,
     /// Flush for a suspend, regardless of the flush policy.
     Sync,
     Invalid,
+    Unsupported,
 }
 
 struct Request {
     head: u16,
     chain: DescChain,
     offset: u64,
+    /// Payload in guest memory.
     len: usize,
+    /// Bytes to discard or zero. They have no payload.
+    span: u64,
     status: u8,
 }
 
@@ -124,11 +140,19 @@ impl Batch {
                 });
                 Ok(())
             }
-            Op::Invalid => return,
+            Op::Discard | Op::WriteZeroes => {
+                stats.punched += req.span;
+                if self.op == Op::Discard {
+                    disk.discard(req.offset, req.span)
+                } else {
+                    disk.zero(req.offset, req.span)
+                }
+            }
+            Op::Invalid | Op::Unsupported => return,
         };
         if let Err(error) = result {
             tracing::warn!(%error, "block I/O failed");
-            req.status = 1;
+            req.status = S_IOERR;
         }
     }
 
@@ -140,6 +164,7 @@ impl Batch {
                 chain: DescChain { descs: Vec::new() },
                 offset: 0,
                 len: 0,
+                span: 0,
                 status: 0,
             }],
             ..Self::new()
@@ -167,7 +192,7 @@ impl Batch {
             if let Err(error) = write(offset, &data[..len]) {
                 tracing::warn!(%error, offset, len, "block write failed");
                 for req in &mut pending[..count] {
-                    req.status = 1;
+                    req.status = S_IOERR;
                 }
             }
             pending = &mut pending[count..];
@@ -182,6 +207,8 @@ struct Stats {
     requests: u64,
     host_writes: u64,
     merged: u64,
+    /// Bytes discarded or zeroed without writing them.
+    punched: u64,
     wakeups: u64,
     flushes: u64,
     flush_time: Duration,
@@ -444,7 +471,7 @@ impl Transport {
             | if ro {
                 VIRTIO_BLK_F_RO
             } else {
-                VIRTIO_BLK_F_FLUSH
+                VIRTIO_BLK_F_FLUSH | VIRTIO_BLK_F_DISCARD | VIRTIO_BLK_F_WRITE_ZEROES
             };
         Self {
             capacity,
@@ -489,17 +516,53 @@ impl Transport {
         self.status & (DRIVER_OK | FEATURES_OK | NEEDS_RESET | FAILED) == DRIVER_OK | FEATURES_OK
     }
 
-    fn device_config(&self) -> [u8; 36] {
-        let mut cfg = [0u8; 36];
+    fn device_config(&self) -> [u8; DEVICE_LEN] {
+        let mut cfg = [0u8; DEVICE_LEN];
         cfg[..8].copy_from_slice(&self.capacity.to_le_bytes());
         cfg[8..12].copy_from_slice(&SIZE_MAX.to_le_bytes());
         cfg[12..16].copy_from_slice(&SEG_MAX.to_le_bytes());
         cfg[20..24].copy_from_slice(&512u32.to_le_bytes());
         cfg[34..36].copy_from_slice(&(self.queues.len() as u16).to_le_bytes());
+        if !self.ro {
+            // One range per request, for both kinds.
+            for (at, value) in [
+                (36, MAX_SPAN),
+                (40, 1),
+                (44, SPAN_ALIGN),
+                (48, MAX_SPAN),
+                (52, 1),
+                (56, 1), // zeroing may free the space
+            ] {
+                cfg[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
         cfg
     }
 
-    fn parse_op(&self, ram: &Ram, chain: &DescChain) -> Result<(Op, u64, usize)> {
+    fn parse_span(&self, ram: &Ram, chain: &DescChain, op: Op) -> Result<(Op, u64, u64)> {
+        ensure!(!self.ro, "discard on read-only block device");
+        ensure!(chain.readable_len() == 32, "expected a single range");
+        let mut range = [0; 16];
+        chain.read_into(ram, 16, &mut range)?;
+        let sector = u64::from_le_bytes(range[..8].try_into()?);
+        let count = u32::from_le_bytes(range[8..12].try_into()?);
+        let flags = u32::from_le_bytes(range[12..].try_into()?);
+        // The only flag lets a device free the space of zeroed sectors.
+        if flags & !u32::from(op == Op::WriteZeroes) != 0 {
+            return Ok((Op::Unsupported, 0, 0));
+        }
+        ensure!(
+            count <= MAX_SPAN
+                && sector <= self.capacity
+                && u64::from(count) <= self.capacity - sector,
+            "invalid disk range"
+        );
+        Ok((op, sector * 512, u64::from(count) * 512))
+    }
+
+    /// The operation, its offset, its payload and the bytes it affects without
+    /// one.
+    fn parse_op(&self, ram: &Ram, chain: &DescChain) -> Result<(Op, u64, usize, u64)> {
         ensure!(chain.has_write_after_read(), "bad block descriptor order");
         let readable = chain.readable_len();
         let writable = chain.writable_len();
@@ -514,10 +577,19 @@ impl Transport {
                 ensure!(!self.ro, "write to read-only block device");
                 (Op::Write, readable - 16)
             }
-            4 => return Ok((Op::Flush, 0, 0)),
+            4 => return Ok((Op::Flush, 0, 0, 0)),
             8 => {
                 ensure!(writable > 20, "bad ID buffer");
-                return Ok((Op::GetId, 0, 20));
+                return Ok((Op::GetId, 0, 20, 0));
+            }
+            11 | 13 => {
+                let kind = if op == 11 {
+                    Op::Discard
+                } else {
+                    Op::WriteZeroes
+                };
+                let (kind, offset, span) = self.parse_span(ram, chain, kind)?;
+                return Ok((kind, offset, 0, span));
             }
             _ => bail!("unsupported block operation {op}"),
         };
@@ -527,7 +599,7 @@ impl Transport {
                 && (len / 512) as u64 <= self.capacity - sector,
             "invalid disk range"
         );
-        Ok((kind, sector * 512, len))
+        Ok((kind, sector * 512, len, 0))
     }
 
     fn kick(
@@ -580,9 +652,9 @@ impl Transport {
                     .next_head(ram)?
                     .context("missing notified block descriptor")?;
                 let chain = ring.chain(ram, head, MAX_IO + 16 + 1)?;
-                let (op, offset, len) = self.parse_op(ram, &chain).unwrap_or_else(|error| {
+                let (op, offset, len, span) = self.parse_op(ram, &chain).unwrap_or_else(|error| {
                     tracing::warn!(%error, "invalid virtio-blk request");
-                    (Op::Invalid, 0, 0)
+                    (Op::Invalid, 0, 0, 0)
                 });
                 if !batch.requests.is_empty() && (op != Op::Write || bytes + len > BATCH_BYTES) {
                     break;
@@ -596,7 +668,12 @@ impl Transport {
                     chain,
                     offset,
                     len,
-                    status: u8::from(op == Op::Invalid),
+                    span,
+                    status: match op {
+                        Op::Invalid => S_IOERR,
+                        Op::Unsupported => S_UNSUPP,
+                        _ => 0,
+                    },
                 });
                 ring.advance();
                 bytes += len;
@@ -801,7 +878,7 @@ impl Block {
             notify_len: notify_len as u8,
             isr_off,
             device_off,
-            device_len: 36,
+            device_len: DEVICE_LEN as u8,
             num_queues,
             num_vectors: 1 + num_queues,
         }

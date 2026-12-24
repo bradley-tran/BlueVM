@@ -835,6 +835,7 @@ mod tests {
             network: Network::offline(),
             shares,
             suspended: None,
+            expand: false,
         }
     }
 

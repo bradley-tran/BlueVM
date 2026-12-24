@@ -1,6 +1,7 @@
 use super::*;
 use crate::ioapic::{Msi, TestSink};
 use crate::virtio::MSIX_CAP_OFF;
+use std::fs::File;
 
 fn put_desc(
     ram: &Ram,
@@ -536,6 +537,7 @@ fn close_drains_full_worker_without_polling() -> Result<()> {
             chain: DescChain { descs: vec![] },
             offset: (i * 512) as u64,
             len: 512,
+            span: 0,
             status: 0,
         });
         backend.submit(batch)?;
@@ -566,6 +568,7 @@ fn only_the_installer_policy_defers_a_flush() -> Result<()> {
             chain: DescChain { descs: vec![] },
             offset: 0,
             len: 0,
+            span: 0,
             status: 0,
         });
         batch.execute(&disk, false, policy, &mut stats);
@@ -573,5 +576,120 @@ fn only_the_installer_policy_defers_a_flush() -> Result<()> {
         assert_eq!((stats.flushes, stats.deferred), (flushes, deferred));
         assert_eq!(stats.owed, policy == FlushPolicy::Deferred);
     }
+    Ok(())
+}
+
+/// Submit a discard (11) or write-zeroes (13) request and return its status.
+fn span(dev: &mut Block, ram: &Ram, slot: u16, op: u32, at: u64, count: u32, flags: u32) -> u8 {
+    let sink = TestSink::new();
+    let status = request(ram, 0, slot, op, 0, 16).unwrap();
+    let payload = 0x100000 + u64::from(slot) * 512;
+    ram.put(payload, &at.to_le_bytes()).unwrap();
+    ram.put(payload + 8, &count.to_le_bytes()).unwrap();
+    ram.put(payload + 12, &flags.to_le_bytes()).unwrap();
+    dev.io(ram, NOTIFY, 2, Some(0), &sink);
+    ram.read::<1>(status).unwrap()[0]
+}
+
+#[test]
+fn guests_can_discard_and_zero_ranges() -> Result<()> {
+    const CAPACITY: u64 = 1 << 30;
+    let dir = tempfile::tempdir()?;
+    let raw = || File::options().read(true).open(dir.path().join("disk.raw"));
+    let ram = Ram::new(8 << 20)?;
+    let sink = TestSink::new();
+    let disk = Disk::create_sparse(dir.path(), 1)?;
+    disk.write_at(0, &[7; 256 << 10])?;
+    let mut dev = Block::new_sync(1, disk, false, 1);
+    setup_blk(&mut dev, &ram, &sink, 1, true);
+    let config = dev.state.device_off;
+    for (at, value) in [(36, MAX_SPAN), (40, 1), (44, 128), (48, MAX_SPAN), (52, 1)] {
+        assert_eq!(dev.io(&ram, config + at, 4, None, &sink), value);
+    }
+    assert_eq!(dev.io(&ram, config + 56, 1, None, &sink), 1);
+    let sectors = CAPACITY / 512;
+    for (slot, (op, at, count, flags, expected)) in [
+        (13, 128, 1, 0, 0),
+        (13, 130, 1, 1, 0),
+        (13, sectors - 8, 8, 0, 0),
+        (11, 0, 0, 0, 0),
+        // The unmap flag is reserved for zeroing, and others are undefined.
+        (11, 0, 8, 1, S_UNSUPP),
+        (13, 0, 8, 2, S_UNSUPP),
+        (11, sectors - 7, 8, 0, S_IOERR),
+        (13, sectors - 7, 8, 0, S_IOERR),
+        (13, u64::MAX, 8, 0, S_IOERR),
+        (11, 0, MAX_SPAN + 1, 0, S_IOERR),
+        // Not a sparse file handle that BlueVM opened, so nothing is lost.
+        (11, 0, 8, 0, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let status = span(&mut dev, &ram, slot as u16, op, at, count, flags);
+        assert_eq!(status, expected, "request {slot}");
+    }
+    // Several ranges in one request were never offered.
+    let status = request(&ram, 0, 11, 11, 0, 32)?;
+    dev.io(&ram, NOTIFY, 2, Some(0), &sink);
+    assert_eq!(ram.read::<1>(status)?, [S_IOERR]);
+    dev.close()?;
+    let mut data = vec![0; 256 << 10];
+    Disk::raw(raw()?)?.read_at(0, &mut data)?;
+    for (i, sector) in data.as_chunks::<512>().0.iter().enumerate() {
+        let value = if matches!(i, 128 | 130) { 0 } else { 7 };
+        assert_eq!(sector, &[value; 512], "sector {i}");
+    }
+
+    let mut dev = Block::new_sync(2, Disk::raw(raw()?)?, true, 1);
+    setup_blk(&mut dev, &ram, &sink, 1, true);
+    assert_eq!(
+        dev.state.offered & (VIRTIO_BLK_F_DISCARD | VIRTIO_BLK_F_WRITE_ZEROES),
+        0
+    );
+    let config = dev.state.device_off;
+    assert_eq!(dev.io(&ram, config + 36, 4, None, &sink), 0);
+    for (slot, op) in [(0, 11), (1, 13)] {
+        assert_eq!(span(&mut dev, &ram, slot, op, 0, 8, 0), S_IOERR);
+    }
+    dev.close()
+}
+
+#[test]
+fn zeroing_keeps_its_place_between_writes() -> Result<()> {
+    let (mut dev, commands, _completions) = paused_device(true);
+    let ram = Ram::new(8 << 20)?;
+    let sink = TestSink::new();
+    setup_blk(&mut dev, &ram, &sink, 1, true);
+    for (slot, op) in [(0, 1), (1, 1), (2, 13), (3, 1), (4, 11)] {
+        request(&ram, 0, slot, op, 0, if op == 1 { 512 } else { 16 })?;
+        if op != 1 {
+            let payload = 0x100000 + u64::from(slot) * 512;
+            ram.put(payload, &0u64.to_le_bytes())?;
+            ram.put(payload + 8, &8u64.to_le_bytes())?;
+        }
+    }
+    dev.io(&ram, NOTIFY, 2, Some(0), &sink);
+    let batches: Vec<_> = commands
+        .try_iter()
+        .map(|b| {
+            (
+                b.op as u8,
+                b.requests.len(),
+                b.data.len(),
+                b.requests[0].span,
+            )
+        })
+        .collect();
+    let (write, zero, discard) = (Op::Write as u8, Op::WriteZeroes as u8, Op::Discard as u8);
+    assert_eq!(
+        batches,
+        [
+            (write, 2, 1024, 0),
+            (zero, 1, 0, 4096),
+            (write, 1, 512, 0),
+            (discard, 1, 0, 4096),
+        ]
+    );
     Ok(())
 }

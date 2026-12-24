@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.15.0"
+version = "0.16.0"
 edition = "2024"
 license = "GPL-3.0-only"
 rust-version = "1.97"
@@ -15,6 +15,7 @@ anyhow = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 crc32c = "0.6"
+crc32fast = "1"
 ext4-view = { version = "1", features = ["std"] }
 iced = { version = "0.14", default-features = false, features = ["wgpu-bare", "tokio", "image-without-codecs", "advanced"] }
 # Selects the backends for iced. OpenGL would add a hidden window that never

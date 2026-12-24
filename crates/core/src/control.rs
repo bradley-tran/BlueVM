@@ -29,6 +29,10 @@ pub enum Action {
     Restart,
     Preview,
     Suspend,
+    /// Ask the guest to free the disk space that it does not use.
+    Reclaim,
+    /// Whether that is still going on, or the reason why it failed.
+    ReclaimStatus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +77,8 @@ impl Action {
             Self::Restart => 4,
             Self::Preview => 5,
             Self::Suspend => 6,
+            Self::Reclaim => 7,
+            Self::ReclaimStatus => 8,
         }
     }
     fn decode(v: u8) -> Result<Self> {
@@ -84,6 +90,8 @@ impl Action {
             4 => Self::Restart,
             5 => Self::Preview,
             6 => Self::Suspend,
+            7 => Self::Reclaim,
+            8 => Self::ReclaimStatus,
             _ => bail!("invalid action"),
         })
     }
@@ -244,6 +252,18 @@ pub async fn suspend(lib: &Library, id: Uuid) -> Result<()> {
         }
         sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// Have a running guest discard what it does not use, and return how many bytes
+/// Windows got back.
+pub async fn reclaim(lib: &Library, id: Uuid) -> Result<u64> {
+    let before = lib.disk_usage(id)?;
+    request(id, Action::Reclaim).await?;
+    // The runner gives up on a guest that does not answer.
+    while !request(id, Action::ReclaimStatus).await?.is_empty() {
+        sleep(Duration::from_millis(200)).await;
+    }
+    Ok(before.saturating_sub(lib.disk_usage(id)?))
 }
 
 fn last_error(lib: &Library, id: Uuid) -> String {

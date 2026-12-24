@@ -346,6 +346,7 @@ for ((i = 1; ; i++)); do
     n=$((i % 6))
     head -c 48M /dev/urandom > /media/$n
     (cd /media && sha256sum $n > $n.sum)
+    fstrim /media
     head -c 4M /media/$n > share-$n
     cmp -n 4M /media/$n share-$n
     echo $i > round
@@ -378,14 +379,14 @@ fn type_line(tx: &Sender<Input>, line: &str) {
     }
 }
 
-fn press(tx: &Sender<Input>, keys: &[u8]) {
+pub(super) fn press(tx: &Sender<Input>, keys: &[u8]) {
     for scan in keys.iter().copied().chain(keys.iter().map(|k| k | 0x80)) {
         let _ = tx.send(Input::Key(scan));
     }
     std::thread::sleep(Duration::from_millis(20));
 }
 
-fn wait(what: &str, seconds: u64, mut done: impl FnMut() -> bool) -> Result<()> {
+pub(super) fn wait(what: &str, seconds: u64, mut done: impl FnMut() -> bool) -> Result<()> {
     let start = Instant::now();
     while !done() {
         ensure!(
@@ -397,8 +398,8 @@ fn wait(what: &str, seconds: u64, mut done: impl FnMut() -> bool) -> Result<()> 
     Ok(())
 }
 
-/// Start the workload and suspend the VM again and again while it runs.
-fn drive(tx: &Sender<Input>, work: &Path, suspended: &AtomicU32) -> Result<()> {
+/// Open a console in the live guest and run `go` from the shared folder.
+fn start_script(tx: &Sender<Input>, work: &Path) -> Result<()> {
     let mut attempt = Instant::now();
     wait("the guest did not start the workload", 150, || {
         if attempt.elapsed() > Duration::from_secs(12) {
@@ -408,7 +409,12 @@ fn drive(tx: &Sender<Input>, work: &Path, suspended: &AtomicU32) -> Result<()> {
             attempt = Instant::now();
         }
         work.join("running").exists()
-    })?;
+    })
+}
+
+/// Start the workload and suspend the VM again and again while it runs.
+fn drive(tx: &Sender<Input>, work: &Path, suspended: &AtomicU32) -> Result<()> {
+    start_script(tx, work)?;
     let round = || -> u32 {
         let text = std::fs::read_to_string(work.join("round")).unwrap_or_default();
         text.trim().parse().unwrap_or(0)
@@ -431,77 +437,144 @@ fn drive(tx: &Sender<Input>, work: &Path, suspended: &AtomicU32) -> Result<()> {
     })
 }
 
+/// Start a VM and let `drive` control it until it powers off.
+pub(super) fn drive_vm(
+    lib: &bluevm_core::Library,
+    id: bluevm_core::Uuid,
+    drive: impl FnOnce(&Sender<Input>, &DisplayState, &AtomicU32) -> Result<()> + Send,
+) -> Result<()> {
+    let (tx, rx) = channel();
+    let suspended = AtomicU32::new(0);
+    let display = DisplayState::default();
+    std::thread::scope(|scope| {
+        let driver = scope.spawn(|| {
+            let result = drive(&tx, &display, &suspended);
+            let _ = tx.send(Input::Force);
+            result
+        });
+        let exit = loop {
+            let mut lease = lib.acquire(id)?;
+            let network = NetworkSession::new(&lease.vm)?;
+            let audio = AudioSession::new(&lease.vm, Default::default());
+            let shares = ShareSession::new(&lease.vm)?;
+            let clipboard = ClipboardSession::new(&lease.vm, Default::default());
+            let exit = run(
+                &mut lease,
+                &network,
+                &audio,
+                &shares,
+                &clipboard,
+                &rx,
+                &display,
+                |_, _, _| {},
+                |_| {},
+                || {},
+            )?;
+            if exit != Exit::Suspended {
+                break exit;
+            }
+            suspended.fetch_add(1, Ordering::Release);
+        };
+        assert_eq!(exit, Exit::Off);
+        driver.join().unwrap()
+    })
+}
+
+/// Boot a Debian live guest that runs `script` while `drive` controls it, and
+/// return the directory of the closed VM.
+fn live_script(
+    dir: &Path,
+    cpus: u32,
+    script: &str,
+    drive: impl FnOnce(&Sender<Input>, &Path, &AtomicU32) -> Result<()> + Send,
+) -> Result<PathBuf> {
+    let work = tempfile::tempdir_in(dir)?;
+    std::fs::write(work.path().join("go"), script)?;
+    let lib = bluevm_core::Library::at(dir.join("library"))?;
+    let iso = std::env::var_os("BLUEVM_TEST_ISO").context("BLUEVM_TEST_ISO")?;
+    let vm = lib.create(
+        "Work".into(),
+        iso.into(),
+        false,
+        bluevm_core::Resources {
+            cpus,
+            memory_mib: None,
+            display: bluevm_core::DisplayMode::Gpu,
+            resolution: Default::default(),
+            audio: bluevm_core::AudioMode::On,
+            clipboard: bluevm_core::ClipboardMode::Bidirectional,
+        },
+        16,
+        bluevm_core::Network::default(),
+        vec![bluevm_core::SharedFolder {
+            name: "work".into(),
+            path: work.path().into(),
+            read_only: false,
+        }],
+    )?;
+    let driven = drive_vm(&lib, vm.id, |tx, _, suspended| {
+        drive(tx, work.path(), suspended)
+    });
+    let vm_dir = lib.dir(vm.id);
+    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+    let output = read(work.path().join("output"));
+    let log = read(vm_dir.join(LOG));
+    driven.with_context(|| format!("Guest output follows\n{output}\n{log}"))?;
+    ensure!(
+        output.lines().any(|line| line == "passed") && !kernel_problem(&log),
+        "the workload failed. Guest output follows\n{output}\n{log}"
+    );
+    Ok(vm_dir)
+}
+
 #[test]
 #[ignore = "requires WHP and BLUEVM_TEST_ISO"]
 fn live_workload_suspend() -> Result<()> {
     let test = "tests::suspend::live_workload_suspend";
     supervised(test, [4], 600, |dir, cpus| {
-        let work = tempfile::tempdir_in(dir)?;
-        std::fs::write(work.path().join("go"), WORKLOAD)?;
-        let lib = bluevm_core::Library::at(dir.join("library"))?;
-        let iso = std::env::var_os("BLUEVM_TEST_ISO").context("BLUEVM_TEST_ISO")?;
-        let vm = lib.create(
-            "Work".into(),
-            iso.into(),
-            false,
-            bluevm_core::Resources {
-                cpus,
-                memory_mib: None,
-                display: bluevm_core::DisplayMode::Gpu,
-                resolution: Default::default(),
-                audio: bluevm_core::AudioMode::On,
-                clipboard: bluevm_core::ClipboardMode::Bidirectional,
-            },
-            16,
-            bluevm_core::Network::default(),
-            vec![bluevm_core::SharedFolder {
-                name: "work".into(),
-                path: work.path().into(),
-                read_only: false,
-            }],
-        )?;
-        let (tx, rx) = channel();
-        let suspended = AtomicU32::new(0);
-        let (exit, driven) = std::thread::scope(|scope| -> Result<_> {
-            let driver = scope.spawn(|| {
-                let result = drive(&tx, work.path(), &suspended);
-                let _ = tx.send(Input::Force);
-                result
-            });
-            let exit = loop {
-                let mut lease = lib.acquire(vm.id)?;
-                let network = NetworkSession::new(&lease.vm)?;
-                let audio = AudioSession::new(&lease.vm, Default::default());
-                let shares = ShareSession::new(&lease.vm)?;
-                let clipboard = ClipboardSession::new(&lease.vm, Default::default());
-                let exit = run(
-                    &mut lease,
-                    &network,
-                    &audio,
-                    &shares,
-                    &clipboard,
-                    &rx,
-                    &DisplayState::default(),
-                    |_, _, _| {},
-                    |_| {},
-                    || {},
-                )?;
-                if exit != Exit::Suspended {
-                    break exit;
-                }
-                suspended.fetch_add(1, Ordering::Release);
-            };
-            Ok((exit, driver.join().unwrap()))
+        live_script(dir, cpus, WORKLOAD, drive).map(drop)
+    })
+}
+
+/// Frees space in a file system and on the bare disk.
+const DISCARD: &str = r#"
+cd /mnt/shared/work
+mkdir running || exit
+trap 'touch /mnt/shared/work/finished' EXIT
+exec > output 2>&1
+set -ex
+[ $(cat /sys/block/vda/queue/discard_granularity) = 65536 ]
+[ $(cat /sys/block/vda/queue/write_zeroes_max_bytes) = 268435456 ]
+[ $(cat /sys/block/vdb/queue/discard_max_bytes) = 0 ]
+mkfs.ext4 -qF /dev/vda
+mount /dev/vda /media
+for i in 1 2 3 4; do head -c 256M /dev/urandom > /media/$i; done
+(cd /media && sha256sum 4 > sum)
+sync
+rm /media/[123]
+sync # ext4 frees blocks when its journal commits
+time fstrim -v /media
+(cd /media && echo 3 > /proc/sys/vm/drop_caches && sha256sum -c sum)
+umount /media
+e2fsck -fn /dev/vda
+head -c 256M /dev/urandom | dd of=/dev/vda bs=1M seek=8192 iflag=fullblock conv=fsync
+time blkdiscard -fz -o 8G -l 256M /dev/vda
+cmp -n 256M -i 0:8G /dev/zero /dev/vda
+echo passed
+"#;
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_ISO"]
+fn live_discard() -> Result<()> {
+    supervised("tests::suspend::live_discard", [2], 120, |dir, cpus| {
+        let vm = live_script(dir, cpus, DISCARD, |tx, work, _| {
+            start_script(tx, work)?;
+            wait("the script", 90, || work.join("finished").exists())
         })?;
-        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
-        let output = read(work.path().join("output"));
-        let log = read(lib.dir(vm.id).join(LOG));
-        driven.with_context(|| format!("Guest output follows\n{output}\n{log}"))?;
-        assert_eq!(exit, Exit::Off);
-        ensure!(
-            output.lines().any(|line| line == "passed") && !kernel_problem(&log),
-            "the workload failed. Guest output follows\n{output}\n{log}"
-        );
+        // Closing the disk made Windows store everything that is still needed.
+        let used = bluevm_core::host_bytes(&vm)? >> 20;
+        eprintln!("{used} MiB on the host after writing 1280 and keeping 256");
+        ensure!((256..400).contains(&used), "the host did not get its space");
         Ok(())
     })
 }

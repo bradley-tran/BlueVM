@@ -12,6 +12,7 @@ mod ioapic;
 mod machine;
 mod mmio;
 mod net;
+mod partition;
 mod pci;
 mod rng;
 mod serial;
@@ -25,6 +26,7 @@ mod topology;
 mod vcpu;
 mod vdagent;
 mod virtio;
+pub use agent::Reclaim;
 use anyhow::{Context, Result, ensure};
 pub use audio::AudioSession;
 use bluevm_core::{Disk, DisplayMode, ERROR, LOG, Lease};
@@ -38,7 +40,7 @@ pub use share::ShareSession;
 use std::{
     fs::File,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::Receiver,
     },
@@ -54,6 +56,7 @@ pub struct DisplayState {
     /// Percentage of the state already written, plus one. Zero if the VM is
     /// not being suspended.
     pub suspending: AtomicU32,
+    pub reclaim: Mutex<Reclaim>,
 }
 impl Default for DisplayState {
     fn default() -> Self {
@@ -63,6 +66,7 @@ impl Default for DisplayState {
             gpu_ready: false.into(),
             clipboard_ready: false.into(),
             suspending: 0.into(),
+            reclaim: Default::default(),
         }
     }
 }
@@ -101,6 +105,9 @@ pub enum Input {
     Shutdown,
     Suspend,
     Force,
+    /// Free the disk space that the guest does not use. The answer is in
+    /// `DisplayState::reclaim`.
+    Reclaim,
 }
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum Exit {
@@ -157,13 +164,19 @@ impl Sessions<'_> {
 
 fn boot(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, Origin)> {
     let disk = Arc::new(lease.disk()?);
+    if lease.vm.expand {
+        partition::restore(&disk)?;
+    }
     let (boot, iso) = match boot::installed(&disk, lease.vm.installer_id)? {
-        boot::Installed::System(b) => {
+        boot::Installed::System(mut b) => {
             // The note from an earlier attempt no longer applies.
             let _ = std::fs::remove_file(lease.dir.join(ERROR));
             if !lease.vm.installed {
                 lease.vm.installed = true;
                 lease.save()?;
+            }
+            if lease.vm.expand {
+                expand(lease, &disk, &mut b.args)?;
             }
             (b, None)
         }
@@ -186,6 +199,11 @@ fn boot(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, Origi
             (boot::live(&f, lease.vm.installer_id)?, Some(f))
         }
     };
+    #[cfg(test)]
+    let boot = boot::Boot {
+        args: tests::ARGS.with_borrow(|more| format!("{} {more}", boot.args)),
+        ..boot
+    };
     let disk = Arc::into_inner(disk).context("boot reader still holds the disk")?;
     let origin = Origin {
         host: vcpu::Host::current()?,
@@ -200,6 +218,40 @@ fn boot(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, Origi
         sessions.shares.is_active(),
     )?;
     Ok((machine, board, origin))
+}
+
+/// Let the guest's root use the whole disk after the disk has grown. Kernel
+/// arguments ask the guest to extend its file system, which it has in use.
+fn expand(lease: &mut Lease, disk: &Disk, args: &mut String) -> Result<()> {
+    use partition::Plan;
+    let size = format!("The virtual disk now has {} GiB", lease.vm.disk_gib);
+    let plan = partition::plan(disk, args);
+    if matches!(plan, Ok(Plan::Done) | Err(_)) {
+        lease.vm.expand = false;
+        lease.save()?;
+    }
+    if matches!(plan, Ok(Plan::Change(_) | Plan::Guest)) {
+        args.push_str(" systemd.wants=systemd-growfs-root.service");
+    }
+    let note = match plan {
+        Ok(Plan::Done) => return Ok(()),
+        Ok(Plan::Change(steps)) => {
+            tracing::info!("extending the root partition");
+            return steps.iter().try_for_each(|step| step.apply(disk));
+        }
+        Ok(Plan::Guest) => format!(
+            "{size} and its root partition was extended, but the guest did not extend its file system. BlueVM has asked it again. If df -h / still shows the old size, run this in the guest: sudo /usr/lib/systemd/systemd-growfs /"
+        ),
+        Ok(Plan::Hibernated) => format!(
+            "{size}, but the guest is hibernated. BlueVM extends the root partition once the guest has been shut down completely."
+        ),
+        Err(reason) => format!(
+            "{size}, but BlueVM did not extend the root partition: {reason:#}. The new space is at the end of the disk. Extend the partition and its file system inside the guest."
+        ),
+    };
+    tracing::warn!("{note}");
+    let _ = std::fs::write(lease.dir.join(ERROR), note);
+    Ok(())
 }
 
 fn resume(
@@ -319,6 +371,9 @@ pub fn run(
     display.tablet_ready.store(false, Ordering::Release);
     display.gpu_ready.store(false, Ordering::Release);
     display.clipboard_ready.store(false, Ordering::Release);
+    if let state @ Reclaim::Running = &mut *display.reclaim.lock().unwrap() {
+        *state = Reclaim::Failed("The guest stopped or restarted first".into());
+    }
     board.pci.close().context("close system disk")?;
     Ok(result)
 }

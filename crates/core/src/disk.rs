@@ -9,12 +9,22 @@ use std::{
     borrow::Borrow,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt},
+    ops::RangeInclusive,
+    os::windows::{
+        fs::{FileExt, MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
     path::Path,
     sync::{Arc, Mutex},
 };
 use vhdx::{CreateParams, DiskType, ReadRange, VhdxFile, VhdxParent, WriteRange};
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows_sys::Win32::{
+    Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+    System::{
+        IO::DeviceIoControl,
+        Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA},
+    },
+};
 
 mod flatten;
 
@@ -41,6 +51,33 @@ fn exclusive(path: &Path, writable: bool) -> Result<File> {
         .open(path)?)
 }
 
+/// Send a control code that returns no data.
+fn control<T>(file: &File, code: u32, input: Option<&T>) -> io::Result<()> {
+    let mut bytes = 0;
+    // SAFETY: the file and the typed input live through the synchronous call,
+    // and there is no output buffer.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            code,
+            input.map_or(std::ptr::null(), |i| std::ptr::from_ref(i).cast()),
+            input.map_or(0, |_| size_of::<T>() as u32),
+            std::ptr::null_mut(),
+            0,
+            &mut bytes,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn set_sparse(file: &File) -> io::Result<()> {
+    control::<()>(file, FSCTL_SET_SPARSE, None)
+}
+
 // Only a RAW file opened exclusively by Disk::open has a known writer.
 // A caller of Disk::raw may have retained another handle. VHDX owns its
 // own flush protocol, including its metadata and log tasks.
@@ -54,6 +91,8 @@ enum RawSync {
 struct Backing {
     file: File,
     raw_sync: RawSync,
+    /// Whether zeroed ranges give their space back to Windows.
+    sparse: bool,
 }
 
 impl Backing {
@@ -73,7 +112,33 @@ impl Image {
         Self(Arc::new(Mutex::new(Backing {
             file,
             raw_sync: RawSync::Untracked,
+            sparse: false,
         })))
+    }
+    /// Copying a VM's folder can lose this flag, and older layers never had it.
+    fn make_sparse(&self) {
+        let mut backing = self.0.lock().unwrap();
+        match set_sparse(&backing.file) {
+            Ok(()) => backing.sparse = true,
+            Err(error) => tracing::warn!(%error, "cannot free unused disk space"),
+        }
+    }
+    fn is_sparse(&self) -> bool {
+        self.0.lock().unwrap().sparse
+    }
+    /// Zero a range inside the file. NTFS frees its space in units of 64 KiB.
+    fn punch(&self, at: u64, len: u64) -> io::Result<()> {
+        let mut backing = self.0.lock().unwrap();
+        if backing.raw_sync == RawSync::Clean {
+            backing.raw_sync = RawSync::Dirty;
+        }
+        #[cfg(test)]
+        tests::check_write_budget()?;
+        let range = FILE_ZERO_DATA_INFORMATION {
+            FileOffset: at as i64,
+            BeyondFinalZero: (at + len) as i64,
+        };
+        control(&backing.file, FSCTL_SET_ZERO_DATA, Some(&range))
     }
     fn read(&self, at: u64, buf: &mut [u8]) -> io::Result<()> {
         let f = &mut self.0.lock().unwrap().file;
@@ -170,7 +235,14 @@ struct Layer {
 }
 
 impl Layer {
-    fn open(file: Image, id: Uuid, parent: Guid, capacity: u64, recover: bool) -> Result<Self> {
+    /// Growing a disk adds a larger layer, so sizes can only increase upwards.
+    fn open(
+        file: Image,
+        id: Uuid,
+        parent: Guid,
+        sizes: RangeInclusive<u64>,
+        recover: bool,
+    ) -> Result<Self> {
         let disk = block_on(
             VhdxFile::open(file.clone())
                 .allow_replay(recover)
@@ -178,7 +250,7 @@ impl Layer {
         )?;
         ensure!(disk.page_83_data() == guid(id), "wrong layer ID");
         ensure!(
-            disk.disk_size() == capacity && disk.logical_sector_size() == 512,
+            sizes.contains(&disk.disk_size()) && disk.logical_sector_size() == 512,
             "layer capacity or sector size mismatch"
         );
         let locator = block_on(disk.parent_locator())?.context("missing layer parent")?;
@@ -189,9 +261,48 @@ impl Layer {
         Ok(Self { file, disk })
     }
     fn writable(&mut self) -> Result<()> {
+        self.file.make_sparse();
         // The VHDX cache has two background tasks. close() drains both.
         let (_, driver) = DefaultPool::spawn_on_thread("bluevm-disk");
         self.disk = block_on(VhdxFile::open(self.file.clone()).writable(&driver))?;
+        Ok(())
+    }
+
+    /// Replace a range with zeros that take no space on the host. The layer
+    /// still hides whatever its parents hold there.
+    fn zero(&self, at: u64, len: u32) -> Result<()> {
+        let mut ranges = Vec::new();
+        let guard = block_on(self.disk.resolve_write(at, len, &mut ranges))?;
+        for range in ranges {
+            let (WriteRange::Data {
+                file_offset,
+                length,
+                ..
+            }
+            | WriteRange::Zero {
+                file_offset,
+                length,
+            }) = range;
+            self.file.punch(file_offset, length.into())?;
+        }
+        block_on(guard.complete())?;
+        Ok(())
+    }
+
+    /// Free what this layer stores itself. Snapshots still need the parents.
+    fn discard(&self, at: u64, len: u32) -> Result<()> {
+        let mut ranges = Vec::new();
+        drop(block_on(self.disk.resolve_read(at, len, &mut ranges))?);
+        for range in ranges {
+            if let ReadRange::Data {
+                guest_offset,
+                length,
+                ..
+            } = range
+            {
+                self.zero(guest_offset, length)?;
+            }
+        }
         Ok(())
     }
 
@@ -238,7 +349,7 @@ impl Layer {
             let len = (size - at).min(32 << 20) as u32;
             let _guard = block_on(self.disk.resolve_read(at, len, &mut ranges))?;
             for &range in &ranges {
-                let offset = match range {
+                match range {
                     ReadRange::Data {
                         guest_offset,
                         length,
@@ -246,19 +357,21 @@ impl Layer {
                     } => {
                         buf.resize(length as usize, 0);
                         self.file.read(file_offset, &mut buf)?;
-                        guest_offset
+                        for (run, empty) in flatten::runs(&buf) {
+                            let at = guest_offset + run.start as u64;
+                            if empty {
+                                dst.zero(at, run.len() as u32)?;
+                            } else {
+                                dst.write(at, &buf[run])?;
+                            }
+                        }
                     }
                     ReadRange::Zero {
                         guest_offset,
                         length,
-                    } => {
-                        buf.resize(length as usize, 0);
-                        buf.fill(0);
-                        guest_offset
-                    }
-                    ReadRange::Unmapped { .. } => continue,
-                };
-                dst.write(offset, &buf)?;
+                    } => dst.zero(guest_offset, length)?,
+                    ReadRange::Unmapped { .. } => (),
+                }
             }
         }
         Ok(())
@@ -267,42 +380,57 @@ impl Layer {
 
 pub struct Disk {
     base: Image,
+    base_size: u64,
+    /// Size of the topmost layer, or of the base without layers.
     capacity: u64,
     layers: Vec<Layer>,
+}
+
+/// Sizes in bytes that `vm.json` promises.
+#[derive(Clone, Copy)]
+pub(crate) struct Sizes {
+    pub base: u64,
+    pub disk: u64,
+}
+
+#[cfg(test)]
+impl Sizes {
+    fn same(size: u64) -> Self {
+        Self {
+            base: size,
+            disk: size,
+        }
+    }
 }
 
 impl Disk {
     /// Create an empty disk.raw in a new VM directory, never replacing an existing disk.
     pub fn create_sparse(dir: &Path, disk_gib: u32) -> Result<Self> {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_SPARSE};
         let disk = File::create_new(dir.join(DISK))?;
-        let mut bytes = 0;
-        // SAFETY: synchronous control on the newly-created file with no input/output buffers.
-        let ok = unsafe {
-            DeviceIoControl(
-                disk.as_raw_handle(),
-                FSCTL_SET_SPARSE,
-                std::ptr::null(),
-                0,
-                std::ptr::null_mut(),
-                0,
-                &mut bytes,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("sparse disk creation failed, use NTFS");
-        }
+        set_sparse(&disk).context("sparse disk creation failed, use NTFS")?;
         disk.set_len(u64::from(disk_gib) << 30)?;
         Self::raw(disk)
+    }
+
+    /// Lengthen disk.raw. Until `vm.json` follows, `open` ignores the new end.
+    pub(crate) fn extend_raw(dir: &Path, sizes: Sizes, size: u64) -> Result<()> {
+        let file = exclusive(&dir.join(DISK), true).context("open exclusive virtual disk")?;
+        let len = file.metadata()?.len();
+        ensure!(len >= sizes.base, "disk size mismatch");
+        // An interrupted attempt can have left a longer file behind.
+        set_sparse(&file).context("extending the disk needs a sparse file, use NTFS")?;
+        if len != size {
+            file.set_len(size)?;
+        }
+        file.sync_all()?;
+        Ok(())
     }
 
     pub fn raw(file: File) -> Result<Self> {
         let capacity = file.metadata()?.len();
         Ok(Self {
             base: Image::new(file),
+            base_size: capacity,
             capacity,
             layers: Vec::new(),
         })
@@ -311,7 +439,7 @@ impl Disk {
     pub(crate) fn open(
         dir: &Path,
         vm: Uuid,
-        capacity: u64,
+        sizes: Sizes,
         chain: &[Uuid],
         writable: bool,
         recover: bool,
@@ -320,8 +448,14 @@ impl Disk {
             exclusive(&dir.join(DISK), writable && chain.is_empty())
                 .context("open exclusive virtual disk")?,
         )?;
-        ensure!(disk.capacity == capacity, "disk size mismatch");
+        ensure!(
+            disk.capacity >= sizes.base && sizes.base <= sizes.disk,
+            "disk size mismatch"
+        );
+        disk.base_size = sizes.base;
+        disk.capacity = sizes.base;
         if writable && chain.is_empty() {
+            disk.base.make_sparse();
             disk.base.0.lock().unwrap().raw_sync = RawSync::Dirty;
         }
         for &id in chain {
@@ -333,12 +467,18 @@ impl Disk {
                 Image::new(file),
                 id,
                 disk.linkage(vm),
-                capacity,
+                disk.capacity..=sizes.disk,
                 head && recover,
             )
             .with_context(|| format!("verify layer {id}"))?;
+            disk.capacity = layer.disk.disk_size();
             disk.layers.push(layer);
         }
+        // A snapshot can be smaller. The guest's own disk cannot.
+        ensure!(
+            !writable || disk.capacity == sizes.disk,
+            "disk size mismatch"
+        );
         if writable && let Some(top) = disk.layers.last_mut() {
             top.writable()?;
         }
@@ -353,7 +493,15 @@ impl Disk {
 
     /// Create an unpublished child. Consolidation replays all overlays onto
     /// an empty child of the RAW base without ever opening an ancestor for write.
-    pub(crate) fn child(&self, dir: &Path, vm: Uuid, id: Uuid, compact: bool) -> Result<()> {
+    pub(crate) fn child(
+        &self,
+        dir: &Path,
+        vm: Uuid,
+        id: Uuid,
+        size: u64,
+        compact: bool,
+    ) -> Result<()> {
+        ensure!(size >= self.capacity, "a disk cannot shrink");
         let parent = if compact { guid(vm) } else { self.linkage(vm) };
         let path = dir.join(filename(id));
         let file = Image::new(
@@ -366,14 +514,14 @@ impl Disk {
         );
         let result = (|| -> Result<()> {
             let mut params = CreateParams {
-                disk_size: self.capacity,
+                disk_size: size,
                 disk_type: DiskType::Differencing(VhdxParent::new(parent)),
                 page_83_data: guid(id),
                 ..Default::default()
             };
             block_on(vhdx::create(&file, &mut params))?;
             file.sync()?;
-            let mut child = Layer::open(file.clone(), id, parent, self.capacity, false)?;
+            let mut child = Layer::open(file.clone(), id, parent, size..=size, false)?;
             if compact {
                 child.writable()?;
                 let copied = self
@@ -427,6 +575,16 @@ impl Disk {
     }
 
     fn read_aligned(&self, layers: &[Layer], at: u64, buf: &mut [u8]) -> Result<()> {
+        let size = layers
+            .last()
+            .map_or(self.base_size, |layer| layer.disk.disk_size());
+        // Nothing was ever written past the end of a smaller parent.
+        let inside = size.saturating_sub(at).min(buf.len() as u64) as usize;
+        let (buf, beyond) = buf.split_at_mut(inside);
+        beyond.fill(0);
+        if buf.is_empty() {
+            return Ok(());
+        }
         let Some((layer, parents)) = layers.split_last() else {
             return Ok(self.base.read(at, buf)?);
         };
@@ -462,6 +620,46 @@ impl Disk {
                     let i = (guest_offset - at) as usize;
                     self.read_aligned(parents, guest_offset, &mut buf[i..i + length as usize])?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace a range with zeros without storing them.
+    pub fn zero(&self, at: u64, len: u64) -> Result<()> {
+        self.punch(at, len, false)
+    }
+
+    /// Give up the contents of a range, which can read as anything afterwards.
+    /// Only the space that no snapshot needs is freed.
+    pub fn discard(&self, at: u64, len: u64) -> Result<()> {
+        self.punch(at, len, true)
+    }
+
+    fn punch(&self, at: u64, len: u64, discard: bool) -> Result<()> {
+        ensure!(
+            at <= self.capacity && len <= self.capacity - at,
+            "I/O beyond disk"
+        );
+        ensure!(
+            at.is_multiple_of(512) && len.is_multiple_of(512),
+            "unaligned disk write"
+        );
+        let top = self.layers.last();
+        let file = top.map_or(&self.base, |layer| &layer.file);
+        if len == 0 || discard && !file.is_sparse() {
+            return Ok(());
+        }
+        let Some(layer) = top else {
+            return Ok(self.base.punch(at, len)?);
+        };
+        const STEP: u64 = 1 << 30;
+        for start in (at..at + len).step_by(STEP as usize) {
+            let part = (at + len - start).min(STEP) as u32;
+            if discard {
+                layer.discard(start, part)?;
+            } else {
+                layer.zero(start, part)?;
             }
         }
         Ok(())
