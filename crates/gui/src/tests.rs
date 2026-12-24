@@ -633,7 +633,7 @@ fn render_view(name: &str) {
             size_bytes: 3_322_363_904,
             sha256: "0123456789abcdef".repeat(4),
         });
-        item.error = Some("The virtual disk has no Linux system that BlueVM can start. It contains Btrfs, which BlueVM cannot read. BlueVM started the installer again. Complete the installation with /boot on an ext4 partition, without encryption or LVM.".into());
+        item.error = Some("The virtual disk has no Linux system that BlueVM can start. It contains a Btrfs volume without a boot menu. BlueVM started the installer again. Complete the installation without encryption.".into());
     }
     if running {
         app.items[0].vm.installed = true
@@ -695,7 +695,7 @@ fn render_view(name: &str) {
                 size,
                 app.view(),
             );
-            let path = format!("../../target/ui/v019-{name}-{mode}-{label}");
+            let path = format!("../../target/ui/v020-{name}-{mode}-{label}");
             assert!(
                 ui.snapshot(&theme).unwrap().matches_image(&path).unwrap(),
                 "Remove stale snapshot to review changes to {path}"

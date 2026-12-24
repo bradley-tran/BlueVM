@@ -11,6 +11,14 @@ const PAGE: usize = 4096;
 /// Disks grow by whole GiB, and a file system can leave out a short end.
 const SLACK: u64 = 256 << 20;
 const PROTECTIVE: u8 = 0xee;
+/// MBR type of a partition for a Linux file system.
+const LINUX: u8 = 0x83;
+/// MBR types of partitions that hold logical partitions.
+const EXTENDED: [u8; 3] = [0x05, 0x0f, 0x85];
+/// MBR types of FAT and LVM, where a `/boot` can be as well.
+const OTHERS: [u8; 5] = [0x0b, 0x0c, 0x0e, 0xef, 0x8e];
+/// Linux numbers fewer logical partitions than this.
+const MAX_LOGICAL: usize = 128;
 
 #[cfg(test)]
 #[path = "partition_tests.rs"]
@@ -228,21 +236,85 @@ impl Table {
     }
 }
 
-/// Partitions that can hold a Linux file system, as offset and length in bytes.
-pub fn partitions(disk: &Disk) -> Result<Vec<(u64, u64)>> {
+/// A partition that can hold a `/boot`, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Partition {
+    pub start: u64,
+    pub len: u64,
+    /// Meant for a Linux file system, as far as the table tells.
+    pub linux: bool,
+}
+
+/// The partitions that can hold a `/boot`. Logical ones come last.
+pub fn partitions(disk: &Disk) -> Result<Vec<Partition>> {
     let sectors = disk.capacity() / SECTOR;
     let Some(table) = Table::read(disk)? else {
         return Ok(Vec::new());
     };
-    let mut slots = table.slots(sectors)?;
-    slots.retain(|slot| slot.kind.is_none_or(|kind| kind == 0x83));
-    slots
-        .iter()
-        .map(|slot| {
-            ensure!(slot.start > 0 && slot.end() <= sectors, "MBR outside disk");
-            Ok((slot.start * SECTOR, slot.len * SECTOR))
-        })
-        .collect()
+    let slots = table.slots(sectors)?;
+    let wanted = |slot: &Slot| {
+        slot.kind
+            .is_none_or(|kind| kind == LINUX || OTHERS.contains(&kind))
+    };
+    let mut found = Vec::new();
+    for slot in slots.iter().filter(|slot| wanted(slot)) {
+        let inside = slot.start > 0 && slot.end() <= sectors;
+        let linux = slot.kind.is_none_or(|kind| kind == LINUX);
+        ensure!(inside || !linux, "MBR outside disk");
+        if inside {
+            found.push(*slot);
+        }
+    }
+    for slot in &slots {
+        if slot.kind.is_some_and(|kind| EXTENDED.contains(&kind)) && slot.end() <= sectors {
+            match logical(disk, slot) {
+                Ok(more) => found.extend(more.into_iter().filter(wanted)),
+                Err(e) => tracing::warn!("skipping logical partitions: {e:#}"),
+            }
+        }
+    }
+    let partition = |slot: Slot| Partition {
+        start: slot.start * SECTOR,
+        len: slot.len * SECTOR,
+        linux: slot.kind.is_none_or(|kind| kind == LINUX),
+    };
+    Ok(found.into_iter().map(partition).collect())
+}
+
+/// Logical partitions form a chain: each table holds one of them, relative to
+/// itself, and the place of the next table, relative to the extended partition.
+fn logical(disk: &Disk, extended: &Slot) -> Result<Vec<Slot>> {
+    let mut found = Vec::new();
+    let mut tables = vec![extended.start];
+    while let Some(&at) = tables.last() {
+        let mut table = [0; SECTOR as usize];
+        disk.read_at(at * SECTOR, &mut table)?;
+        if table[510..] != [0x55, 0xaa] {
+            break;
+        }
+        let mut next = None;
+        for slot in Table::mbr_slots(&table) {
+            if slot.kind.is_some_and(|kind| EXTENDED.contains(&kind)) {
+                next = next.or(Some(extended.start + slot.start));
+            } else {
+                let start = at + slot.start;
+                if slot.start > 0 && start + slot.len <= extended.end() {
+                    found.push(Slot { start, ..slot });
+                }
+            }
+        }
+        match next {
+            Some(next)
+                if next < extended.end()
+                    && !tables.contains(&next)
+                    && tables.len() < MAX_LOGICAL =>
+            {
+                tables.push(next);
+            }
+            _ => break,
+        }
+    }
+    Ok(found)
 }
 
 /// The UUID and size in bytes of a file system that Linux can grow in use.
@@ -329,7 +401,7 @@ pub fn plan(disk: &Disk, args: &str) -> Result<Plan> {
         .context("the guest does not start its root file system by UUID")?;
     let mut found = Vec::new();
     for (i, slot) in slots.iter().enumerate() {
-        if slot.kind.is_none_or(|kind| kind == 0x83)
+        if slot.kind.is_none_or(|kind| kind == LINUX)
             && let Some((uuid, size)) = file_system(disk, slot)?
             && uuid == id
         {

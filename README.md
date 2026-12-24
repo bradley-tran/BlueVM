@@ -16,9 +16,9 @@ BlueVM is an experimental virtual machine manager for Windows. Its Rust engine r
 
 4. Open **bluevm-gui.exe**, choose **New VM**, name the VM and browse to the ISO or drop it onto the window. All guests default to 2 vCPUs, a 32 GiB sparse RAW disk on NTFS, a 1280×720 desktop, audio playback, bidirectional shared clipboard and IPv4 NAT. A manual memory choice takes precedence. For Ubuntu, BlueVM warns if you choose fewer than 2 vCPUs, less than 6144 MiB RAM or a disk under 25 GiB. You can still save the configuration. Leave enough free host space for the disk to grow.
 5. Choose **Create VM**, then **Start VM**. Click the console to focus the guest keyboard. Press **Right Ctrl** to release input.
-6. Install to the new virtual system disk `/dev/vda`. The read-only installer is `/dev/vdb`. Leave encryption and LVM off.
-   - **Debian:** open **Install Debian** and choose **Erase disk**. Use ext4 and keep `/boot` on the root partition.
-   - **Ubuntu:** select **Install Ubuntu**, **Interactive installation**, then **Erase disk and install Ubuntu**. Use ext4 and keep `/boot` on the root partition.
+6. Install to the new virtual system disk `/dev/vda`. The read-only installer is `/dev/vdb`. Leave encryption off.
+   - **Debian:** open **Install Debian** and choose **Erase disk**.
+   - **Ubuntu:** select **Install Ubuntu**, **Interactive installation**, then **Erase disk and install Ubuntu**. LVM under **Advanced features** works too, but BlueVM cannot [enlarge the root](#give-a-vm-a-larger-disk) later.
    - **Fedora:** select **Install Fedora Linux** and keep **Use entire disk**. The default layout works: an ext4 `/boot` partition and a Btrfs root.
 7. Complete installation and restart. BlueVM reads the installed kernel and matching initrd directly from the system disk, including after updates and snapshot restores. The ISO is no longer needed. Live-session changes are temporary.
 
@@ -37,20 +37,24 @@ BlueVM can start other x86-64 Linux ISOs, but it cannot verify them. Choose the 
 
 BlueVM records the SHA-256 of the file when you create the VM and shows it in the manager and in `info`. **Compare it with the publisher's checksum before you install.** BlueVM checks the file against the recorded hash before each live boot, so a changed file is refused. A damaged copy of a verified installer is refused too, even with `--allow-unverified`.
 
-There is no firmware or boot menu. BlueVM starts the first entry in the ISO's own menu that has a kernel and an initrd. After installation, it starts the entry that the installed system would boot by default. For this to work, install with:
+There is no firmware or boot menu. BlueVM starts the first entry in the ISO's own menu that has a kernel and an initrd. For MX Linux, it takes the entry with systemd. After installation, it starts the entry that the installed system would boot by default. If you change `GRUB_DEFAULT`, use `saved` or the ID or title of an entry, because BlueVM ignores positions such as `1>2`. The default partitions of most installers work, because BlueVM reads:
 
-- `/boot` on ext4, either on the root partition or on its own. The root can use another file system.
-- GRUB or Boot Loader Specification entries in `/boot`.
-- No disk encryption and no LVM.
+- **File systems:** ext4, XFS, Btrfs with its subvolumes and snapshots, and FAT for a separate `/boot`. They can be on LVM volumes.
+- **Boot menus:** GRUB, Limine, Syslinux and Boot Loader Specification entries.
+- **No disk encryption.** BlueVM cannot unlock the kernel, and a [suspended VM](#suspend-and-resume) or snapshot would keep the disk's key in its saved memory.
 
 If BlueVM cannot start the installed system, it starts the installer again and explains what it found on the disk in the manager and in `last-error.txt`.
 
 | Guest | What to expect |
 | --- | --- |
 | Linux Mint 27 Cinnamon, Fedora KDE 45 | Tested with the default installation. |
-| AlmaLinux 10, openSUSE Tumbleweed | Not tested. BlueVM can read the ISO's boot menu. Choose ext4 for `/boot`, because the installer may default to XFS or Btrfs. |
-| Arch Linux | Not tested. BlueVM can read the ISO's boot menu. Install GRUB and keep `/boot` on ext4. |
-| Debian network installer | Not tested. It may not find its own packages, because the ISO is attached as a virtio disk. |
+| AlmaLinux 10.3 | Tested with the default installation: XFS on LVM. |
+| openSUSE Tumbleweed 20261223 | Tested with the default installation: Btrfs with snapshots. After `snapper rollback`, BlueVM starts the system that you went back to. |
+| Arch Linux 2026.12.01 | Tested with `archinstall`, its suggested partitions, Btrfs and GRUB. |
+| CachyOS 261123 | Tested with the default installation: Btrfs and Limine. |
+| MX Linux 25.4 Fluxbox | Tested with a regular installation on the entire disk. The live session does not mount shared folders by itself. |
+| Debian 13.8 network installer | Tested with the default installation. |
+| Other distributions | Not tested. Without systemd, [mount shared folders](#shared-folders) yourself. |
 | Windows, BSD | Not supported. |
 
 ## CLI
@@ -104,7 +108,7 @@ Suspend saves the memory of a running VM to disk and stops it. Resume continues 
 - **Clock:** BlueVM sets the guest's clock after a resume if the guest runs the QEMU guest agent. Fedora Workstation includes it. On Debian and Ubuntu, run `sudo apt install qemu-guest-agent` once. Without the agent, the clock is behind until the guest synchronizes it.
 - **Same PC:** a saved state only resumes on the same processor, with the disk exactly as it was. BlueVM refuses anything else and keeps the saved state.
 
-**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it. v0.16 and newer refuse a state from v0.15 and keep it, so you can still resume it with v0.15. v0.19 resumes VMs that were suspended with v0.16 or newer. Do not resume a VM with an older version than the one that suspended it.
+**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it. v0.16 and newer refuse a state from v0.15 and keep it, so you can still resume it with v0.15. v0.20 resumes VMs that were suspended with v0.16 or newer. Do not resume a VM with an older version than the one that suspended it.
 
 ## Clone a VM
 
@@ -142,8 +146,8 @@ Shut down the guest, open **Settings** and enter a larger **Disk (GiB)**, or use
 
 At the next start, BlueVM extends the guest's root partition, and the guest extends its file system while it boots. `df -h /` then shows the new size. There is nothing to do in the guest.
 
-- **Supported layouts:** the root has to be on ext4, Btrfs or XFS and has to be the last partition, or be followed only by a swap partition. BlueVM moves that swap partition to the new end of the disk. It keeps its size and UUID. The default installations of Debian, Ubuntu, Fedora and Linux Mint fit.
-- **Other layouts stay unchanged**, for example with a separate `/home` after the root. The disk is larger, but its new space is unused. The manager and `last-error.txt` give the reason. Extend the partitions inside the guest, for example with GParted.
+- **Supported layouts:** the root has to be on ext4, Btrfs or XFS and has to be the last partition, or be followed only by a swap partition. BlueVM moves that swap partition to the new end of the disk. It keeps its size and UUID. The default installations of Debian, Ubuntu, Fedora, Linux Mint, Arch Linux, openSUSE Tumbleweed, CachyOS and MX Linux fit.
+- **Other layouts stay unchanged**, for example with a separate `/home` after the root, or with the root on LVM as in the default installation of AlmaLinux. The disk is larger, but its new space is unused. The manager and `last-error.txt` give the reason. Extend the partitions inside the guest, for example with GParted.
 - **A disk cannot shrink**, so choose the size with care. The new space takes nothing on Windows until the guest uses it.
 - **With snapshots**, a larger disk starts a new layer. At eight active layers, consolidate first. Snapshots keep their old size. If you restore or clone one, the disk keeps the larger size and the guest is extended again.
 - **v0.15 and older refuse to start a VM that has grown while it had snapshots.** They show `disk size mismatch` and leave the disk alone. Do not change the settings of such a VM with them.
@@ -353,7 +357,7 @@ In **New VM** or **Settings**, open **Shared folders**, choose **Add shared fold
 - BlueVM passes `systemd.mount-extra=bluevm:/mnt/shared:virtiofs:defaults,nofail` to every guest, so the share root mounts automatically at `/mnt/shared` without editing `/etc/fstab`. Each folder appears at `/mnt/shared/<name>`. Without shared folders, `/mnt/shared` is empty.
 - **In a running guest, changes take effect at once.** An open file manager may only show them after a refresh. If you remove a folder or choose another Windows path for it, programs with open files there get the error `Stale file handle`. If you make a folder read-only, programs can no longer write to files that they had open. Close files in the guest first, so that nothing unsaved is lost.
 - A VM that was suspended with v0.17 or older while it had no shared folders gets its first one after the guest restarts.
-- If you need to mount manually inside the guest, run `sudo mkdir -p /mnt/shared && sudo mount -t virtiofs bluevm /mnt/shared`.
+- **A guest without systemd**, for example Void or Alpine, does not mount the folders by itself. Neither does the live session of MX Linux. Run `sudo mkdir -p /mnt/shared && sudo mount -t virtiofs bluevm /mnt/shared`. To repeat that at every start, add the line `bluevm /mnt/shared virtiofs defaults,nofail 0 0` to `/etc/fstab`.
 - Read-only folders strip write permission bits and reject writes with `EROFS` on the host, including writes attempted as `root`.
 - Host symlinks and NTFS junctions are exposed as symbolic links and are never traversed outside the anchored share directory on Windows. Sharing a VM's own storage directory is disallowed, and a writable share cannot be an ancestor of the VM's storage directory.
 - Removing a share only removes the VM mapping; host files are never deleted. If a configured Windows folder is moved or deleted while the VM is stopped, `list` and the manager still open cleanly, while starting the VM reports which folder is missing.
@@ -400,7 +404,7 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 ## Limits and troubleshooting
 
 - BlueVM directly boots Linux with a `virtio-gpu` 2D display (or optional fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices.
-- Keep `/boot` on ext4. Debian and Ubuntu need it on the root partition. Disk encryption, LVM, guests other than Linux, firmware boot, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), microphone/audio capture, per-endpoint host audio selection, rich-text/HTML or file drag-and-drop clipboard transfers and USB are outside v0.19.
+- Disk encryption, guests other than Linux, firmware boot, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), microphone/audio capture, per-endpoint host audio selection, rich-text/HTML or file drag-and-drop clipboard transfers and USB are outside v0.20.
 - All 1–8 vCPU guests require WHP Local APIC (`xAPIC`) emulation. BlueVM provides a 24-pin Intel `82093AA` I/O APIC (`0xfec0_0000`), ACPI `DSDT` `_PRT` INTx routing (GSIs 16–23), and per-device MSI-X vectors across all vCPUs. All Virtio devices use the modern Virtio 1.0 PCI transport, including multi-queue `virtio-blk` (`1af4:1042`, one queue and vector per vCPU on `/dev/vda`), `virtio-net` (`1af4:1041`, split RX/TX vectors), and `virtio-rng` (`1af4:1044`, host entropy via Windows `BCryptGenRandom`). CPU hotplug and affinity controls are unavailable.
 - Networking supports IPv4 NAT and local TCP and UDP forwards. IPv6 forwarding, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.

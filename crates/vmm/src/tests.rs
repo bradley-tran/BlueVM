@@ -634,6 +634,10 @@ fn check_boot(
         InstallerId::Other => "BLUEVM_TEST_CUSTOM_ISO",
     };
     let iso = std::env::var_os(variable).context(variable)?;
+    if installer == InstallerId::Other {
+        // Arch Linux hides the messages that this test looks for.
+        ARGS.set("loglevel=7".into());
+    }
     let resolution = bluevm_core::Resolution::ALL[(cpus as usize - 1) % 3];
     let (width, height) = resolution.dimensions();
     let vm = lib.create(
@@ -732,7 +736,13 @@ fn check_boot(
                 }
                 // The initramfs can announce itself just after this check, so
                 // look twice. Give a resumed system time to show a problem.
+                // Some systems load these drivers only from their real root.
+                let drivers = installer != InstallerId::Other
+                    || ["virtio_gpu", "virtio_net"]
+                        .iter()
+                        .all(|d| output.contains(d));
                 let started = system_started(&output)
+                    && drivers
                     && (resumed == 0 || resumed_at.elapsed() > Duration::from_secs(30));
                 if started && was_started {
                     tx.send(Input::Force).unwrap();
