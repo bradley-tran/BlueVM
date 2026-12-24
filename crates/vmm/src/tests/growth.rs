@@ -52,23 +52,9 @@ fi
 echo passed
 "#;
 
-fn base64(data: &[u8]) -> String {
-    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for part in data.chunks(3) {
-        let bits =
-            part.iter().fold(0, |bits, &b| bits << 8 | u32::from(b)) << (8 * (3 - part.len()));
-        for i in 0..4 {
-            let digit = DIGITS[(bits >> (18 - 6 * i)) as usize & 63] as char;
-            out.push(if i <= part.len() { digit } else { '=' });
-        }
-    }
-    out
-}
-
 /// Kernel arguments that run `go` from the shared folder as root.
 pub(super) fn unit_args() -> String {
-    let unit = base64(
+    let unit = crate::boot::base64(
         b"[Unit]\nRequires=mnt-shared.mount\nAfter=mnt-shared.mount\n[Service]\nExecStart=/bin/sh /mnt/shared/work/go\n",
     );
     format!(

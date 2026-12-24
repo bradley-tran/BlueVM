@@ -193,6 +193,9 @@ impl Pci {
             net.poll(ram, sink);
         }
         self.tablet.poll(ram, sink);
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.poll(sink);
+        }
         if let Some(sound) = self.sound.as_mut() {
             sound.poll(ram, sink);
         }

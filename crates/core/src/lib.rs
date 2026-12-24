@@ -302,7 +302,31 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// A desktop that needs special care when the console changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Desktop {
+    Gnome,
+    Kde,
+}
 impl Vm {
+    /// The desktop of the installation image, unless it needs no special care.
+    /// Images outside the catalog only have their volume label to tell.
+    pub fn desktop(&self) -> Option<Desktop> {
+        let label = match (self.installer_id, &self.custom_iso) {
+            (InstallerId::Ubuntu | InstallerId::Fedora, _) => return Some(Desktop::Gnome),
+            (_, Some(custom)) => custom.label.to_lowercase(),
+            _ => return None,
+        };
+        // Debian Live only names the desktop as in `d-live 13.8.0 kd amd64`.
+        let has = |names: &[&str]| names.iter().any(|name| label.contains(name));
+        if has(&["kde", "plasma", "kubuntu", "neon", " kd "]) {
+            Some(Desktop::Kde)
+        } else if has(&["gnome", "fedora-ws", " gn "]) || label.starts_with("ubuntu ") {
+            Some(Desktop::Gnome)
+        } else {
+            None
+        }
+    }
     pub fn guest_name(&self) -> &str {
         match (self.installer_id.image(), &self.custom_iso) {
             (Some(image), _) => image.name,
@@ -797,7 +821,21 @@ mod tests {
         assert_eq!(custom.guest_name(), "Example 1.0");
         let copy: Vm = serde_json::from_value(serde_json::to_value(&custom)?)?;
         assert_eq!(copy.custom_iso, custom.custom_iso);
+        for (label, desktop) in [
+            ("Fedora-KDE-Live-45", Some(Desktop::Kde)),
+            ("Kubuntu 26.04.1 LTS amd64", Some(Desktop::Kde)),
+            ("d-live 13.8.0 kd amd64", Some(Desktop::Kde)),
+            ("d-live 13.8.0 gn amd64", Some(Desktop::Gnome)),
+            ("Ubuntu 26.10 amd64", Some(Desktop::Gnome)),
+            ("Xubuntu 26.04.1 LTS amd64", None),
+            ("Linux Mint 27 Cinnamon 64-bit", None),
+        ] {
+            custom.custom_iso.as_mut().unwrap().label = label.into();
+            assert_eq!(custom.desktop(), desktop, "{label}");
+        }
+        assert_eq!(vm.desktop(), None);
         custom.installer_id = InstallerId::Fedora;
+        assert_eq!(custom.desktop(), Some(Desktop::Gnome));
         assert!(custom.validate().is_err());
         legacy.as_object_mut().unwrap().remove("clipboard");
         let v09: Vm = serde_json::from_value(legacy.clone())?;

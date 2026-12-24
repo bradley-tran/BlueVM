@@ -21,7 +21,10 @@ use windows_sys::Win32::{
     Foundation::POINT,
     System::Threading::GetCurrentThreadId,
     UI::{
-        HiDpi::GetDpiForSystem,
+        HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
+            SetThreadDpiAwarenessContext,
+        },
         WindowsAndMessaging::{
             GetCursorPos, GetSystemMetrics, PostThreadMessageW, SM_CXFULLSCREEN, SM_CYFULLSCREEN,
             SetCursorPos, WM_NULL,
@@ -71,6 +74,7 @@ struct Screen {
     frame: image::Handle,
     width: u32,
     height: u32,
+    scale_factor: f32,
     cursor: Option<CursorOverlay>,
 }
 
@@ -102,18 +106,12 @@ impl Widget<Msg, Theme, iced::Renderer> for Screen {
             return;
         }
         let bounds = layout.bounds();
-        let scale = (bounds.width / self.width as f32).min(bounds.height / self.height as f32);
+        let shown = fit((self.width, self.height), bounds.size(), self.scale_factor);
+        let scale = shown.width / self.width as f32;
         if scale <= 0. {
             return;
         }
-        let w = self.width as f32 * scale;
-        let h = self.height as f32 * scale;
-        let display_rect = Rectangle {
-            x: bounds.x + (bounds.width - w) / 2.,
-            y: bounds.y + (bounds.height - h) / 2.,
-            width: w,
-            height: h,
-        };
+        let display_rect = shown + iced::Vector::new(bounds.x, bounds.y);
         renderer.draw_image(Image::new(self.frame.clone()), display_rect, display_rect);
         if let Some(c) = &self.cursor
             && c.width > 0
@@ -133,6 +131,17 @@ impl Widget<Msg, Theme, iced::Renderer> for Screen {
 impl<'a> From<Screen> for Element<'a, Msg> {
     fn from(screen: Screen) -> Self {
         Self::new(screen)
+    }
+}
+
+/// DPI of the primary monitor, where the console opens.
+pub fn system_dpi() -> u32 {
+    // SAFETY: changes only how this thread sees monitors, and only in this call.
+    unsafe {
+        let before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let dpi = GetDpiForSystem();
+        SetThreadDpiAwarenessContext(before);
+        dpi
     }
 }
 
@@ -158,37 +167,91 @@ fn gpu_window_size(frame: (u32, u32), available: Size, scale_factor: f32) -> Siz
     Size::new(content.width, content.height + TOOLBAR)
 }
 
-fn target_resolution(size: Size, fullscreen: bool, scale_factor: f32) -> Option<(u32, u32)> {
+fn dpi(scale_factor: f32) -> u32 {
+    (scale_factor * 96.).round() as u32
+}
+
+/// The size of the guest is a multiple of these. GNOME only offers the scales
+/// that divide the size of its screen, and falls back to another one otherwise.
+fn size_steps(desktop: Option<Desktop>, dpi: u32) -> (u32, u32) {
+    // The scale is `dpi / 96`, which GNOME needs in quarters or thirds.
+    let quotient = (1..=4).find(|q| (dpi * q).is_multiple_of(96));
+    match quotient {
+        Some(q) if desktop == Some(Desktop::Gnome) => {
+            let divisor = dpi * q / 96;
+            let step = |least: u32| (least..).step_by(least as usize).find(|n| n % divisor == 0);
+            (step(8).unwrap(), step(2).unwrap())
+        }
+        _ => (8, 2),
+    }
+}
+
+fn target_resolution(
+    size: Size,
+    fullscreen: bool,
+    scale_factor: f32,
+    desktop: Option<Desktop>,
+) -> Option<(u32, u32)> {
     let top = if fullscreen { 0. } else { TOOLBAR };
     let content_h = size.height - top;
     if size.width <= 0. || content_h <= 0. {
         return None;
     }
-    let w = ((size.width * scale_factor).round() as u32).clamp(640, 3840) & !7;
-    let h = ((content_h * scale_factor).round() as u32).clamp(480, 2160) & !1;
-    Some((w, h))
+    // Only a window can hide the narrow borders that larger steps leave.
+    let desktop = desktop.filter(|_| !fullscreen);
+    let (step_w, step_h) = size_steps(desktop, dpi(scale_factor));
+    let fit = |logical: f32, min: u32, max: u32, step: u32| {
+        let pixels = ((logical * scale_factor).round() as u32).clamp(min, max);
+        (pixels / step * step).max(min.next_multiple_of(step))
+    };
+    Some((
+        fit(size.width, 640, 3840, step_w),
+        fit(content_h, 480, 2160, step_h),
+    ))
+}
+
+/// Where a picture goes in an area of this size, in logical pixels. It is as
+/// large as possible, but one that almost fills the area keeps its own size on
+/// whole pixels of the monitor. Stretching it by a few pixels would only blur it.
+fn fit(frame: (u32, u32), area: Size, scale_factor: f32) -> Rectangle {
+    let (w, h) = (frame.0 as f32, frame.1 as f32);
+    let mut scale = (area.width / w).min(area.height / h);
+    if (0.9999..1.05).contains(&(scale * scale_factor)) {
+        scale = 1. / scale_factor;
+    }
+    let (width, height) = (w * scale, h * scale);
+    let center =
+        |outer: f32, inner: f32| ((outer - inner) / 2. * scale_factor).round() / scale_factor;
+    Rectangle {
+        x: center(area.width, width),
+        y: center(area.height, height),
+        width,
+        height,
+    }
 }
 
 // Iced supplies both the client size and mouse position in logical pixels,
-// including after a monitor DPI change. Match ContentFit::Contain exactly.
-fn position(frame_size: (u32, u32), size: Size, fullscreen: bool, p: Point) -> Option<(u16, u16)> {
+// including after a monitor DPI change. Match the picture exactly.
+fn position(
+    frame_size: (u32, u32),
+    size: Size,
+    fullscreen: bool,
+    scale_factor: f32,
+    p: Point,
+) -> Option<(u16, u16)> {
     let top = if fullscreen { 0. } else { TOOLBAR };
-    let (w, h) = frame_size;
-    if w == 0 || h == 0 {
+    if frame_size.0 == 0 || frame_size.1 == 0 || size.width <= 0. || size.height <= top {
         return None;
     }
-    let scale = (size.width / w as f32).min((size.height - top) / h as f32);
-    if scale <= 0. {
-        return None;
-    }
-    let width = w as f32 * scale;
-    let height = h as f32 * scale;
-    let x = (p.x - (size.width - width) / 2.) / width;
-    let y = (p.y - top - (size.height - top - height) / 2.) / height;
+    let area = Size::new(size.width, size.height - top);
+    let shown = fit(frame_size, area, scale_factor);
+    let x = (p.x - shown.x) / shown.width;
+    let y = (p.y - top - shown.y) / shown.height;
     if !(0.0..1.0).contains(&x) || !(0.0..1.0).contains(&y) {
         return None;
     }
-    Some(((x * 32768.) as u16, (y * 32768.) as u16))
+    let units = |part: f32| (part * 32768.).round().min(32767.) as u16;
+    Some((units(x), units(y)))
 }
 
 struct Console {
@@ -203,7 +266,8 @@ struct Console {
     cursor_pos: (i32, i32),
     cursor_size: (u32, u32),
     auto_resize: bool,
-    last_requested: (u32, u32),
+    /// Width, height and DPI.
+    last_requested: (u32, u32, u32),
     pending_resize: Option<(u32, u32, Instant)>,
     size: Size,
     scale_factor: f32,
@@ -240,7 +304,7 @@ impl Console {
             cursor_pos: (0, 0),
             cursor_size: (0, 0),
             auto_resize,
-            last_requested: initial_dims,
+            last_requested: (0, 0, 0),
             pending_resize: None,
             size: Size::ZERO,
             scale_factor: 1.,
@@ -270,7 +334,7 @@ impl Console {
         self.size = match self.shared.display_mode {
             DisplayMode::Gpu => {
                 let (available, scale_factor) = primary_client_size();
-                self.scale_factor = scale_factor;
+                self.set_scale(scale_factor);
                 // The guest may have changed modes while the console was closed.
                 let frame = self.shared.frame.lock().unwrap();
                 let (w, h) = self.shared.resolution.dimensions();
@@ -291,10 +355,21 @@ impl Console {
         self.shared.display.visible.store(true, Ordering::Release);
         task.discard()
     }
+    fn set_scale(&mut self, scale_factor: f32) {
+        self.scale_factor = scale_factor;
+        // For the next boot of the guest.
+        let dpi = dpi(scale_factor);
+        self.shared.display.dpi.store(dpi, Ordering::Release);
+    }
     fn schedule_resize(&mut self, since: Instant) {
         self.pending_resize = if self.auto_resize {
-            target_resolution(self.size, self.fullscreen, self.scale_factor)
-                .map(|(w, h)| (w, h, since))
+            target_resolution(
+                self.size,
+                self.fullscreen,
+                self.scale_factor,
+                self.shared.desktop,
+            )
+            .map(|(w, h)| (w, h, since))
         } else {
             None
         };
@@ -400,7 +475,8 @@ impl Console {
             self.frame = None;
             self.shown = None;
             self.frame_size = size;
-            self.last_requested = size;
+            let dpi = self.shared.display.dpi.load(Ordering::Acquire);
+            self.last_requested = (size.0, size.1, dpi);
             self.pending_resize = None;
             self.cursor_handle = None;
             self.cursor_gen = 0;
@@ -451,11 +527,13 @@ impl Console {
             && since.elapsed() >= RESIZE_DEBOUNCE
         {
             self.pending_resize = None;
-            if (w, h) != self.last_requested {
-                self.last_requested = (w, h);
+            let dpi = dpi(self.scale_factor);
+            if (w, h, dpi) != self.last_requested {
+                self.last_requested = (w, h, dpi);
                 self.send(Input::Resize {
                     width: w,
                     height: h,
+                    dpi,
                 });
             }
         }
@@ -501,7 +579,13 @@ impl Console {
         self.pointer = if self.reveal {
             None
         } else {
-            position(self.frame_size, self.size, self.fullscreen, p)
+            position(
+                self.frame_size,
+                self.size,
+                self.fullscreen,
+                self.scale_factor,
+                p,
+            )
         };
         if let Some(xy) = self.pointer {
             self.last = xy;
@@ -665,7 +749,7 @@ impl Console {
                 if let Some(id) = self.id {
                     // Moving monitors can change the pixel count at the same logical size.
                     if self.scale_factor != scale_factor {
-                        self.scale_factor = scale_factor;
+                        self.set_scale(scale_factor);
                         self.schedule_resize(Instant::now());
                     }
                     return window::size(id).map(Msg::Size);
@@ -728,6 +812,7 @@ impl Console {
                     frame: f.clone(),
                     width: self.frame_size.0,
                     height: self.frame_size.1,
+                    scale_factor: self.scale_factor,
                     cursor,
                 }
                 .into()
@@ -1002,13 +1087,22 @@ mod tests {
             for factor in [1., 1.25, 1.5, 2.] {
                 let size = Size::new(1600. / factor, 1000. / factor);
                 assert_eq!(
-                    position(dims, size, true, Point::new(800. / factor, 500. / factor)),
+                    position(
+                        dims,
+                        size,
+                        true,
+                        factor,
+                        Point::new(800. / factor, 500. / factor)
+                    ),
                     Some((16384, 16384))
                 );
-                assert_eq!(position(dims, size, true, Point::new(10., 10.)), None);
+                assert_eq!(
+                    position(dims, size, true, factor, Point::new(10., 10.)),
+                    None
+                );
             }
             assert_eq!(
-                position(dims, FRAMEBUFFER_WINDOW, false, Point::new(0., TOOLBAR)),
+                position(dims, FRAMEBUFFER_WINDOW, false, 1., Point::new(0., TOOLBAR)),
                 Some((0, 0))
             );
             assert_eq!(
@@ -1016,20 +1110,21 @@ mod tests {
                     dims,
                     FRAMEBUFFER_WINDOW,
                     false,
+                    1.,
                     Point::new(14., TOOLBAR - 1.)
                 ),
                 None
             );
             assert_eq!(
-                position(dims, FRAMEBUFFER_WINDOW, false, Point::new(1024., 200.)),
+                position(dims, FRAMEBUFFER_WINDOW, false, 1., Point::new(1024., 200.)),
                 None
             );
             assert_eq!(
-                position(dims, Size::new(1600., 720.), true, Point::new(5., 200.)),
+                position(dims, Size::new(1600., 720.), true, 1., Point::new(5., 200.)),
                 None
             );
             assert_eq!(
-                position(dims, Size::new(1600., 720.), true, Point::new(160., 0.)),
+                position(dims, Size::new(1600., 720.), true, 1., Point::new(160., 0.)),
                 Some((0, 0))
             );
         }
@@ -1039,6 +1134,7 @@ mod tests {
                 (800, 600),
                 Size::new(1200., 600.),
                 true,
+                1.,
                 Point::new(200., 0.)
             ),
             Some((0, 0))
@@ -1048,6 +1144,7 @@ mod tests {
                 (800, 600),
                 Size::new(1200., 600.),
                 true,
+                1.,
                 Point::new(600., 300.)
             ),
             Some((16384, 16384))
@@ -1057,6 +1154,7 @@ mod tests {
                 (800, 600),
                 Size::new(1200., 600.),
                 true,
+                1.,
                 Point::new(199., 300.)
             ),
             None
@@ -1080,7 +1178,10 @@ mod tests {
                     size,
                     Size::new(w as f32 / scale, h as f32 / scale + TOOLBAR)
                 );
-                assert_eq!(target_resolution(size, false, scale), Some(ui.frame_size));
+                assert_eq!(
+                    target_resolution(size, false, scale, None),
+                    Some(ui.frame_size)
+                );
             }
             // A smaller host window can report its opening size more than once.
             ui.scale_factor = 1.25;
@@ -1137,13 +1238,15 @@ mod tests {
         drop(ui.update(Msg::AutoResize));
         drop(ui.update(Msg::Event(Event::Window(window::Event::Rescaled(1.5)))));
         assert!(ui.pending_resize.is_none());
+        assert_eq!(ui.shared.display.dpi.load(Ordering::Acquire), 144);
         drop(ui.update(Msg::AutoResize));
         drop(ui.tick());
         assert!(matches!(
             rx.try_recv(),
             Ok(Input::Resize {
                 width: 1536,
-                height: 864
+                height: 864,
+                dpi: 144
             })
         ));
 
@@ -1153,20 +1256,107 @@ mod tests {
     }
 
     #[test]
-    fn debounced_resize_and_screen_cursor_overlay() {
+    fn a_monitor_with_the_same_pixels_but_another_dpi() {
+        let (mut ui, rx) = console();
+        ui.shared.display.gpu_ready.store(true, Ordering::Release);
+        let requests = |ui: &mut Console, logical: Size, scale: f32| {
+            drop(ui.update(Msg::Event(Event::Window(window::Event::Rescaled(scale)))));
+            drop(ui.update(Msg::Size(logical)));
+            ui.schedule_resize(Instant::now() - RESIZE_DEBOUNCE);
+            drop(ui.tick());
+            rx.try_iter()
+                .filter_map(|input| match input {
+                    Input::Resize { width, height, dpi } => Some((width, height, dpi)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        drop(ui.update(Msg::Fullscreen));
+        let size = |scale: f32| Size::new(1920. / scale, 1080. / scale);
+        assert_eq!(requests(&mut ui, size(1.25), 1.25), [(1920, 1080, 120)]);
+        assert_eq!(requests(&mut ui, size(1.25), 1.25), []);
+        assert_eq!(requests(&mut ui, size(1.5), 1.5), [(1920, 1080, 144)]);
+        // The guest starts again with the DPI that the runner noted for it.
+        ui.shared.boot.fetch_add(1, Ordering::AcqRel);
+        drop(ui.tick());
+        assert_eq!(ui.last_requested, (1600, 900, 144));
+    }
+
+    #[test]
+    fn gnome_gets_sizes_that_its_scale_divides() {
+        for percent in [100, 125, 150, 175, 200, 225, 250, 300, 350] {
+            let scale = percent as f32 / 100.;
+            let dpi = percent * 96 / 100;
+            let (w, h) = size_steps(Some(Desktop::Gnome), dpi);
+            assert!(w.is_multiple_of(8) && h.is_multiple_of(2), "{percent}%");
+            assert!((w * 100).is_multiple_of(percent) && (h * 100).is_multiple_of(percent));
+            assert!(w <= 72 && h <= 18, "{percent}%: {w}x{h}");
+            assert_eq!(size_steps(None, dpi), (8, 2));
+            assert_eq!(size_steps(Some(Desktop::Kde), dpi), (8, 2));
+
+            // Whatever is left over becomes a border, not a blurred picture.
+            for physical in [(1920, 947), (2560, 1381), (3840, 2051)] {
+                let area = Size::new(physical.0 as f32 / scale, physical.1 as f32 / scale);
+                let window = Size::new(area.width, area.height + TOOLBAR);
+                let gnome = Some(Desktop::Gnome);
+                let size = target_resolution(window, false, scale, gnome).unwrap();
+                assert!(size.0.is_multiple_of(w) && size.1.is_multiple_of(h));
+                let shown = fit(size, area, scale) * scale;
+                for (pixels, value) in [(size.0, shown.width), (size.1, shown.height)] {
+                    assert!(
+                        (pixels as f32 - value).abs() < 0.01,
+                        "{percent}%: {shown:?}"
+                    );
+                }
+                for start in [shown.x, shown.y] {
+                    assert!(
+                        (start - start.round()).abs() < 0.01,
+                        "{percent}%: {shown:?}"
+                    );
+                    assert!((0.0..=36.).contains(&start), "{percent}%: {shown:?}");
+                }
+            }
+        }
+        // Windows also allows a scale that GNOME does not know.
+        assert_eq!(size_steps(Some(Desktop::Gnome), 106), (8, 2));
+        // The smallest size stays large enough, and full screen has no borders.
+        let gnome = Some(Desktop::Gnome);
         assert_eq!(
-            target_resolution(Size::new(1366., 769. + TOOLBAR), false, 1.),
+            target_resolution(Size::new(200., 200.), false, 1.75, gnome),
+            Some((672, 490))
+        );
+        assert_eq!(
+            target_resolution(Size::new(1366., 768.), true, 1., gnome),
             Some((1360, 768))
         );
         assert_eq!(
-            target_resolution(Size::new(300., 200.), true, 1.),
+            target_resolution(Size::new(2560. / 1.5, 1440. / 1.5), true, 1.5, gnome),
+            Some((2560, 1440))
+        );
+        // A picture that is much smaller or larger than the window still fills it.
+        let area = Size::new(1600., 900.);
+        assert_eq!(fit((1280, 720), area, 1.).size(), area);
+        assert_eq!(fit((3200, 1800), area, 1.).size(), area);
+    }
+
+    #[test]
+    fn debounced_resize_and_screen_cursor_overlay() {
+        assert_eq!(
+            target_resolution(Size::new(1366., 769. + TOOLBAR), false, 1., None),
+            Some((1360, 768))
+        );
+        assert_eq!(
+            target_resolution(Size::new(300., 200.), true, 1., None),
             Some((640, 480))
         );
         assert_eq!(
-            target_resolution(Size::new(5000., 3000.), true, 1.),
+            target_resolution(Size::new(5000., 3000.), true, 1., None),
             Some((3840, 2160))
         );
-        assert_eq!(target_resolution(Size::new(800., TOOLBAR), false, 1.), None);
+        assert_eq!(
+            target_resolution(Size::new(800., TOOLBAR), false, 1., None),
+            None
+        );
 
         let (mut ui, rx) = console();
         // Window opened does NOT trigger resize.
@@ -1191,7 +1381,8 @@ mod tests {
             rx.try_recv(),
             Ok(Input::Resize {
                 width: 1440,
-                height: 900
+                height: 900,
+                dpi: 96
             })
         ));
 
