@@ -1,6 +1,9 @@
 //! Finds the kernel, initrd and arguments that a boot menu would start. Reads
-//! Boot Loader Specification entries and the static parts of a `grub.cfg`. It
-//! never runs GRUB scripts. All input comes from an untrusted disk or ISO.
+//! Boot Loader Specification entries, the static parts of a `grub.cfg` and the
+//! menus of Syslinux and Limine. It never runs GRUB scripts. All input comes
+//! from an untrusted disk or ISO.
+mod limine;
+mod syslinux;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 
@@ -12,6 +15,17 @@ pub trait BootFs {
     fn is_file(&self, path: &str) -> Result<bool>;
     /// Names of the files in a directory. A missing directory is empty.
     fn list(&self, dir: &str) -> Result<Vec<String>>;
+}
+impl BootFs for Box<dyn BootFs> {
+    fn read(&self, path: &str, cap: usize) -> Result<Option<Vec<u8>>> {
+        (**self).read(path, cap)
+    }
+    fn is_file(&self, path: &str) -> Result<bool> {
+        (**self).is_file(path)
+    }
+    fn list(&self, dir: &str) -> Result<Vec<String>> {
+        (**self).list(dir)
+    }
 }
 
 /// Paths are absolute on the volume that holds the menu.
@@ -28,6 +42,9 @@ pub struct BootEntry {
 type Env = HashMap<String, String>;
 const MAX_CONFIG: usize = 1 << 20;
 const MAX_ENTRIES: usize = 512;
+/// Files that one menu can consist of. This also ends files that include
+/// themselves.
+const MAX_FILES: usize = 32;
 
 fn text(fs: &impl BootFs, path: &str) -> Result<Option<String>> {
     let data = fs
@@ -46,12 +63,50 @@ pub fn media(fs: &impl BootFs) -> Result<Option<BootEntry>> {
         "/boot/grub2/grub.cfg",
         "/EFI/BOOT/grub.cfg",
     ] {
-        if let Some(cfg) = text(fs, path)? {
-            entries.extend(grub(&cfg, &Env::new()));
-        }
+        entries.extend(grub(fs, path, &Env::new())?.entries);
+    }
+    // These name the same files more plainly than a GRUB menu with scripts.
+    for path in syslinux::MEDIA {
+        entries.extend(syslinux::menu(fs, path)?);
     }
     entries.retain(|e| !e.args.split_whitespace().any(|a| a == "rd.live.check"));
+    antix(&mut entries);
+    anaconda(&mut entries);
     first_usable(fs, entries)
+}
+
+/// MX Linux and antiX only look for their files on USB and CD drives, unless
+/// told otherwise. MX can start with either of two init systems, and BlueVM's
+/// shared folders and display scaling need systemd.
+fn antix(entries: &mut [BootEntry]) {
+    let is_antix = |e: &BootEntry| e.kernel.to_ascii_lowercase().starts_with("/antix/");
+    for entry in entries.iter_mut().filter(|e| is_antix(e)) {
+        entry.args.push_str(" from=all");
+    }
+    let systemd = |e: &BootEntry| e.args.split_whitespace().any(|a| a.ends_with("/systemd"));
+    entries.sort_by_key(|e| is_antix(e) && !systemd(e));
+}
+
+/// The installer of Fedora Server, AlmaLinux and related systems uses text mode
+/// if there is any `console=` argument, and BlueVM always has one for its log.
+fn anaconda(entries: &mut [BootEntry]) {
+    for entry in entries {
+        let has = |name: &str| {
+            let mut args = entry.args.split_whitespace();
+            args.any(|a| a.split('=').next() == Some(name))
+        };
+        let chosen = [
+            "inst.text",
+            "inst.graphical",
+            "inst.cmdline",
+            "inst.vnc",
+            "inst.rdp",
+            "inst.ks",
+        ];
+        if has("inst.stage2") && !chosen.into_iter().any(has) {
+            entry.args.push_str(" inst.graphical");
+        }
+    }
 }
 
 /// The entry an installed system would boot, from the volume holding `/boot`.
@@ -64,10 +119,10 @@ pub fn installed(fs: &impl BootFs) -> Result<Option<BootEntry>> {
                 env.extend(grubenv(&block));
             }
         }
-        // A saved entry inside a submenu is written as "menu>entry".
+        // GRUB clears this choice for one start, which BlueVM cannot do.
+        env.remove("next_entry");
         let saved = env.get("saved_entry").cloned().unwrap_or_default();
-        let saved = saved.rsplit('>').next().unwrap_or_default();
-        let is_saved = |e: &BootEntry| !saved.is_empty() && (e.id == saved || e.title == saved);
+        let mut default = String::new();
 
         let mut entries = loader_entries(fs, prefix, &env)?;
         // Newest first. A rescue entry is version 0 and sorts last.
@@ -79,17 +134,32 @@ pub fn installed(fs: &impl BootFs) -> Result<Option<BootEntry>> {
             }))
         });
         for dir in ["grub", "grub2"] {
-            if let Some(cfg) = text(fs, &format!("{prefix}/{dir}/grub.cfg"))? {
-                entries.extend(grub(&cfg, &env));
+            let menu = grub(fs, &format!("{prefix}/{dir}/grub.cfg"), &env)?;
+            entries.extend(menu.entries);
+            if default.is_empty() {
+                default = menu.default;
             }
         }
+        for path in limine::INSTALLED {
+            entries.extend(limine::menu(fs, &format!("{prefix}{path}"))?);
+        }
+        for path in syslinux::INSTALLED {
+            entries.extend(syslinux::menu(fs, &format!("{prefix}{path}"))?);
+        }
         // Stable, so the order above decides between the other entries.
-        entries.sort_by_key(|e| !is_saved(e));
+        entries.sort_by_key(|e| (!is_chosen(e, &default), !is_chosen(e, &saved)));
         if let Some(entry) = first_usable(fs, entries)? {
             return Ok(Some(entry));
         }
     }
     Ok(None)
+}
+
+/// An entry inside a submenu is written as "menu>entry". Positions such as "1>2"
+/// name no entry, because the conditions around the entries are not evaluated.
+fn is_chosen(entry: &BootEntry, choice: &str) -> bool {
+    let choice = choice.rsplit('>').next().unwrap_or_default();
+    !choice.is_empty() && (entry.id == choice || entry.title == choice)
 }
 
 fn first_usable(fs: &impl BootFs, entries: Vec<BootEntry>) -> Result<Option<BootEntry>> {
@@ -280,70 +350,125 @@ fn statements(line: &str, env: &Env) -> Vec<Vec<String>> {
     all
 }
 
-/// Collect menu entries in file order, including those inside submenus.
-fn grub(cfg: &str, env: &Env) -> Vec<BootEntry> {
-    let mut env = env.clone();
-    // Generated menus use this for `--id` when GRUB supports it.
-    env.insert("menuentry_id_option".into(), "--id".into());
-    let mut entries: Vec<BootEntry> = Vec::new();
-    let mut open = false;
-    let mut conditions = 0usize;
-    // A trailing backslash joins lines.
-    for line in cfg.replace("\\\r\n", " ").replace("\\\n", " ").lines() {
-        for words in statements(line, &env) {
-            let skip = words
-                .iter()
-                .take_while(|w| matches!(w.as_str(), "then" | "else" | "do" | "{"))
-                .count();
-            let Some((command, words)) = words[skip..].split_first() else {
-                continue;
-            };
-            match command.as_str() {
-                "if" => conditions += 1,
-                "fi" => conditions = conditions.saturating_sub(1),
-                // Conditions are not evaluated, so what they set is unknown.
-                "set" if conditions == 0 => {
-                    if let Some((k, v)) = words.first().and_then(|w| w.split_once('=')) {
-                        env.insert(k.into(), v.into());
+/// Collect menu entries in the order of the menu, including those in submenus
+/// and in files that it includes.
+fn grub<'a, F: BootFs>(fs: &'a F, path: &str, env: &Env) -> Result<Grub<'a, F>> {
+    let mut menu = Grub {
+        fs,
+        entries: Vec::new(),
+        default: String::new(),
+        files: 1,
+        open: vec![path.into()],
+    };
+    if let Some(cfg) = text(fs, path)? {
+        let mut env = env.clone();
+        let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        env.insert("prefix".into(), dir.into());
+        // Generated menus use this for `--id` when GRUB supports it.
+        env.insert("menuentry_id_option".into(), "--id".into());
+        menu.run(&cfg, &mut env);
+    }
+    menu.entries.retain(|e| !e.kernel.is_empty());
+    Ok(menu)
+}
+
+struct Grub<'a, F> {
+    fs: &'a F,
+    entries: Vec<BootEntry>,
+    /// The last value that the menu sets for its default entry.
+    default: String,
+    files: usize,
+    /// The files being read, each included by the one before it.
+    open: Vec<String>,
+}
+
+impl<F: BootFs> Grub<'_, F> {
+    fn run(&mut self, cfg: &str, env: &mut Env) {
+        let mut open = false;
+        let mut conditions = 0usize;
+        // A trailing backslash joins lines.
+        for line in cfg.replace("\\\r\n", " ").replace("\\\n", " ").lines() {
+            for words in statements(line, env) {
+                let skip = words
+                    .iter()
+                    .take_while(|w| matches!(w.as_str(), "then" | "else" | "do" | "{"))
+                    .count();
+                let Some((command, words)) = words[skip..].split_first() else {
+                    continue;
+                };
+                match command.as_str() {
+                    "if" => conditions += 1,
+                    "fi" => conditions = conditions.saturating_sub(1),
+                    "set" => {
+                        if let Some((k, v)) = words.first().and_then(|w| w.split_once('=')) {
+                            if k == "default" && !v.is_empty() {
+                                self.default = v.into();
+                            }
+                            // Conditions are not evaluated, so what they set is unknown.
+                            if conditions == 0 {
+                                env.insert(k.into(), v.into());
+                            }
+                        }
                     }
-                }
-                "submenu" => open = false,
-                "menuentry" => {
-                    if entries.len() == MAX_ENTRIES {
-                        return entries;
+                    // An entry that opens another menu does not start Linux.
+                    "source" | "." | "configfile" if !open => {
+                        if let Some(name) = words.first() {
+                            self.include(&path(name), env);
+                        }
                     }
-                    entries.push(menu_entry(words));
-                    open = true;
-                }
-                "linux" | "linuxefi" | "linux16" if open => {
-                    let entry = entries.last_mut().unwrap();
-                    // An entry can hold one line per platform. Use the first.
-                    if entry.kernel.is_empty()
-                        && let Some((kernel, args)) = words.split_first()
-                    {
-                        entry.kernel = path(kernel);
-                        entry.args = args
-                            .iter()
-                            .map(|a| match a.contains(char::is_whitespace) {
-                                true => format!("\"{}\"", a.replace('"', "")),
-                                false => a.clone(),
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" ");
+                    "submenu" | "}" => open = false,
+                    "menuentry" => {
+                        if self.entries.len() == MAX_ENTRIES {
+                            return;
+                        }
+                        self.entries.push(menu_entry(words));
+                        open = true;
                     }
-                }
-                "initrd" | "initrdefi" | "initrd16" if open => {
-                    let entry = entries.last_mut().unwrap();
-                    if entry.initrds.is_empty() {
-                        entry.initrds = words.iter().map(|w| path(w)).collect();
+                    "linux" | "linuxefi" | "linux16" if open => {
+                        let entry = self.entries.last_mut().unwrap();
+                        // An entry can hold one line per platform. Use the first.
+                        if entry.kernel.is_empty()
+                            && let Some((kernel, args)) = words.split_first()
+                        {
+                            entry.kernel = path(kernel);
+                            entry.args = args
+                                .iter()
+                                .map(|a| match a.contains(char::is_whitespace) {
+                                    true => format!("\"{}\"", a.replace('"', "")),
+                                    false => a.clone(),
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                        }
                     }
+                    "initrd" | "initrdefi" | "initrd16" if open => {
+                        let entry = self.entries.last_mut().unwrap();
+                        if entry.initrds.is_empty() {
+                            entry.initrds = words.iter().map(|w| path(w)).collect();
+                        }
+                    }
+                    _ => (),
                 }
-                _ => (),
             }
         }
     }
-    entries.retain(|e| !e.kernel.is_empty());
-    entries
+
+    /// Menus include optional files, so a missing one means nothing.
+    fn include(&mut self, path: &str, env: &mut Env) {
+        if self.files == MAX_FILES || self.open.iter().any(|open| open == path) {
+            return;
+        }
+        self.files += 1;
+        match text(self.fs, path) {
+            Ok(Some(cfg)) => {
+                self.open.push(path.into());
+                self.run(&cfg, env);
+                self.open.pop();
+            }
+            Ok(None) => (),
+            Err(error) => tracing::warn!("skipping a part of the boot menu: {error:#}"),
+        }
+    }
 }
 
 fn menu_entry(words: &[String]) -> BootEntry {
@@ -373,9 +498,9 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    struct Files(BTreeMap<String, String>);
+    pub struct Files(pub BTreeMap<String, String>);
     impl Files {
-        fn new(files: &[(&str, &str)]) -> Self {
+        pub fn new(files: &[(&str, &str)]) -> Self {
             Self(
                 files
                     .iter()
@@ -463,6 +588,31 @@ menuentry "Test this media & start Fedora-Workstation-Live" --class fedora {
     }
 
     #[test]
+    fn anaconda_media_keeps_its_graphical_mode() {
+        let menu = |args: &str| {
+            format!(
+                "menuentry 'Install AlmaLinux 10.3' --class red {{\n\tlinux /images/pxeboot/vmlinuz {args} quiet\n\tinitrd /images/pxeboot/initrd.img\n}}"
+            )
+        };
+        let check = |args: &str, expected: &str| {
+            let (kernel, initrd) = ("/images/pxeboot/vmlinuz", "/images/pxeboot/initrd.img");
+            let menu = menu(args);
+            let files = [
+                ("/boot/grub2/grub.cfg", &*menu),
+                (kernel, "k"),
+                (initrd, "i"),
+            ];
+            check_media(&files, kernel, initrd, expected);
+        };
+        let stage2 = "inst.stage2=hd:LABEL=AlmaLinux-10-3-x86_64-dvd";
+        check(stage2, &format!("{stage2} inst.graphical"));
+        for choice in ["inst.text", "inst.graphical", "inst.ks=hd:sr0:/ks.cfg"] {
+            let args = format!("{stage2} {choice}");
+            check(&args, &args);
+        }
+    }
+
+    #[test]
     fn mint_opensuse_and_debian_media() {
         check_media(
             &[
@@ -528,6 +678,79 @@ menuentry "Test this media & start Fedora-Workstation-Live" --class fedora {
             "/arch/initramfs-linux.img",
             "archisobasedir=arch archisosearchuuid=2026-12-01-16-10-24-00",
         );
+    }
+
+    #[test]
+    fn void_media_includes_its_menu() {
+        let grub = "insmod chain
+search --file --no-floppy --set=voidlive \"/boot/grub/grub_void.cfg\"
+source \"(${voidlive})/boot/grub/grub_void.cfg\"
+";
+        let menu = r#"export voidlive
+if [ -e "${prefix}/${grub_cpu}-${grub_platform}/all_video.mod" ]; then
+	insmod all_video
+fi
+default=linux
+if [ cpuid -l ]; then
+menuentry "Void Linux 6.12.11_1 (x86_64)" --id "linux"  {
+    set gfxpayload="keep"
+    linux (${voidlive})/boot/vmlinuz \
+        root=live:CDLABEL=VOID_LIVE ro init=/sbin/init \
+        rd.luks=0  rd.live.overlay.overlayfs=1  
+    initrd (${voidlive})/boot/initrd
+}
+fi
+"#;
+        check_media(
+            &[
+                ("/boot/grub/grub.cfg", grub),
+                ("/boot/grub/grub_void.cfg", menu),
+                ("/boot/vmlinuz", "k"),
+                ("/boot/initrd", "i"),
+            ],
+            "/boot/vmlinuz",
+            "/boot/initrd",
+            "root=live:CDLABEL=VOID_LIVE ro init=/sbin/init rd.luks=0 rd.live.overlay.overlayfs=1",
+        );
+    }
+
+    #[test]
+    fn included_menus_keep_their_place_and_end() {
+        let entry = |name: &str| format!("menuentry '{name}' {{\nlinux /{name}\ninitrd /i\n}}\n");
+        let main = format!(
+            "source $prefix/first.cfg\n{}. /last.cfg\nsource /gone.cfg\nsource\n\
+             menuentry 'Snapshots' {{\nconfigfile /other.cfg\n}}\n",
+            entry("main")
+        );
+        // Files that include each other, and one that is too large to read.
+        let first = format!("{}source /grub/grub.cfg\n", entry("first"));
+        let last = format!("{}source /large.cfg\n", entry("last"));
+        let files = Files::new(&[
+            ("/grub/grub.cfg", &main),
+            ("/grub/first.cfg", &first),
+            ("/last.cfg", &last),
+            ("/large.cfg", &"#".repeat(MAX_CONFIG + 1)),
+            ("/other.cfg", &entry("other")),
+        ]);
+        let entries = grub(&files, "/grub/grub.cfg", &Env::new()).unwrap().entries;
+        let kernels: Vec<_> = entries.iter().map(|e| e.kernel.as_str()).collect();
+        // An entry can open another menu, which is not the same as starting it.
+        assert_eq!(kernels, ["/first", "/main", "/last"]);
+
+        // A chain of files ends at the limit.
+        let chain: Vec<_> = (0..MAX_FILES + 5)
+            .map(|i| {
+                (
+                    format!("/{i}"),
+                    format!("source /{}\n{}", i + 1, entry("k")),
+                )
+            })
+            .collect();
+        let chain: Vec<_> = chain.iter().map(|(k, v)| (&**k, &**v)).collect();
+        let entries = grub(&Files::new(&chain), "/0", &Env::new())
+            .unwrap()
+            .entries;
+        assert_eq!(entries.len(), MAX_FILES);
     }
 
     const MACHINE: &str = "4f1d9a2be0c84d0c9a3a5d0e7b1c2d3e";
@@ -657,6 +880,31 @@ submenu 'Advanced options for Arch Linux' $menuentry_id_option 'gnulinux-advance
             let entry = installed(&fs).unwrap().unwrap();
             assert_eq!(entry.kernel, "/vmlinuz-linux-lts");
         }
+
+        // GRUB_DEFAULT can also name the entry. grub-mkconfig then writes this.
+        let default = |env: &str, choice: &str| {
+            let mut fs = Files(fs.0.clone());
+            fs.0.insert("/grub/grubenv".into(), env.into());
+            let set = format!("set default=\"{choice}\"");
+            let cfg = cfg.replace("set default=\"0\"", &set);
+            fs.0.insert("/grub/grub.cfg".into(), cfg);
+            installed(&fs).unwrap().unwrap().kernel
+        };
+        let lts = "gnulinux-advanced-ab>gnulinux-lts-ab";
+        assert_eq!(default("", lts), "/vmlinuz-linux-lts");
+        assert_eq!(
+            default("saved_entry=gnulinux-simple-ab", lts),
+            "/vmlinuz-linux-lts"
+        );
+        for position in ["0", "1>0"] {
+            assert_eq!(default("", position), "/vmlinuz-linux");
+        }
+        let saved = format!("saved_entry={lts}");
+        assert_eq!(default(&saved, "${saved_entry}"), "/vmlinuz-linux-lts");
+        assert_eq!(default(&saved, "1"), "/vmlinuz-linux-lts");
+        // A choice for one start is not used at all.
+        let next = format!("next_entry={lts}");
+        assert_eq!(default(&next, "${saved_entry}"), "/vmlinuz-linux");
     }
 
     #[test]
@@ -683,6 +931,11 @@ submenu 'Advanced options for Arch Linux' $menuentry_id_option 'gnulinux-advance
 
     #[test]
     fn malformed_menus_do_not_panic() {
+        let menu = |cfg: &str| {
+            grub(&Files::new(&[("/g", cfg)]), "/g", &Env::new())
+                .unwrap()
+                .entries
+        };
         let seeds = [
             "menuentry 'x' --id {\nlinux ($root/k \"a\ninitrd (\n}",
             "menuentry\nlinux\ninitrd\nset\nset =\nset a\nsubmenu\nfi\nfi\n}",
@@ -695,7 +948,7 @@ submenu 'Advanced options for Arch Linux' $menuentry_id_option 'gnulinux-advance
             // Every prefix also covers cuts inside quotes and variables.
             for end in (0..=seed.len()).filter(|&i| seed.is_char_boundary(i)) {
                 let part = &seed[..end];
-                for entry in grub(part, &Env::new()) {
+                for entry in menu(part) {
                     assert!(!entry.kernel.is_empty());
                 }
                 let _ = loader_entry("x", part, &Env::new());
@@ -703,7 +956,7 @@ submenu 'Advanced options for Arch Linux' $menuentry_id_option 'gnulinux-advance
             }
         }
         let many = "menuentry a {\nlinux /k\n}\n".repeat(MAX_ENTRIES * 2);
-        assert_eq!(grub(&many, &Env::new()).len(), MAX_ENTRIES);
+        assert_eq!(menu(&many).len(), MAX_ENTRIES);
         let large = "#".repeat(MAX_CONFIG + 1);
         assert!(media(&Files::new(&[("/boot/grub/grub.cfg", &large)])).is_err());
     }

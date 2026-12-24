@@ -12,8 +12,13 @@ bluevm-core.workspace = true
 consomme.workspace = true
 crc32c.workspace = true
 crc32fast.workspace = true
+embedded-io.workspace = true
 ext4-view.workspace = true
+fatfs.workspace = true
 fuse.workspace = true
+lambutter.workspace = true
+lamlvm.workspace = true
+lamxfs.workspace = true
 lx.workspace = true
 lxutil.workspace = true
 pal_async.workspace = true
@@ -28,4 +33,5 @@ windows-core.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
+ruzstd = "0.9"
 tempfile = "3"

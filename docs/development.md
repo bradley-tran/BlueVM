@@ -15,7 +15,7 @@ cargo test --workspace --locked
 
 The GUI and CLI start the `bluevm-runner.exe` beside them. After changing VM code, run `cargo build --workspace --locked` and start the VM again. Running `cargo run -p bluevm-gui` alone can leave an older runner in place. The debug profile optimizes the virtual machine monitor while keeping debug assertions enabled.
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.19.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.20.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
 ## Measuring RAW write performance
 
@@ -115,7 +115,7 @@ $env:BLUEVM_TEST_CUSTOM_ISO = (Resolve-Path .\linuxmint-27-cinnamon-64bit.iso).P
 cargo test --locked -p bluevm-vmm --lib -- --include-ignored --test-threads=1
 ```
 
-`BLUEVM_TEST_CUSTOM_ISO` can be any Linux ISO that is not in the catalog. On a host with enough free RAM for two guests, build once with `--no-run` and run the test binary twice at the same time with different test names. A complete Fedora or Debian matrix takes about two minutes per display mode. Do not compile or run other heavy work at the same time.
+`BLUEVM_TEST_CUSTOM_ISO` can be any Linux ISO that is not in the catalog, if its live system starts systemd and shows the messages of its drivers. Arch Linux, Fedora KDE and Linux Mint do. AlmaLinux, CachyOS and MX Linux hide these messages, and the installers of Debian and openSUSE do not use systemd, so start these by hand. On a host with enough free RAM for two guests, build once with `--no-run` and run the test binary twice at the same time with different test names. A complete Fedora or Debian matrix takes about two minutes per display mode. Do not compile or run other heavy work at the same time.
 
 The tests that end in `_suspend` cover suspend and resume. The boot tests suspend each guest as the kernel starts, in the initramfs and after systemd starts, at 1, 2, 4 and 8 vCPUs, and resume it with new host sessions. Their first attempt cannot write its file, so they also check that the guest continues after a failed save. `live_workload_suspend` suspends a Debian live guest 20 times while it writes checksummed files to its disk and to a shared folder, then verifies every file and runs `e2fsck`. It takes about four minutes.
 
@@ -141,6 +141,21 @@ cargo test --locked -p bluevm-vmm --lib -- --ignored --exact tests::growth::inst
 The boot checks stop at systemd. For release validation, complete each graphical installation and log into the installed desktop. Verify Xfce on Debian and GNOME Wayland on Ubuntu and Fedora at all three resolutions. Check that the tablet appears in `/proc/bus/input/devices` and verify edge alignment, scrolling, dragging, and clicks near the letterbox bars. Switch between seamless and captured input. Test keyboard focus, Right Ctrl, fullscreen, and moving the console between monitors with different scaling. Close and reopen it from the other client and check the manager preview. [Measure frame delivery](#measuring-frame-delivery) during continuous movement at 1080p, then check the reduced sampling rate with the console closed.
 
 Install Fedora with its default layout and confirm that BlueVM boots it from the separate ext4 `/boot`. Update the kernel, reboot and check `uname -r`. Then choose the older kernel with `sudo grubby --set-default` and confirm that BlueVM follows it. Install Linux Mint and Fedora KDE with `--allow-unverified`. Leave a disk with only a Btrfs partition and confirm that the installer starts again and that `last-error.txt` and the manager explain why. On an installed Fedora and Ubuntu desktop, choose **Shut down** in the manager and confirm that GNOME powers off instead of suspending.
+
+Install AlmaLinux, openSUSE Tumbleweed, Arch Linux (`archinstall` with Btrfs), CachyOS, MX Linux and Debian from the network installer with their default partitions, and Ubuntu with LVM. They cover `/boot` on XFS, Btrfs, FAT and ext4, roots on LVM, and GRUB, Limine and Boot Loader Specification menus. For each of them:
+
+- Boot without the ISO, use a shared folder in both directions, suspend and resume, restore a snapshot with memory, boot a clone, and shut down from the manager.
+- Install another kernel, choose it as the default with the distribution's own tool, and compare `uname -r`. Then go back.
+- On Tumbleweed, also run `snapper rollback` and confirm that BlueVM starts the new default snapshot. On MX, set `GRUB_DEFAULT` to the ID of an entry.
+- On AlmaLinux and Tumbleweed, copy a kernel, write a menu entry for it, run `sync` and force the VM off at once. BlueVM then has to read the newest files from the file system's log.
+
+The small volumes for `volume_tests.rs` come from [make.sh](../crates/vmm/src/tests/volumes/make.sh), which runs in a disposable Debian guest. Run it again only to add a case, because each run creates different file systems.
+
+To check that no completed disk request gets lost, run this in a guest with 6 vCPUs and `fio`. Each CPU submits two reads and waits for both. The run has to end after 80 seconds. Without the barrier in `virtio::publish`, which v0.19 and older lack, `fio` hung in all three of our runs, because one read waited for an interrupt that did not come. With it, the longest wait in 8.9 million reads was 9 ms:
+
+```bash
+sudo fio --name=pairs --filename=/dev/vda --readonly --rw=randread --size=4G --bs=32k --direct=1 --ioengine=libaio --iodepth=2 --iodepth_batch_submit=2 --iodepth_batch_complete_min=2 --iodepth_batch_complete_max=2 --numjobs=6 --cpus_allowed=0-5 --cpus_allowed_policy=split --time_based --runtime=80
+```
 
 Use a separate disposable VM for each image. After installation, shut down and make the ISO unavailable. Boot the same disk at 1, 2, 4 and 8 vCPUs. Verify `nproc` and the contents of a persistent file after each boot.
 

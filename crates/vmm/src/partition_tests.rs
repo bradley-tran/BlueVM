@@ -223,9 +223,9 @@ fn an_interrupted_change_recovers() -> Result<()> {
             restore(disk)?;
             let context = || format!("{done} steps, then {torn:?}");
             let root = partitions(disk).with_context(context)?;
-            assert!(root.iter().any(|(at, _)| {
+            assert!(root.iter().any(|found| {
                 let root = parts.iter().rfind(|part| part.0 != 0x82).unwrap();
-                *at == root.1 * 512
+                found.start == root.1 * 512
             }));
             match plan(disk, ARGS).with_context(context)? {
                 Plan::Change(steps) => steps.iter().try_for_each(|step| step.apply(disk))?,

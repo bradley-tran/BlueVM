@@ -487,13 +487,13 @@ impl App {
                 InstallerId::Debian => (
                     "Install Debian Xfce",
                     format!(
-                        "Open Install Debian on the live desktop. Choose Erase disk on {disk}. Keep unencrypted ext4 without LVM, then restart."
+                        "Open Install Debian on the live desktop. Choose Erase disk on {disk}. Leave encryption off, then restart."
                     ),
                 ),
                 InstallerId::Ubuntu => (
                     "Install Ubuntu Desktop",
                     format!(
-                        "Choose Install Ubuntu and Interactive installation. Choose Erase disk and install Ubuntu on {disk}. Keep unencrypted ext4 without LVM, then restart."
+                        "Choose Install Ubuntu and Interactive installation. Choose Erase disk and install Ubuntu on {disk}. Leave encryption off, then restart."
                     ),
                 ),
                 InstallerId::Fedora => (
@@ -505,7 +505,7 @@ impl App {
                 InstallerId::Other => (
                     "Install Linux",
                     format!(
-                        "Install to {disk}. Use GRUB and keep /boot on ext4, without encryption or LVM. Then restart."
+                        "Install to {disk}. The default partitions work for most distributions. Leave encryption off, then restart."
                     ),
                 ),
             };

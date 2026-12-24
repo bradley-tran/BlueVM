@@ -2,14 +2,15 @@
 use crate::{
     machine::*,
     partition::{partitions, u32_at},
+    volume::{BootVolume, Kind, Volume},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use bluevm_core::{
     Disk, DisplayMode, InstallerId,
     bootcfg::{self, BootEntry, BootFs, version_key},
     iso::{Iso, MAX_BOOT_FILE},
 };
-use ext4_view::{Ext4, Ext4Read};
+use ext4_view::Ext4;
 use std::{fs::File, sync::Arc};
 
 pub struct Boot {
@@ -136,24 +137,6 @@ fn append_live_helpers(initrd: &mut Vec<u8>) {
     }
     initrd.resize(initrd.len().next_multiple_of(4), 0);
 }
-struct Slice {
-    file: Arc<Disk>,
-    start: u64,
-    len: u64,
-}
-impl Ext4Read for Slice {
-    fn read(
-        &mut self,
-        offset: u64,
-        dst: &mut [u8],
-    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        if offset > self.len || dst.len() as u64 > self.len - offset {
-            return Err("read beyond partition".into());
-        }
-        self.file.read_at(self.start + offset, dst)?;
-        Ok(())
-    }
-}
 fn os_id(release: &str) -> Option<&str> {
     release.lines().find_map(|line| {
         line.strip_prefix("ID=")
@@ -234,63 +217,8 @@ fn boot_pair(fs: &Ext4) -> Result<(String, String)> {
         }
     }
     best.map(|(_, k, i)| (k, i)).context(
-        "missing matching kernel and initrd on the ext4 root. Keep /boot on the root partition",
+        "missing matching kernel and initrd on the ext4 root, and no other volume has a boot menu that BlueVM can use",
     )
-}
-
-/// Boot volumes are read-only and may need their journal replayed in memory.
-struct BootVolume(Ext4);
-impl BootFs for BootVolume {
-    fn read(&self, path: &str, cap: usize) -> Result<Option<Vec<u8>>> {
-        if !self.0.exists(path)? {
-            return Ok(None);
-        }
-        ensure!(
-            self.0.metadata(path)?.len() <= cap as u64,
-            "oversized {path}"
-        );
-        Ok(Some(self.0.read(path)?))
-    }
-    fn is_file(&self, path: &str) -> Result<bool> {
-        // A menu can name anything. An invalid path is just not there.
-        Ok(
-            ext4_view::Path::try_from(path).is_ok_and(|p| p.is_absolute())
-                && self.0.exists(path)?
-                && self.0.metadata(path)?.file_type().is_regular_file(),
-        )
-    }
-    fn list(&self, dir: &str) -> Result<Vec<String>> {
-        if !self.0.exists(dir)? {
-            return Ok(Vec::new());
-        }
-        let mut names = Vec::new();
-        for entry in self.0.read_dir(dir)? {
-            if let Ok(name) = entry?.file_name().as_str() {
-                names.push(name.to_owned());
-            }
-        }
-        Ok(names)
-    }
-}
-
-/// Name a volume that can hold `/boot` but that BlueVM cannot read.
-fn unreadable(disk: &Disk, start: u64, len: u64) -> Result<Option<&'static str>> {
-    for (offset, magic, name) in [
-        (0, &b"XFSB"[..], "XFS"),
-        (0, b"LUKS\xba\xbe", "an encrypted volume"),
-        (512, b"LABELONE", "LVM"),
-        (0x10040, b"_BHRfS_M", "Btrfs"),
-    ] {
-        let mut found = [0; 8];
-        let found = &mut found[..magic.len()];
-        if offset + magic.len() as u64 <= len {
-            disk.read_at(start + offset, found)?;
-            if found == magic {
-                return Ok(Some(name));
-            }
-        }
-    }
-    Ok(None)
 }
 
 pub enum Installed {
@@ -299,79 +227,128 @@ pub enum Installed {
     Missing(Option<String>),
 }
 
+/// Start what a boot menu on this volume names. Installers write the menu last,
+/// which rules out unfinished systems.
+fn from_menu(volume: &Volume, kind: Kind, installer: InstallerId) -> Result<Option<Boot>> {
+    for fs in volume.trees(kind)? {
+        if let Some(mut entry) = bootcfg::installed(&fs)? {
+            entry.args = without_scaling(entry.args);
+            return Boot::from_entry(&fs, entry, installer).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// A volume can be damaged in ways that its reader did not expect.
+fn guard<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .unwrap_or_else(|_| bail!("the reader stopped unexpectedly"))
+}
+
 pub fn installed(disk: &Arc<Disk>, installer: InstallerId) -> Result<Installed> {
     let partitions = partitions(disk)?;
     let mut skipped = Vec::new();
-    for &(start, len) in &partitions {
-        if len < 2048 {
+    let mut skip = |what: String| {
+        if !skipped.contains(&what) {
+            skipped.push(what);
+        }
+    };
+    let unreadable = |kind: Kind| format!("{} volume that is damaged or unsupported", kind.name());
+
+    // Up to v0.19, BlueVM only looked at ext4 in these partitions. What it finds
+    // there still comes first, so that no VM changes its kernel.
+    let mut others = Vec::new();
+    let mut incomplete = None;
+    for partition in &partitions {
+        let volume = Volume::new(disk, partition);
+        let Some(kind) = volume.kind()? else {
+            continue;
+        };
+        if kind != Kind::Ext4 || !partition.linux {
+            others.push((volume, kind));
             continue;
         }
-        let mut magic = [0; 2];
-        disk.read_at(start + 1080, &mut magic)?;
-        if magic != [0x53, 0xef] {
-            if let Some(name) = unreadable(disk, start, len)?
-                && !skipped.contains(&name)
-            {
-                skipped.push(name);
-            }
-            continue;
-        }
-        let fs = Ext4::load(Box::new(Slice {
-            file: disk.clone(),
-            start,
-            len,
-        }))
-        .context("read ext4");
         if matches!(installer, InstallerId::Fedora | InstallerId::Other) {
             // The root can be on another volume, so trust only the menu here.
-            // Installers write it last, which rules out unfinished systems.
-            let found = fs.map(BootVolume).and_then(|fs| {
-                bootcfg::installed(&fs)?
-                    .map(|entry| Boot::from_entry(&fs, entry, installer))
-                    .transpose()
-            });
-            match found {
+            match from_menu(&volume, kind, installer) {
                 Ok(Some(boot)) => return Ok(Installed::System(boot)),
                 Ok(None) => (),
                 // Data volumes can use features the reader lacks. An unfinished
                 // one must not keep the installer from starting again.
                 Err(e) => {
-                    tracing::warn!(offset = start, "skipping ext4 volume: {e:#}");
-                    skipped.push("a damaged or unsupported ext4 volume");
+                    tracing::warn!("skipping {partition:?}: {e:#}");
+                    skip(unreadable(kind));
                 }
             }
             continue;
         }
-        let fs = fs?;
-        if !matches_guest(&fs, installer)? {
-            continue;
+        let fs = volume.ext4()?;
+        if matches_guest(&fs, installer)? {
+            match boot_pair(&fs) {
+                Ok((kernel, initrd)) => {
+                    let args = format!("root=UUID={} ro rootwait", fs.uuid());
+                    let fs = BootVolume(fs);
+                    let get = |path: &str| {
+                        fs.read(path, MAX_BOOT_FILE)?
+                            .with_context(|| format!("missing {path}"))
+                    };
+                    return Ok(Installed::System(Boot {
+                        installer,
+                        kernel: get(&kernel)?,
+                        initrd: get(&initrd)?,
+                        args,
+                    }));
+                }
+                Err(e) => incomplete = incomplete.or(Some(e)),
+            }
         }
-        let (kernel, initrd) = boot_pair(&fs)?;
-        let args = format!("root=UUID={} ro rootwait", fs.uuid());
-        let fs = BootVolume(fs);
-        let get = |path: &str| {
-            fs.read(path, MAX_BOOT_FILE)?
-                .with_context(|| format!("missing {path}"))
-        };
-        return Ok(Installed::System(Boot {
-            installer,
-            kernel: get(&kernel)?,
-            initrd: get(&initrd)?,
-            args,
-        }));
+        // This can also be the `/boot` of a root on another volume.
+        others.push((volume, kind));
     }
-    skipped.dedup();
-    let reason = if partitions.is_empty() {
+
+    for (volume, kind) in others {
+        let volumes = match kind {
+            Kind::Lvm => guard(|| volume.logical()),
+            _ => Ok(vec![Ok(volume)]),
+        };
+        let volumes = volumes.unwrap_or_else(|e| vec![Err(e)]);
+        for volume in volumes {
+            let mut kind = kind;
+            let found = volume.and_then(|volume| {
+                let Some(inner) = volume.kind()? else {
+                    return Ok(None);
+                };
+                kind = inner;
+                guard(|| from_menu(&volume, kind, installer))
+            });
+            match (found, kind) {
+                (Ok(Some(boot)), _) => return Ok(Installed::System(boot)),
+                (Ok(None), Kind::Encrypted) => skip(format!("{} volume", kind.name())),
+                (Ok(None), Kind::Xfs | Kind::Btrfs) => {
+                    skip(format!("{} volume without a boot menu", kind.name()));
+                }
+                (Ok(None), _) => (),
+                (Err(e), _) => {
+                    tracing::warn!("skipping {} volume: {e:#}", kind.name());
+                    skip(unreadable(kind));
+                }
+            }
+        }
+    }
+    if let Some(e) = incomplete {
+        return Err(e);
+    }
+    let reason = "no Linux system that BlueVM can start";
+    Ok(Installed::Missing(if partitions.is_empty() {
         None
     } else if skipped.is_empty() {
-        Some("The virtual disk has partitions but no Linux system that BlueVM can start.".into())
+        Some(format!("The virtual disk has partitions but {reason}."))
     } else {
+        let found = skipped.join(" and ");
         Some(format!(
-            "The virtual disk has no Linux system that BlueVM can start. It contains {}, which BlueVM cannot read.",
-            skipped.join(" and ")
+            "The virtual disk has {reason}. It contains {found}."
         ))
-    };
-    Ok(Installed::Missing(reason))
+    }))
 }
 const PARAMS: u64 = 0x7000;
 const KERNEL: u64 = 0x100000;
@@ -442,6 +419,25 @@ fn scaling(dpi: u32) -> String {
         "systemd.set_credential_binary=tmpfiles.extra:{} ",
         base64(xfce_defaults(dpi).as_bytes())
     )
+}
+
+/// The installers of openSUSE and MX Linux copy the arguments that they were
+/// started with into the new system's menu. The DPI in them is the one of that
+/// day's monitor.
+fn without_scaling(args: String) -> String {
+    let lines = xfce_defaults(96);
+    let ours = format!(
+        "systemd.set_credential_binary=tmpfiles.extra:{}",
+        base64(&lines.as_bytes()[..48])
+    );
+    if !args.contains(&ours) {
+        return args;
+    }
+    let others: Vec<_> = args
+        .split(' ')
+        .filter(|arg| !arg.starts_with(&ours))
+        .collect();
+    others.join(" ")
 }
 
 pub fn load(m: &Machine, boot: &Boot, display: DisplayMode, dpi: u32) -> Result<()> {
@@ -532,6 +528,7 @@ pub fn load(m: &Machine, boot: &Boot, display: DisplayMode, dpi: u32) -> Result<
         p[0x1e8] += 1;
     }
     acpi(&m.ram, m.cpus)?;
+    smbios(&m.ram)?;
     p[0x70..0x78].copy_from_slice(&0xe0000u64.to_le_bytes());
     m.ram.put(PARAMS, &p)?;
     m.ram.put(CMD, cmd.as_bytes())?;
@@ -562,6 +559,52 @@ fn aml_pkg_len(body_len: usize) -> Vec<u8> {
         assert!(total <= 0x0fff);
         vec![0x40 | (total & 0x0f) as u8, (total >> 4) as u8]
     }
+}
+
+/// Names the computer, as firmware does. Without a chassis type, for example, the
+/// installer of CachyOS stops.
+fn smbios(r: &Ram) -> Result<()> {
+    const BASE: u64 = 0xf0000; // where Linux looks for it
+    let mut bios = [0; 0x18];
+    bios[4..6].copy_from_slice(&[1, 2]); // vendor, version
+    bios[8] = 3; // date
+    bios[10] = 1 << 3; // no characteristics
+    bios[19] = 1 << 4; // a virtual machine
+    bios[20..].copy_from_slice(&[1, 0, 255, 255]); // release, no embedded controller
+    let mut system = [0; 0x1b]; // without serial number and UUID
+    system[4..6].copy_from_slice(&[1, 2]); // manufacturer, product
+    system[24] = 6; // started by the power switch
+    let mut chassis = [0; 0x15];
+    chassis[4..6].copy_from_slice(&[1, 1]); // manufacturer, type "other"
+    chassis[9..13].copy_from_slice(&[3, 3, 3, 2]); // states: safe, security unknown
+
+    let mut tables = Vec::new();
+    let structures: [(u8, &mut [u8], &[&str]); 4] = [
+        (0, &mut bios, &["BlueVM", "1.0", "01/01/2026"]),
+        (1, &mut system, &["BlueVM", "BlueVM Virtual Machine"]),
+        (3, &mut chassis, &["BlueVM"]),
+        (127, &mut [0; 4], &[]), // the end
+    ];
+    for (kind, data, strings) in structures {
+        let len = data.len() as u8;
+        data[..4].copy_from_slice(&[kind, len, kind, 0]);
+        tables.extend_from_slice(data);
+        for string in strings {
+            tables.extend_from_slice(string.as_bytes());
+            tables.push(0);
+        }
+        tables.push(0);
+        if strings.is_empty() {
+            tables.push(0);
+        }
+    }
+
+    let mut entry = *b"_SM3_\0\x18\x03\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0";
+    entry[12..16].copy_from_slice(&(tables.len() as u32).to_le_bytes());
+    entry[16..].copy_from_slice(&(BASE + 0x20).to_le_bytes());
+    entry[5] = checksum(&entry);
+    r.put(BASE, &entry)?;
+    r.put(BASE + 0x20, &tables)
 }
 
 fn acpi(r: &Ram, cpus: u32) -> Result<()> {
@@ -694,7 +737,14 @@ mod tests {
             let args = scaling(host);
             // Linux accepts 2047 bytes in total.
             assert!(args.len() < 800 && args.trim_end().bytes().all(|b| b.is_ascii_graphic()));
+            // A copy of it in an installed menu does not come back.
+            assert_eq!(
+                without_scaling(format!("root=UUID=x {args}splash=silent quiet")),
+                "root=UUID=x splash=silent quiet"
+            );
         }
+        let own = "root=UUID=x  systemd.set_credential_binary=tmpfiles.extra:ZiAvZXRj";
+        assert_eq!(without_scaling(own.into()), own);
     }
 
     #[test]
@@ -842,19 +892,26 @@ mod tests {
                     .contains("no Linux system")
             );
             for (part, name) in [
-                ((0x10040, &b"_BHRfS_M"[..]), "contains Btrfs,"),
-                ((0, b"XFSB"), "contains XFS,"),
-                ((0, b"LUKS\xba\xbe"), "contains an encrypted volume,"),
-                ((512, b"LABELONE"), "contains LVM,"),
+                (
+                    (0x10040, &b"_BHRfS_M"[..]),
+                    "a Btrfs volume that is damaged",
+                ),
+                ((0, b"XFSB"), "an XFS volume that is damaged"),
+                ((82, b"FAT32   "), "a FAT volume that is damaged"),
+                ((512, b"LABELONE"), "an LVM volume that is damaged"),
+                ((0, b"LUKS\xba\xbe"), "an encrypted volume."),
             ] {
                 let reason = explain(&[part, part], id)?.unwrap();
-                assert!(reason.contains(name), "{reason}");
+                assert_eq!(reason.matches(name).count(), 1, "{reason}");
             }
         }
         // A damaged volume does not hide the installer from other guests.
         let both = [ext4, (0x10040, &b"_BHRfS_M"[..])];
         let reason = explain(&both, InstallerId::Other)?.unwrap();
-        assert!(reason.contains("ext4 volume and Btrfs"), "{reason}");
+        assert!(
+            reason.contains("an ext4 volume that is damaged or unsupported and a Btrfs volume"),
+            "{reason}"
+        );
         assert!(explain(&both, InstallerId::Debian).is_err());
         Ok(())
     }
@@ -895,6 +952,45 @@ mod tests {
         entry.initrds.push("/gone".into());
         assert!(Boot::from_entry(&Media, entry, InstallerId::Other).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn smbios_describes_a_virtual_machine() {
+        let r = Ram::new(8 << 20).unwrap();
+        smbios(&r).unwrap();
+        let entry = r.read::<24>(0xf0000).unwrap();
+        assert_eq!((&entry[..5], checksum(&entry)), (&b"_SM3_"[..], 0));
+        let mut tables = vec![0; u32_at(&entry, 12) as usize];
+        let start = u32_at(&entry, 16) as u64;
+        r.get(start, &mut tables).unwrap();
+        // Walk the structures as Linux does.
+        let mut at = 0;
+        let mut found = Vec::new();
+        while at < tables.len() {
+            let (kind, len) = (tables[at], tables[at + 1] as usize);
+            let end = at
+                + len
+                + tables[at + len..]
+                    .windows(2)
+                    .position(|w| w == [0; 2])
+                    .unwrap();
+            let strings = std::str::from_utf8(&tables[at + len..end]).unwrap();
+            found.push((kind, strings.split('\0').collect::<Vec<_>>()));
+            if kind == 3 {
+                assert_eq!(tables[at + 5], 1);
+            }
+            at = end + 2;
+        }
+        assert_eq!(at, tables.len());
+        assert_eq!(
+            found,
+            [
+                (0, vec!["BlueVM", "1.0", "01/01/2026"]),
+                (1, vec!["BlueVM", "BlueVM Virtual Machine"]),
+                (3, vec!["BlueVM"]),
+                (127, vec![""]),
+            ]
+        );
     }
 
     #[test]

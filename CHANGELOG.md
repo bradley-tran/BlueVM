@@ -1,5 +1,22 @@
 # Revision history of BlueVM
 
+## 0.20.0 -- 2026-12-25
+
+- Start more Linux distributions after their default installation: AlmaLinux 10, openSUSE Tumbleweed, Arch Linux, CachyOS and MX Linux. The Debian network installer is now tested as well. All of them stay unverified images that you have to allow. See [Use another Linux ISO](README.md#use-another-linux-iso) for the tested versions.
+- Read the installed kernel from XFS, Btrfs and FAT as well as ext4, also on LVM volumes. On Btrfs, BlueVM follows subvolumes and snapshots, so `snapper rollback` works.
+- Read Limine and Syslinux menus, and GRUB menus that are split into several files.
+- Start Ubuntu that was installed with LVM, and Debian or Ubuntu with a separate `/boot`. BlueVM cannot enlarge a root on LVM.
+- Start the MX Linux ISO, using its entry with systemd.
+- Show the graphical installer of AlmaLinux and related systems. Until now, it started in text mode.
+- Follow a fixed `GRUB_DEFAULT` that names a menu entry by its ID or title. Until now, BlueVM started the first entry instead. **An existing VM with such a setting can start another kernel than before.**
+- Describe the VM to the guest through SMBIOS tables, as "BlueVM Virtual Machine". Programs such as the CachyOS installer need them. They also appear in existing VMs.
+- **Fix guests that rarely stand still for a minute or longer, often while they start.** About one in a million completed disk requests did not wake the guest, which then waited until something else used the disk. Earlier versions have the problem as well. The same fix protects the network, shared folders, display, audio, clipboard and pointer.
+- Do not pass a display scaling argument twice if an installer has copied it into the installed system.
+- Say what is missing if an installed system cannot start, for example that a Btrfs volume has no boot menu.
+- **Leave disk encryption off.** BlueVM cannot unlock the kernel, and saved memory would contain the key.
+- **v0.19 and older cannot start VMs with the new file systems and boot menus.** They start the installer again or refuse, and leave the disk alone.
+- VMs that you suspended with v0.16 or newer resume in v0.20. Existing VMs need no changes.
+
 ## 0.19.0 -- 2026-12-24
 
 - Take snapshots while a VM runs. They include the memory, so a restore brings back all open programs. The guest pauses while its memory is saved, for about 2 seconds per 1.4 GB in our tests, or longer on a slow drive. Its network connections stay open. Use **Snapshots** in the manager or `bluevm snapshot create`. See [Snapshots](README.md#snapshots).
