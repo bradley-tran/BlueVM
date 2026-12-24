@@ -423,9 +423,14 @@ impl Board {
                 self.pm_status |= 1 << 8;
                 self.sync_sci();
             }
-            // A power change that the guest already started wins.
-            Input::Suspend => {
-                self.exit.get_or_insert(Exit::Suspended);
+            // A power change that the guest already started wins. Suspending
+            // cannot wait, because Windows may be signing out.
+            Input::Suspend => match self.exit {
+                None | Some(Exit::Snapshot) => self.exit = Some(Exit::Suspended),
+                Some(_) => (),
+            },
+            Input::Snapshot => {
+                self.exit.get_or_insert(Exit::Snapshot);
             }
             Input::Force => self.exit = Some(Exit::Off),
             Input::Reclaim => self.pci.serial.trim(),
@@ -661,6 +666,53 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn new_board(cpus: u32) -> Result<Board> {
+        let pci = Pci::new(
+            bluevm_core::Disk::raw(tempfile::tempfile()?)?,
+            None,
+            None,
+            None,
+            None,
+            None,
+            crate::serial::Serial::new(None, Default::default()),
+            cpus,
+            Arc::new(|| {}),
+        )?;
+        let sink = Arc::new(crate::ioapic::TestSink::new());
+        Ok(Board::new(pci, tempfile::tempfile()?, sink))
+    }
+
+    #[test]
+    fn only_one_reason_to_stop_wins() -> Result<()> {
+        use Input::{Force, Snapshot, Suspend};
+        for (inputs, exit) in [
+            (vec![Snapshot], Exit::Snapshot),
+            (vec![Snapshot, Suspend], Exit::Suspended),
+            (vec![Suspend, Snapshot], Exit::Suspended),
+            (vec![Snapshot, Force], Exit::Off),
+            (vec![Force, Snapshot], Exit::Off),
+            (vec![Snapshot, Suspend, Force], Exit::Off),
+            (vec![Snapshot, Force, Suspend], Exit::Off),
+            (vec![Suspend, Snapshot, Force], Exit::Off),
+            (vec![Suspend, Force, Snapshot], Exit::Off),
+            (vec![Force, Snapshot, Suspend], Exit::Off),
+            (vec![Force, Suspend, Snapshot], Exit::Off),
+        ] {
+            let mut board = new_board(1)?;
+            for input in inputs {
+                board.input(input);
+            }
+            assert_eq!(board.exit, Some(exit));
+            // The guest reboots at the same time.
+            board.exit = Some(Exit::Reboot);
+            board.input(Snapshot);
+            board.input(Suspend);
+            assert_eq!(board.exit, Some(Exit::Reboot));
+        }
+        Ok(())
+    }
+
     #[test]
     fn cascade() {
         let mut p = Pics::default();
@@ -705,22 +757,7 @@ mod tests {
     #[test]
     fn board_survives_a_restore() -> Result<()> {
         let ram = Ram::new(8 << 20)?;
-        let new = |cpus| -> Result<Board> {
-            let pci = Pci::new(
-                bluevm_core::Disk::raw(tempfile::tempfile()?)?,
-                None,
-                None,
-                None,
-                None,
-                None,
-                crate::serial::Serial::new(None, Default::default()),
-                cpus,
-                Arc::new(|| {}),
-            )?;
-            let sink = Arc::new(crate::ioapic::TestSink::new());
-            Ok(Board::new(pci, tempfile::tempfile()?, sink))
-        };
-        let mut board = new(1)?;
+        let mut board = new_board(1)?;
         // PIC masks, a CMOS register and a periodic PIT channel 0.
         for (port, value) in [
             (0x21, 0xfa),
@@ -739,7 +776,7 @@ mod tests {
         let time = board.io(&ram, 0x608, 4, None)?;
         let saved = serde_json::to_vec(&board.save()?)?;
 
-        let mut board = new(1)?;
+        let mut board = new_board(1)?;
         board.restore(serde_json::from_slice(&saved)?, Vec::new(), &ram)?;
         // No time has passed for the guest until the VM continues.
         assert_eq!(board.io(&ram, 0x608, 4, None)?, time);
@@ -753,7 +790,7 @@ mod tests {
 
         // The number of disk queues follows the number of CPUs.
         assert!(
-            new(2)?
+            new_board(2)?
                 .restore(serde_json::from_slice(&saved)?, Vec::new(), &ram)
                 .is_err()
         );

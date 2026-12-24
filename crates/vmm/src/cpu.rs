@@ -109,7 +109,7 @@ pub fn run(
     });
     let mut board = board.into_inner().expect("board mutex poisoned");
     let mut exit = result?;
-    if exit == Exit::Suspended {
+    if matches!(exit, Exit::Suspended | Exit::Snapshot) {
         // Another vCPU can still have powered off or reset the machine.
         exit = board.exit.take().unwrap_or(exit);
     }

@@ -3,10 +3,10 @@ mod console;
 mod session;
 use anyhow::{Context, Result, bail, ensure};
 use bluevm_core::{
-    AudioMode, ClipboardMode, Desktop, DisplayMode, ERROR, Lease, Library, Resolution, Uuid,
+    AudioMode, ClipboardMode, Desktop, DisplayMode, ERROR, Edit, Lease, Library, Resolution, Uuid,
     control::{self, Action, Request},
 };
-use bluevm_vmm::{CursorUpdate, DisplayState, Exit, Input, Reclaim, Rect};
+use bluevm_vmm::{CursorUpdate, DisplayState, Exit, Input, LiveSnapshot, Reclaim, Rect, Started};
 use bytes::Bytes;
 use std::{
     fs::{self, File},
@@ -104,6 +104,7 @@ fn preview(frame: &Frame) -> Vec<u8> {
 const RECLAIM_HELP: &str = "The guest needs the package qemu-guest-agent. You can also run this in the guest: sudo fstrim -av";
 
 struct Shared {
+    name: Mutex<String>,
     desktop: Option<Desktop>,
     display_mode: DisplayMode,
     resolution: Resolution,
@@ -142,10 +143,37 @@ impl Shared {
     }
 
     /// The guest runs, but it is only ready if it does not stop again at once.
-    fn set_ready(&self) {
+    fn started(&self, reason: Started) {
+        match reason {
+            Started::New => {
+                self.boot.fetch_add(1, Ordering::Release);
+            }
+            Started::NotSuspended => self.suspending.store(false, Ordering::SeqCst),
+            // Windows can have asked for a suspend meanwhile, which comes next.
+            Started::Snapshot => (),
+        }
         self.ready.store(true, Ordering::SeqCst);
         if self.suspending.load(Ordering::SeqCst) {
             self.ready.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn name(&self) -> String {
+        self.name.lock().unwrap().clone()
+    }
+
+    /// What the VM waits for while it is saved.
+    fn saving(&self) -> Option<String> {
+        if self.suspending.load(Ordering::Acquire) {
+            // Zero until the first part of the state is written.
+            return Some(match self.display.suspending.load(Ordering::Acquire) {
+                0 => "Suspending…".to_owned(),
+                n => format!("Suspending…  {}%", n - 1),
+            });
+        }
+        match *self.display.snapshot.lock().unwrap() {
+            LiveSnapshot::Saving(percent) => Some(format!("Saving snapshot…  {percent}%")),
+            _ => None,
         }
     }
 
@@ -186,12 +214,40 @@ impl Shared {
         self.news.notify_one();
     }
 
-    fn handle(&self, action: Action) -> Result<Vec<u8>> {
+    fn check_ready(&self) -> Result<()> {
         ensure!(
             !self.suspending.load(Ordering::Acquire),
             "the VM is being suspended"
         );
         ensure!(self.ready.load(Ordering::Acquire), "still booting");
+        Ok(())
+    }
+
+    fn snapshot(&self, name: String) -> Result<()> {
+        self.check_ready()?;
+        let mut state = self.display.snapshot.lock().unwrap();
+        ensure!(!state.is_pending(), "another snapshot is being saved");
+        *state = LiveSnapshot::Requested(name);
+        self.tx.send(Input::Snapshot)?;
+        Ok(())
+    }
+
+    /// Also answers while the VM is being suspended, because Windows can ask
+    /// for that as soon as the snapshot is complete.
+    fn snapshot_status(&self) -> Result<Vec<u8>> {
+        match &*self.display.snapshot.lock().unwrap() {
+            LiveSnapshot::Requested(_) => Ok(vec![1]),
+            LiveSnapshot::Saving(percent) => Ok(vec![1 + *percent as u8]),
+            LiveSnapshot::Failed(reason) => bail!("{reason}"),
+            LiveSnapshot::Idle | LiveSnapshot::Done => Ok(Vec::new()),
+        }
+    }
+
+    fn handle(&self, action: Action) -> Result<Vec<u8>> {
+        if matches!(action, Action::SnapshotStatus) {
+            return self.snapshot_status();
+        }
+        self.check_ready()?;
         match action {
             Action::Status => return Ok(std::process::id().to_le_bytes().to_vec()),
             Action::Show => self.show.store(true, Ordering::Release),
@@ -219,6 +275,7 @@ impl Shared {
                 Reclaim::Failed(reason) => bail!("{reason}. {RECLAIM_HELP}"),
                 Reclaim::Idle | Reclaim::Done => (),
             },
+            Action::SnapshotStatus => return self.snapshot_status(),
             Action::Preview => {
                 let frame = self.frame.lock().unwrap().clone();
                 return Ok(frame.map(|f| preview(&f)).unwrap_or_default());
@@ -246,11 +303,11 @@ fn run() -> Result<()> {
     let lib = Library::open()?;
     let lease = lib.acquire(id)?;
     let dir = lease.dir.clone();
-    let name = lease.vm.name.clone();
     let _ = fs::remove_file(dir.join(ERROR));
     bluevm_core::log_to(Mutex::new(File::create(dir.join("runner.log"))?));
     let (tx, rx) = mpsc::channel();
     let state = Arc::new(Shared {
+        name: lease.vm.name.clone().into(),
         desktop: lease.vm.desktop(),
         display_mode: lease.vm.display,
         resolution: lease.vm.resolution,
@@ -278,7 +335,7 @@ fn run() -> Result<()> {
     });
     // The VM is still useful if it cannot be suspended at sign-out.
     let exit = || std::process::exit(0);
-    if let Err(error) = session::listen(name.clone(), state.clone(), exit) {
+    if let Err(error) = session::listen(state.clone(), exit) {
         tracing::error!(%error, "cannot suspend the VM when Windows signs out");
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -292,9 +349,18 @@ fn run() -> Result<()> {
         let handler = ipc.clone();
         let handle = move |request| match request {
             Request::Action(action) => handler.handle(action),
+            Request::Snapshot(name) => handler.snapshot(name).map(|()| Vec::new()),
             Request::Edit(edit) => {
                 let live = target.get().context("still booting")?;
+                let name = match &edit {
+                    Edit::Rename(name) => Some(name.clone()),
+                    _ => None,
+                };
                 let later = bluevm_vmm::edit(&live.lease, &live.network, &live.shares, edit)?;
+                if let Some(name) = name {
+                    *handler.name.lock().unwrap() = name;
+                    handler.news.notify_one();
+                }
                 Ok(later.unwrap_or_default().into_bytes())
             }
         };
@@ -327,7 +393,6 @@ fn run() -> Result<()> {
             });
             let pool = Pool::new();
             loop {
-                let mut started = false;
                 let exit = bluevm_vmm::run(
                     &live.lease,
                     &live.network,
@@ -353,15 +418,7 @@ fn run() -> Result<()> {
                         drop(cur);
                         worker.news.notify_one();
                     },
-                    || {
-                        if std::mem::replace(&mut started, true) {
-                            // The VM could not be suspended, so it continues.
-                            worker.suspending.store(false, Ordering::SeqCst);
-                        } else {
-                            worker.boot.fetch_add(1, Ordering::Release);
-                        }
-                        worker.set_ready();
-                    },
+                    |started| worker.started(started),
                 )?;
                 worker.ready.store(false, Ordering::Release);
                 let restart = worker.restart.swap(false, Ordering::AcqRel);
@@ -375,6 +432,7 @@ fn run() -> Result<()> {
                     off |= matches!(event, Input::Force);
                     suspend |= matches!(event, Input::Suspend);
                 }
+                worker.display.cancel_requests();
                 if off {
                     break;
                 }
@@ -406,7 +464,7 @@ fn run() -> Result<()> {
     let console_result = if thread.is_finished() {
         Ok(())
     } else {
-        console::run(name, state.clone()).context("open the VM console")
+        console::run(state.clone()).context("open the VM console")
     };
     if let Err(e) = &console_result {
         tracing::error!(error=%e,"console failed");
@@ -449,6 +507,7 @@ mod tests {
         /// A running VM with a GPU, audio and a clipboard.
         pub(crate) fn sample(tx: mpsc::Sender<Input>) -> Self {
             Self {
+                name: Mutex::new("Debian".into()),
                 desktop: None,
                 display_mode: DisplayMode::Gpu,
                 resolution: Resolution::HdPlus,
@@ -543,12 +602,48 @@ mod tests {
         shared.suspend().unwrap();
         assert!(rx.try_recv().is_err());
         // The guest starts, but it is about to stop.
-        shared.set_ready();
+        shared.started(Started::New);
         assert!(shared.handle(Action::Status).is_err());
+        // A snapshot that began before does not cancel the request.
+        shared.started(Started::Snapshot);
+        assert!(shared.suspending.load(Ordering::SeqCst));
+        assert!(shared.handle(Action::Status).is_err());
+        assert!(shared.snapshot("late".into()).is_err());
         // It has to continue.
-        shared.suspending.store(false, Ordering::SeqCst);
-        shared.set_ready();
+        shared.started(Started::NotSuspended);
         assert!(shared.handle(Action::Status).is_ok());
+    }
+
+    #[test]
+    fn snapshot_requests() {
+        let (tx, rx) = mpsc::channel();
+        let shared = Shared::sample(tx);
+        let status = || shared.handle(Action::SnapshotStatus);
+        assert!(status().unwrap().is_empty());
+        shared.snapshot("one".into()).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Input::Snapshot)));
+        assert_eq!((status().unwrap(), shared.saving()), (vec![1], None));
+        let error = shared.snapshot("two".into()).unwrap_err().to_string();
+        assert!(error.contains("another snapshot"), "{error}");
+
+        // The VM still counts as running while its memory is saved.
+        *shared.display.snapshot.lock().unwrap() = LiveSnapshot::Saving(43);
+        assert_eq!(status().unwrap(), [44]);
+        assert_eq!(shared.saving().unwrap(), "Saving snapshot…  43%");
+        assert!(shared.handle(Action::Status).is_ok());
+        // Windows signs out. The snapshot is still completed and reported.
+        shared.suspend().unwrap();
+        assert!(shared.handle(Action::Status).is_err());
+        assert_eq!(status().unwrap(), [44]);
+        *shared.display.snapshot.lock().unwrap() = LiveSnapshot::Done;
+        assert!(status().unwrap().is_empty());
+        shared.started(Started::NotSuspended);
+
+        shared.snapshot("two".into()).unwrap();
+        shared.display.cancel_requests();
+        let error = status().unwrap_err().to_string();
+        assert!(error.contains("stopped or restarted"), "{error}");
+        shared.snapshot("three".into()).unwrap();
     }
 
     #[test]

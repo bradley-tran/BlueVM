@@ -198,7 +198,7 @@ fn running_vm_changes_only_forwards_and_folders() {
     assert_eq!(app.page, Page::EditRunning);
     assert_eq!(app.form.network().unwrap(), app.items[0].vm.network);
     let mut ui = Simulator::new(app.view());
-    for label in ["Port forwards", "Shared folders", "Save settings"] {
+    for label in ["Name", "Port forwards", "Shared folders", "Save settings"] {
         assert!(ui.find(label).is_ok(), "{label}");
     }
     for label in ["Hardware", "Display", "Adapter", "Installation ISO"] {
@@ -266,7 +266,7 @@ fn suspend(app: &mut App) {
 }
 
 #[test]
-fn suspended_vm_can_only_be_resumed_or_discarded() {
+fn suspended_vm_resumes_and_takes_snapshots() {
     let mut app = library(false);
     with_snapshots(&mut app);
     suspend(&mut app);
@@ -280,10 +280,19 @@ fn suspended_vm_can_only_be_resumed_or_discarded() {
     drop(ui);
     click(&mut app, "Snapshots");
     let mut ui = Simulator::new(app.view());
-    for label in ["Restore", "Clone", "Create snapshot"] {
-        assert!(ui.find(label).is_err(), "{label}");
+    for label in ["Restore", "Consolidate", "Create snapshot"] {
+        assert!(ui.find(label).is_ok(), "{label}");
     }
+    assert!(ui.find("Clone").is_err());
     drop(ui);
+    click(&mut app, "Restore");
+    let mut ui = Simulator::new(app.view());
+    assert!(
+        ui.find("Keep current disk and memory as a snapshot")
+            .is_ok()
+    );
+    drop(ui);
+    click(&mut app, "Cancel");
     click(&mut app, "Back to VM");
     click(&mut app, "Discard saved state");
     assert_eq!(app.page, Page::Discard);
@@ -320,6 +329,28 @@ fn search_resolution_and_invalid_fields() {
     drop(app.update(Msg::Navigate(Page::Create)));
     drop(app.update(Msg::Name("debian".into())));
     assert!(app.name_error().is_some());
+    // Settings can keep the name of the VM, but not take another one.
+    let mut other = app.items[0].clone();
+    other.vm.id = Uuid::new_v4();
+    other.vm.name = "Other".into();
+    app.items.push(other);
+    for page in [Page::Edit, Page::EditRunning] {
+        drop(app.update(Msg::Navigate(page)));
+        for (name, valid) in [
+            ("debian", true),
+            ("New", true),
+            ("OTHER", false),
+            ("", false),
+        ] {
+            drop(app.update(Msg::Name(name.into())));
+            assert_eq!(app.name_error().is_none(), valid, "{name}");
+            let mut ui = Simulator::new(app.view());
+            ui.click("Save settings").unwrap();
+            let saves = ui.into_messages().any(|m| matches!(m, Msg::Submit));
+            assert_eq!(saves, valid, "{name}");
+        }
+    }
+    drop(app.update(Msg::Navigate(Page::Create)));
     drop(app.update(Msg::Disk("2048".into())));
     assert!(app.form.disk_size().is_err());
 }
@@ -333,7 +364,10 @@ fn with_snapshots(app: &mut App) -> Uuid {
     vm.storage = Some(serde_json::from_value(serde_json::json!({
         "active": [layer, Uuid::new_v4()],
         "snapshots": [
-            {"name":"Before update","created_utc":"2026-12-20T10:30:44Z","id":id,"chain":[layer]},
+            {"name":"Before update","created_utc":"2026-12-20T10:30:44Z","id":id,"chain":[layer],
+             "memory": {"id":Uuid::new_v4(),"bytes":1_503_238_553_u64,"network":"nat","resources":{
+                 "cpus":2,"memory_mib":4096,"display":"framebuffer","resolution":"1920x1080",
+                 "audio":"on","clipboard":"off"}}},
             {"name":"Clean install","created_utc":"2026-12-19T08:00:00Z","id":Uuid::new_v4(),"chain":[]}
         ]
     })).unwrap());
@@ -437,17 +471,75 @@ fn restore_defaults_to_preserving_current_disk() {
     assert!(app.keep_current);
     click(&mut app, "Cancel");
     assert!(!app.pending);
-    app.items[0].state = State::Running;
+    app.items[0].state = State::Busy;
     let mut ui = Simulator::new(app.view());
     assert!(ui.find("Clean install").is_ok());
     assert!(ui.find("Restore").is_err());
     assert!(ui.find("Create snapshot").is_err());
     drop(ui);
-    app.items[0].state = State::Busy;
     click(&mut app, "Back to VM");
     let mut ui = Simulator::new(app.view());
     assert!(ui.find("Open console").is_err());
     assert!(ui.find("Start VM").is_err());
+}
+
+#[test]
+fn running_vm_takes_and_restores_snapshots() {
+    let mut app = library(true);
+    let id = with_snapshots(&mut app);
+    click(&mut app, "Snapshots");
+    let mut ui = Simulator::new(app.view());
+    for label in [
+        "2026-12-20T10:30:44Z    ·    With memory    ·    1.4 GiB",
+        "2026-12-19T08:00:00Z    ·    Disk only",
+        "Delete",
+    ] {
+        assert!(ui.find(label).is_ok(), "{label}");
+    }
+    for label in ["Clone", "Consolidate"] {
+        assert!(ui.find(label).is_err(), "{label}");
+    }
+    drop(ui);
+    drop(app.update(Msg::SnapshotName("Now".into())));
+    // Drop the Task before it can reach a runner.
+    click(&mut app, "Create snapshot");
+    app.saving.as_ref().unwrap().store(43, Ordering::Relaxed);
+    drop(app.update(Msg::Tick));
+    assert_eq!(app.notice.as_deref(), Some("Saving the snapshot…  43%"));
+    let vm = app.selection.unwrap();
+    drop(app.update(Msg::Completed(Ok((vm, "Created".into())))));
+    assert!(app.saving.is_none());
+    assert_eq!(app.page, Page::Snapshots);
+
+    click(&mut app, "Restore");
+    assert_eq!(app.page, Page::Restore(id));
+    let mut ui = Simulator::new(app.view());
+    for label in [
+        "vCPUs: 1 → 2",
+        "Audio: Off → On",
+        "Keep current disk and memory as a snapshot",
+    ] {
+        assert!(ui.find(label).is_ok(), "{label}");
+    }
+    drop(ui);
+    click(&mut app, "Restore snapshot");
+    assert_eq!(app.notice.as_deref(), Some("Restoring the snapshot…"));
+    drop(app.update(Msg::Completed(Err("disk full".into()))));
+    assert_eq!(app.page, Page::Restore(id));
+
+    // Without a free layer, the current state cannot be kept.
+    let active = vec![Uuid::new_v4(); bluevm_core::MAX_DEPTH];
+    let mut storage = serde_json::to_value(app.items[0].vm.storage.take()).unwrap();
+    storage["active"] = serde_json::json!(active);
+    app.items[0].vm.storage = serde_json::from_value(storage).unwrap();
+    let restores = |app: &App| {
+        let mut ui = Simulator::new(app.view());
+        ui.click("Restore snapshot").unwrap();
+        ui.into_messages().any(|m| matches!(m, Msg::Submit))
+    };
+    assert!(!restores(&app));
+    drop(app.update(Msg::KeepCurrent(false)));
+    assert!(restores(&app));
 }
 
 #[test]
@@ -462,7 +554,9 @@ fn render_views() {
         "settings",
         "settings-running",
         "snapshots",
+        "snapshots-running",
         "restore",
+        "restore-running",
         "installed",
         "clone",
         "progress",
@@ -489,7 +583,7 @@ fn render_views() {
 }
 
 fn render_view(name: &str) {
-    let running = matches!(name, "running" | "settings-running");
+    let running = name.ends_with("running");
     let mut app = library(running);
     app.items[0].vm.network = Network {
         mode: NetworkMode::Nat,
@@ -553,7 +647,7 @@ fn render_view(name: &str) {
         "create" | "unverified" | "refused" => Page::Create,
         "settings" => Page::Edit,
         "settings-running" => Page::EditRunning,
-        "snapshots" => {
+        "snapshots" | "snapshots-running" => {
             with_snapshots(&mut app);
             Page::Snapshots
         }
@@ -561,7 +655,7 @@ fn render_view(name: &str) {
             with_snapshots(&mut app);
             Page::Home
         }
-        "restore" => Page::Restore(with_snapshots(&mut app)),
+        "restore" | "restore-running" => Page::Restore(with_snapshots(&mut app)),
         "clone" | "progress" => Page::Clone(Some(with_snapshots(&mut app))),
         _ => Page::Home,
     };
@@ -601,7 +695,7 @@ fn render_view(name: &str) {
                 size,
                 app.view(),
             );
-            let path = format!("../../target/ui/v018-{name}-{mode}-{label}");
+            let path = format!("../../target/ui/v019-{name}-{mode}-{label}");
             assert!(
                 ui.snapshot(&theme).unwrap().matches_image(&path).unwrap(),
                 "Remove stale snapshot to review changes to {path}"

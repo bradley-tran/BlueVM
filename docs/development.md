@@ -15,7 +15,7 @@ cargo test --workspace --locked
 
 The GUI and CLI start the `bluevm-runner.exe` beside them. After changing VM code, run `cargo build --workspace --locked` and start the VM again. Running `cargo run -p bluevm-gui` alone can leave an older runner in place. The debug profile optimizes the virtual machine monitor while keeping debug assertions enabled.
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.18.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.19.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
 ## Measuring RAW write performance
 
@@ -118,6 +118,8 @@ cargo test --locked -p bluevm-vmm --lib -- --include-ignored --test-threads=1
 `BLUEVM_TEST_CUSTOM_ISO` can be any Linux ISO that is not in the catalog. On a host with enough free RAM for two guests, build once with `--no-run` and run the test binary twice at the same time with different test names. A complete Fedora or Debian matrix takes about two minutes per display mode. Do not compile or run other heavy work at the same time.
 
 The tests that end in `_suspend` cover suspend and resume. The boot tests suspend each guest as the kernel starts, in the initramfs and after systemd starts, at 1, 2, 4 and 8 vCPUs, and resume it with new host sessions. Their first attempt cannot write its file, so they also check that the guest continues after a failed save. `live_workload_suspend` suspends a Debian live guest 20 times while it writes checksummed files to its disk and to a shared folder, then verifies every file and runs `e2fsck`. It takes about four minutes.
+
+`live_snapshots` takes snapshots of a Debian live guest while it writes checksummed files, and restores them in mixed order, with and without keeping the present state. After each step, the guest verifies every file and runs `e2fsck`, and the test checks that it continued from the right moment. Before that, the test blocks each step of a snapshot once: the state file, both changes of `vm.json` and opening the disk again. The guest has to continue, or stay suspended in the last case. It takes two to four minutes and needs 15 GiB of free space. The log shows how long each save took, which mostly depends on the drive.
 
 `live_discard` writes, deletes and trims files in a Debian live guest and checks that the disk file shrinks. It takes about a minute.
 

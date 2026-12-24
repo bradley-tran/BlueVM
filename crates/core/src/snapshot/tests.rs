@@ -288,7 +288,7 @@ fn rollback_preserves_branches_and_settings() -> Result<()> {
     check(&lib, id, 3)?;
     lib.delete_snapshot(id, keep.id)?;
     let vm = lib.get(id)?;
-    assert_eq!(vm.layer_files().len(), 1);
+    assert_eq!(vm.files().len(), 1);
     assert_eq!(vm.snapshots().len(), 1);
     lib.restore_snapshot(id, a.id, false)?;
     check(&lib, id, 1)?;
@@ -390,5 +390,248 @@ fn installer_survives_snapshot_operations_and_legacy_v2_defaults_to_debian() -> 
     vm.validate()?;
     assert_eq!(vm.installer_id, InstallerId::Debian);
     assert_eq!(vm.snapshots().len(), 2);
+    Ok(())
+}
+
+/// Suspend a VM with this in its memory.
+fn suspend(lib: &Library, id: Uuid, memory: &str) -> Result<()> {
+    let mut lease = lib.acquire(id)?;
+    fs::write(lease.new_state_file()?, memory)?;
+    lease.publish_state()?;
+    lease.set_suspended(memory.len() as u64)
+}
+
+/// Resume a VM, and return what it had in its memory.
+fn resume(lib: &Library, id: Uuid) -> Result<Option<String>> {
+    let mut lease = lib.acquire(id)?;
+    let Some(path) = lease.saved_state()? else {
+        return Ok(None);
+    };
+    let memory = fs::read_to_string(path)?;
+    lease.use_state()?;
+    Ok(Some(memory))
+}
+
+/// Everything in the folder is known, and nothing that is known is missing.
+fn check_files(lib: &Library, id: Uuid) -> Result<()> {
+    let mut expected = lib.get(id)?.files();
+    expected.extend([DISK, "vm.json", "run.lock"].map(String::from));
+    let found = fs::read_dir(lib.dir(id))?
+        .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+        .filter(|name| !matches!(name, Ok(n) if n == "resumed.txt"));
+    assert_eq!(found.collect::<Result<HashSet<_>>>()?, expected);
+    Ok(())
+}
+
+#[test]
+fn memory_goes_along_with_its_disk() -> Result<()> {
+    let (_temp, lib, id) = setup()?;
+    write(&lib, id, 1)?;
+    suspend(&lib, id, "one")?;
+    let one = lib.create_snapshot(id, "one".into())?;
+    assert_eq!(one.memory.as_ref().unwrap().bytes, 3);
+    // Two snapshots of the same moment share the file.
+    let twin = lib.create_snapshot(id, "twin".into())?;
+    assert_eq!(twin.memory, one.memory);
+    check_files(&lib, id)?;
+    assert_eq!(lib.get(id)?.files().len(), 2 + 1);
+    assert_eq!(resume(&lib, id)?.as_deref(), Some("one"));
+    assert_eq!(resume(&lib, id)?, None);
+
+    write(&lib, id, 2)?;
+    let off = lib.create_snapshot(id, "off".into())?;
+    assert!(off.memory.is_none());
+    write(&lib, id, 3)?;
+    suspend(&lib, id, "three")?;
+    // The current state goes into a snapshot, with its memory.
+    let three = lib.restore_snapshot(id, one.id, true)?.unwrap();
+    check_files(&lib, id)?;
+    let vm = lib.get(id)?;
+    let suspended = vm.suspended.clone().unwrap();
+    assert_eq!(
+        (suspended.bytes, suspended.created_utc),
+        (3, one.created_utc)
+    );
+    assert_eq!(resume(&lib, id)?.as_deref(), Some("one"));
+    check(&lib, id, 1)?;
+
+    // As often as needed, also from one snapshot straight to another.
+    for _ in 0..2 {
+        write(&lib, id, 9)?;
+        lib.restore_snapshot(id, off.id, false)?;
+        assert_eq!(resume(&lib, id)?, None);
+        check(&lib, id, 2)?;
+        lib.restore_snapshot(id, one.id, false)?;
+        lib.restore_snapshot(id, three.id, false)?;
+        assert_eq!(resume(&lib, id)?.as_deref(), Some("three"));
+        check(&lib, id, 3)?;
+        check_files(&lib, id)?;
+    }
+
+    // The file goes away with its last user, which can be the VM itself.
+    lib.delete_snapshot(id, one.id)?;
+    lib.restore_snapshot(id, twin.id, false)?;
+    lib.delete_snapshot(id, twin.id)?;
+    check_files(&lib, id)?;
+    lib.compact(id)?;
+    assert_eq!(lib.get(id)?.depth(), 1);
+    assert_eq!(resume(&lib, id)?.as_deref(), Some("one"));
+    check_files(&lib, id)?;
+    check(&lib, id, 1)?;
+    lib.restore_snapshot(id, three.id, false)?;
+    lib.discard_state(id)?;
+    check_files(&lib, id)?;
+    check(&lib, id, 3)?;
+    lib.restore_snapshot(id, three.id, false)?;
+    lib.delete(id)?;
+    assert!(!lib.dir(id).exists());
+    Ok(())
+}
+
+#[test]
+fn memory_brings_back_its_settings() -> Result<()> {
+    let (_temp, lib, id) = setup()?;
+    suspend(&lib, id, "x")?;
+    let snapshot = lib.create_snapshot(id, "small".into())?;
+    lib.discard_state(id)?;
+    assert!(lib.get(id)?.restored_settings(&snapshot).is_empty());
+    let mut lease = lib.acquire(id)?;
+    lease.vm.cpus = 4;
+    lease.vm.memory_mib = 4096;
+    lease.vm.clipboard = ClipboardMode::Bidirectional;
+    lease.vm.network = Network {
+        mode: NetworkMode::Nat,
+        forwards: vec!["2222:22".parse()?],
+    };
+    lease.vm.shares.push(SharedFolder {
+        name: "docs".into(),
+        path: lease.dir.clone(),
+        read_only: true,
+    });
+    lease.save()?;
+    drop(lease);
+    lib.set_resources(id, None, None, None, None, None, None, Some(32))?;
+    let vm = lib.get(id)?;
+    assert_eq!(
+        vm.restored_settings(&snapshot),
+        [
+            "vCPUs: 4 → 1",
+            "Memory: 4096 MiB → 2048 MiB",
+            "Clipboard: Bidirectional → Off",
+            "Network: NAT → Off",
+        ]
+    );
+    let kept = lib.restore_snapshot(id, snapshot.id, true)?.unwrap();
+    let restored = lib.get(id)?;
+    assert_eq!((restored.cpus, restored.memory_mib), (1, 2048));
+    assert_eq!(restored.clipboard, ClipboardMode::Off);
+    assert_eq!(restored.network.mode, NetworkMode::Off);
+    // What the user opens to the guest does not come back or go away.
+    assert_eq!(restored.network.forwards, vm.network.forwards);
+    assert_eq!(restored.shares, vm.shares);
+    assert_eq!(restored.disk_gib, 32);
+    // A snapshot of the disk leaves the settings alone.
+    assert!(vm.restored_settings(&kept).is_empty());
+    lib.restore_snapshot(id, kept.id, false)?;
+    assert_eq!(lib.get(id)?.cpus, 1);
+    Ok(())
+}
+
+/// Every way to fail leaves the VM and its folder as they were.
+#[test]
+fn failed_changes_keep_the_memory_usable() -> Result<()> {
+    let (_temp, lib, id) = setup()?;
+    let dir = lib.dir(id);
+    write(&lib, id, 1)?;
+    suspend(&lib, id, "one")?;
+    let block = dir.join("vm.tmp");
+    let attempt = |change: &dyn Fn() -> Result<()>| -> Result<()> {
+        let before = fs::read(dir.join("vm.json"))?;
+        fs::create_dir(&block)?;
+        assert!(change().is_err());
+        fs::remove_dir(&block)?;
+        assert_eq!(fs::read(dir.join("vm.json"))?, before);
+        check_files(&lib, id)
+    };
+    attempt(&|| lib.create_snapshot(id, "a".into()).map(drop))?;
+    assert!(lib.create_snapshot(id, "-bad".into()).is_err());
+    let one = lib.create_snapshot(id, "one".into())?;
+    assert!(lib.create_snapshot(id, "ONE".into()).is_err());
+    lib.create_snapshot(id, "deeper".into())?;
+    attempt(&|| lib.restore_snapshot(id, one.id, true).map(drop))?;
+    attempt(&|| lib.restore_snapshot(id, one.id, false).map(drop))?;
+    attempt(&|| lib.compact(id))?;
+    attempt(&|| lib.delete_snapshot(id, one.id))?;
+    attempt(&|| lib.discard_state(id))?;
+    attempt(&|| resume(&lib, id).map(drop))?;
+    assert_eq!(resume(&lib, id)?.as_deref(), Some("one"));
+
+    // A state that no longer fits its disk does not get into a snapshot.
+    write(&lib, id, 2)?;
+    suspend(&lib, id, "two")?;
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write(&lib, id, 3)?;
+    for result in [
+        lib.create_snapshot(id, "two".into()).map(drop),
+        lib.restore_snapshot(id, one.id, true).map(drop),
+        lib.compact(id),
+    ] {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("disk has changed"), "{error}");
+    }
+
+    // Without its memory a snapshot still has its disk.
+    let memory = dir.join(one.memory.as_ref().unwrap().file());
+    fs::write(&memory, b"")?;
+    let error = lib.check_restore(id, one.id, false).unwrap_err();
+    assert!(error.to_string().contains("Clone the snapshot"), "{error}");
+    assert!(lib.restore_snapshot(id, one.id, false).is_err());
+    fs::write(&memory, b"one")?;
+    lib.check_restore(id, one.id, true)?;
+    lib.restore_snapshot(id, one.id, false)?;
+    assert_eq!(resume(&lib, id)?.as_deref(), Some("one"));
+    check(&lib, id, 1)?;
+    let clone = lib.clone_vm(id, options("Copy", Some(one.id)), proceed)?;
+    assert!(clone.suspended.is_none());
+    check(&lib, clone.id, 1)
+}
+
+/// What a power cut can leave behind once a restored guest runs.
+#[test]
+fn restored_memory_is_used_once_per_restore() -> Result<()> {
+    let (_temp, lib, id) = setup()?;
+    suspend(&lib, id, "x")?;
+    let snapshot = lib.create_snapshot(id, "x".into())?;
+    let old = fs::read(lib.dir(id).join("vm.json"))?;
+    assert!(resume(&lib, id)?.is_some());
+    fs::write(lib.dir(id).join("vm.json"), old)?;
+    assert!(lib.get(id)?.suspended.is_some());
+    // Nor does the used state get into another snapshot.
+    let disk = lib.create_snapshot(id, "y".into())?;
+    assert!(disk.memory.is_none());
+    assert_eq!(resume(&lib, id)?, None);
+    lib.restore_snapshot(id, snapshot.id, false)?;
+    assert!(resume(&lib, id)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn configuration_without_memory_stays_as_it_was() -> Result<()> {
+    let (_temp, lib, id) = setup()?;
+    lib.create_snapshot(id, "disk".into())?;
+    let snapshot = |id| -> Result<serde_json::Value> {
+        let vm = serde_json::to_value(lib.get(id)?)?;
+        Ok(vm["storage"]["snapshots"][0].clone())
+    };
+    let keys = |value: &serde_json::Value| -> Vec<String> {
+        value.as_object().unwrap().keys().cloned().collect()
+    };
+    assert_eq!(keys(&snapshot(id)?), ["chain", "created_utc", "id", "name"]);
+    suspend(&lib, id, "x")?;
+    let vm = serde_json::to_value(lib.get(id)?)?;
+    assert_eq!(keys(&vm["suspended"]), ["bytes", "created_utc", "disk"]);
+    lib.create_snapshot(id, "memory".into())?;
+    let memory = snapshot(id)?["memory"].clone();
+    assert_eq!(keys(&memory), ["bytes", "id", "network", "resources"]);
     Ok(())
 }

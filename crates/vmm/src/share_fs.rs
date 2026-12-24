@@ -113,6 +113,11 @@ impl OpenFile {
     }
 }
 
+/// Whether this is one folder for the guest, whatever it may do there.
+fn same(a: &SharedFolder, b: &SharedFolder) -> bool {
+    (&a.name, &a.path) == (&b.name, &b.path)
+}
+
 /// Tells whether a path still leads to the file that the guest had open.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct Identity {
@@ -371,7 +376,6 @@ impl AggregateFs {
     pub(crate) fn update(&self, shares: &[SharedFolder], opened: Vec<ShareVolume>) {
         let mut state = self.state.lock().unwrap();
         let mut volumes = self.volumes.write().unwrap();
-        let same = |a: &SharedFolder, b: &SharedFolder| (&a.name, &a.path) == (&b.name, &b.path);
         volumes.retain(|&slot, vol| {
             let keep = shares.iter().any(|share| same(share, &vol.share));
             if !keep {
@@ -442,34 +446,34 @@ impl AggregateFs {
         })
     }
 
+    /// Continue with the folders that are shared today, which can be others than
+    /// those of an older state. The guest loses what it had open in a folder
+    /// that is gone.
     pub(crate) fn restore(&self, saved: SavedShares) -> Result<SessionState> {
         let mut state = self.state.lock().unwrap();
         state.clear();
+        let slots = match saved.slots.is_empty() {
+            true => (0..saved.shares.len()).collect(),
+            false => saved.slots,
+        };
+        ensure!(saved.shares.len() == slots.len(), "saved folder mismatch");
         {
             let mut volumes = self.volumes.write().unwrap();
-            let slots = match saved.slots.is_empty() {
-                true => (0..saved.shares.len()).collect(),
-                false => saved.slots,
-            };
-            // Changes to a running VM can give both lists another order.
-            let known = |share: &SharedFolder| volumes.values().any(|vol| vol.share == *share);
-            ensure!(
-                saved.shares.len() == volumes.len()
-                    && saved.shares.len() == slots.len()
-                    && saved.shares.iter().all(known),
-                "the shared folders have changed"
-            );
-            volumes.clear();
-            for (share, slot) in saved.shares.iter().zip(slots) {
-                let mut vol = ShareVolume::open(share)?;
-                vol.slot = slot;
-                volumes.insert(slot, Arc::new(vol));
+            // Never give a new folder the place of one that is gone.
+            let mut next = slots.iter().max().map_or(0, |last| last + 1);
+            for vol in std::mem::take(&mut *volumes).into_values() {
+                let mut vol = Arc::into_inner(vol).context("a shared folder is in use")?;
+                let known = saved.shares.iter().position(|s| same(s, &vol.share));
+                vol.slot = known.map_or(next, |i| slots[i]);
+                next += usize::from(known.is_none());
+                volumes.insert(vol.slot, Arc::new(vol));
             }
         }
         for (id, inode, known) in saved.inodes {
-            let vol = self
-                .volume(inode.vol_idx)
-                .context("saved shared folder mismatch")?;
+            let Ok(vol) = self.volume(inode.vol_idx) else {
+                ensure!(slots.contains(&inode.vol_idx), "saved folder mismatch");
+                continue;
+            };
             if known {
                 state
                     .dedup
@@ -480,13 +484,19 @@ impl AggregateFs {
         for saved in saved.files {
             // The guest keeps a node for as long as it has the file open.
             let Some(inode) = state.inodes.get(&saved.node_id) else {
-                tracing::warn!(fh = saved.fh, "dropping a shared file without a node");
+                tracing::warn!(fh = saved.fh, "dropping a file that is no longer shared");
                 continue;
             };
             let vol = self.volume(inode.vol_idx)?;
+            // The folder can have become read-only. Writes then fail, as they
+            // do after the same change to a running VM.
+            let flags = match vol.share.read_only {
+                true => saved.flags & !(lx::O_ACCESS_MASK | lx::O_APPEND),
+                false => saved.flags,
+            };
             // Never let the guest continue in a file that took this one's place.
             let file = saved.identity.and_then(|identity| {
-                let file = vol.volume.open(&inode.rel_path, saved.flags, None).ok()?;
+                let file = vol.volume.open(&inode.rel_path, flags, None).ok()?;
                 (Identity::of(&file, vol.stable_ids).ok()? == identity).then_some(file)
             });
             if file.is_none() {

@@ -1,5 +1,18 @@
 # Revision history of BlueVM
 
+## 0.19.0 -- 2026-12-24
+
+- Take snapshots while a VM runs. They include the memory, so a restore brings back all open programs. The guest pauses while its memory is saved, for about 2 seconds per 1.4 GB in our tests, or longer on a slow drive. Its network connections stay open. Use **Snapshots** in the manager or `bluevm snapshot create`. See [Snapshots](README.md#snapshots).
+- Go back to a snapshot in one step while the VM runs. BlueVM first keeps the present state as a **Before restore** snapshot, unless you opt out. A VM that was running then runs again.
+- Create, restore, delete and consolidate also work while a VM is suspended. You can delete snapshots of a running VM.
+- Restoring memory also restores the hardware settings that belong to it, and BlueVM lists them first. Port forwards, shared folders and a larger disk stay as they are now.
+- Rename a VM with `bluevm rename <vm> <new name>` in every state, or in **Settings** while it is running or stopped.
+- Fix audio that stops when a VM resumes. A program that was playing got an input/output error. It now plays on after a suspend as well as after a snapshot.
+- Report the saved memory of each snapshot in `bluevm snapshot list` (`memory_bytes`), and the resulting state after `bluevm snapshot restore` (`state`).
+- **The memory in a snapshot is not encrypted**, and stays on the drive until you delete the snapshot.
+- **Do not use VMs that have snapshots with memory with v0.18 or older.** Those versions lose the saved memory when they change such a VM.
+- VMs that you suspended with v0.16 to v0.18 resume in v0.19. Existing VMs and snapshots need no changes.
+
 ## 0.18.0 -- 2026-12-24
 
 - Change port forwards and shared folders while a VM runs. Use **Settings** in the manager, `bluevm share`, `bluevm network` or the new `bluevm forward list|add|remove`. The guest does not have to restart, and the changes also survive a restart. All other settings still need a shutdown. See [Port forwards](README.md#port-forwards) and [Shared folders](README.md#shared-folders).

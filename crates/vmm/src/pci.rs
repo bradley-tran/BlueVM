@@ -12,7 +12,7 @@ use super::{
     sound::{SavedSound, Sound},
     tablet::{SavedTablet, Tablet},
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use bluevm_core::Disk;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -77,12 +77,7 @@ impl Pci {
         cpus: u32,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self> {
-        // The ISO is attached only while the disk has no system BlueVM can boot.
-        let flush = if iso.is_some() {
-            FlushPolicy::Deferred
-        } else {
-            FlushPolicy::Durable
-        };
+        let flush = Self::flush_policy(iso.is_some());
         let disk = Block::new(1, disk, false, flush, cpus, wake.clone())?;
         let iso = iso
             .map(Disk::raw)
@@ -103,11 +98,27 @@ impl Pci {
         })
     }
 
+    /// The ISO is attached only while the disk has no system BlueVM can boot.
+    fn flush_policy(iso: bool) -> FlushPolicy {
+        if iso {
+            FlushPolicy::Deferred
+        } else {
+            FlushPolicy::Durable
+        }
+    }
+
+    /// Close the system disk of a VM that does not run. Quiesce it first.
+    pub fn detach_disk(&mut self) -> Result<()> {
+        self.disk.detach().context("close system disk")
+    }
+
+    pub fn attach_disk(&mut self, disk: Disk, wake: Arc<dyn Fn() + Send + Sync>) -> Result<()> {
+        let flush = Self::flush_policy(self.iso.is_some());
+        self.disk.attach(disk, flush, wake)
+    }
+
     /// Complete all outstanding requests and flush the disk.
     pub fn quiesce(&mut self, ram: &Ram, sink: &dyn InterruptSink) -> Result<()> {
-        if let Some(sound) = self.sound.as_mut() {
-            sound.quiesce(ram, sink);
-        }
         let deadline = Instant::now() + DRAIN_LIMIT;
         loop {
             self.poll(ram, sink);
@@ -125,6 +136,10 @@ impl Pci {
                 "the {busy} did not finish outstanding requests in time"
             );
             thread::park_timeout(Duration::from_millis(1));
+        }
+        // It would continue at the next `poll`.
+        if let Some(sound) = self.sound.as_mut() {
+            sound.quiesce(ram, sink);
         }
         self.disk.sync()
     }

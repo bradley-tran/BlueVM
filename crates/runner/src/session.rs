@@ -42,7 +42,6 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 struct Session {
-    name: String,
     shared: Arc<Shared>,
     /// Pumping messages while the VM is saved can deliver `WM_ENDSESSION` again.
     ending: Cell<bool>,
@@ -51,15 +50,16 @@ struct Session {
 
 impl Session {
     fn status(&self) -> String {
+        let name = self.shared.name();
         // Zero until the first part of the state is written.
         match self.shared.display.suspending.load(Ordering::Acquire) {
-            0 => format!("Suspending {}…", self.name),
-            n => format!("Suspending {}…  {}%", self.name, n - 1),
+            0 => format!("Suspending {name}…"),
+            n => format!("Suspending {name}…  {}%", n - 1),
         }
     }
 
     fn show(&self, hwnd: HWND) {
-        let reason = wide(&format!("Suspending {}", self.name));
+        let reason = wide(&format!("Suspending {}", self.shared.name()));
         // SAFETY: the window belongs to this thread and the text is NUL-terminated.
         unsafe {
             ShutdownBlockReasonCreate(hwnd, reason.as_ptr());
@@ -233,13 +233,12 @@ fn create() -> Result<HWND> {
 
 /// Watch for the end of the session until the process exits. If the VM stops
 /// because the session ends, `exit` has to end the process.
-pub fn listen(name: String, shared: Arc<Shared>, exit: fn()) -> Result<HWND> {
+pub fn listen(shared: Arc<Shared>, exit: fn()) -> Result<HWND> {
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("bluevm-session".into())
         .spawn(move || {
             let session = Session {
-                name,
                 shared,
                 ending: false.into(),
                 exit,
@@ -283,7 +282,7 @@ mod tests {
         let exit = || {
             EXITS.fetch_add(1, Ordering::SeqCst);
         };
-        let hwnd = listen("Debian".into(), shared.clone(), exit)? as isize;
+        let hwnd = listen(shared.clone(), exit)? as isize;
         let send = move |msg, wparam| {
             // SAFETY: the window lives until the process exits.
             unsafe { SendMessageW(hwnd as HWND, msg, wparam, 0) }

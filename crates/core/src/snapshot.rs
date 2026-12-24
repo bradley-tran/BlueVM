@@ -1,12 +1,15 @@
 //! A chain is ordered from the first overlay above disk.raw to the leaf.
 //! Sharing an ancestor costs one UUID per snapshot. Only the active leaf
 //! is writable. vm.json publishes all branches in a single rename.
-use crate::{Disk, Lease, Library, Uuid, Vm, disk, validate_name};
-use anyhow::{Context, Result, bail, ensure};
+use crate::{
+    Disk, ERROR, Edit, Lease, Library, Memory, Uuid, Vm, disk, suspend::Stamp, validate_name,
+};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    path::Path,
 };
 use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetSystemTime};
 
@@ -14,7 +17,7 @@ use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetS
 mod tests;
 
 pub const MAX_DEPTH: usize = 8;
-pub const SNAPSHOT_WARNING: &str = "The first snapshot upgrades this VM. Older BlueVM versions may stop listing this library. Back up the whole VM folder while stopped.";
+pub const SNAPSHOT_WARNING: &str = "The first snapshot upgrades this VM. Do not use it with BlueVM 0.18 or older afterwards: they lose the saved memory of snapshots, or stop listing this library. Back up the whole VM folder while the VM is stopped.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -25,12 +28,15 @@ pub struct Snapshot {
     /// `Vm::expand` when the snapshot was created.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) expand: bool,
+    /// What the VM had in memory, unless it was shut down.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<Memory>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Storage {
-    active: Vec<Uuid>,
-    snapshots: Vec<Snapshot>,
+    pub(crate) active: Vec<Uuid>,
+    pub(crate) snapshots: Vec<Snapshot>,
     /// Size of disk.raw, if the disk has grown since the first snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) base_gib: Option<u32>,
@@ -90,8 +96,9 @@ impl Storage {
         }
         Ok(())
     }
-    fn remember(&mut self, name: String, created_utc: String, expand: bool) -> Result<Snapshot> {
-        validate_snapshot_name(&name)?;
+    /// Whether a snapshot with this name can be added.
+    fn check_new(&self, name: &str) -> Result<()> {
+        validate_snapshot_name(name)?;
         ensure!(
             !self
                 .snapshots
@@ -103,30 +110,7 @@ impl Storage {
             self.active.len() < MAX_DEPTH,
             "consolidate the active disk before saving another snapshot"
         );
-        let s = Snapshot {
-            id: Uuid::new_v4(),
-            name,
-            created_utc,
-            chain: self.active.clone(),
-            expand,
-        };
-        self.snapshots.insert(0, s.clone());
-        Ok(s)
-    }
-    fn preserve(&mut self, expand: bool) -> Result<Snapshot> {
-        let time = timestamp();
-        let stem = format!("Before restore {time}");
-        let mut name = stem.clone();
-        let mut n = 2;
-        while self
-            .snapshots
-            .iter()
-            .any(|s| s.name.eq_ignore_ascii_case(&name))
-        {
-            name = format!("{stem} ({n})");
-            n += 1;
-        }
-        self.remember(name, time, expand)
+        Ok(())
     }
 }
 
@@ -149,14 +133,114 @@ impl Vm {
     pub fn depth(&self) -> usize {
         self.active().len()
     }
-    pub(crate) fn layer_files(&self) -> HashSet<String> {
-        self.storage
-            .iter()
-            .flat_map(Storage::chains)
-            .flatten()
-            .copied()
-            .map(disk::filename)
+    /// The files that this configuration needs besides disk.raw.
+    pub(crate) fn files(&self) -> HashSet<String> {
+        let chains = self.storage.iter().flat_map(Storage::chains);
+        let layers = chains.flatten().copied().map(disk::filename);
+        let memories = self.snapshots().iter().filter_map(|s| s.memory.as_ref());
+        let suspended = self.suspended.as_ref().map(|s| s.file());
+        layers
+            .chain(memories.map(Memory::file))
+            .chain(suspended)
             .collect()
+    }
+
+    /// Keep the VM as it is now in a snapshot, with its memory if it is
+    /// suspended.
+    fn remember(&mut self, name: String, created_utc: String) -> Result<Snapshot> {
+        self.storage.get_or_insert_default().check_new(&name)?;
+        let snapshot = Snapshot {
+            id: Uuid::new_v4(),
+            name,
+            created_utc,
+            chain: self.active().to_vec(),
+            expand: self.expand,
+            memory: self.share_state(),
+        };
+        let storage = self.storage.get_or_insert_default();
+        storage.snapshots.insert(0, snapshot.clone());
+        Ok(snapshot)
+    }
+
+    fn preserve(&mut self) -> Result<Snapshot> {
+        let time = timestamp();
+        let stem = format!("Before restore {time}");
+        let mut name = stem.clone();
+        let mut n = 2;
+        while self
+            .snapshots()
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(&name))
+        {
+            name = format!("{stem} ({n})");
+            n += 1;
+        }
+        self.remember(name, time)
+    }
+
+    fn check_snapshot(&self, name: &str) -> Result<()> {
+        ensure!(
+            self.installed,
+            "boot the installed system once before taking a snapshot"
+        );
+        match &self.storage {
+            Some(storage) => storage.check_new(name),
+            None => validate_snapshot_name(name),
+        }
+    }
+
+    fn target(&self, id: Uuid) -> Result<&Snapshot> {
+        self.snapshots()
+            .iter()
+            .find(|s| s.id == id)
+            .context("snapshot no longer exists")
+    }
+
+    /// The VM after going back to a snapshot, and the snapshot that keeps what
+    /// it is now. `dir` is the VM's own directory.
+    fn restored(&self, target: Uuid, keep: bool, dir: &Path) -> Result<(Self, Option<Snapshot>)> {
+        let mut vm = self.clone();
+        let target = self.target(target)?.clone();
+        if let Some(memory) = &target.memory {
+            memory.check(dir)?;
+        }
+        let previous = keep.then(|| vm.preserve()).transpose()?;
+        vm.storage.as_mut().context("no snapshots")?.active = target.chain;
+        vm.expand = target.expand;
+        vm.suspended = None;
+        if let Some(memory) = target.memory {
+            vm.set_resources(memory.resources);
+            vm.network.mode = memory.network;
+            vm.suspended = Some(memory.suspended(target.created_utc));
+        }
+        Ok((vm, previous))
+    }
+
+    /// The settings that change with the memory of a snapshot, for people.
+    pub fn restored_settings(&self, snapshot: &Snapshot) -> Vec<String> {
+        let Some(memory) = &snapshot.memory else {
+            return Vec::new();
+        };
+        let (now, then) = (self.resources(), memory.resources);
+        let mut changes = Vec::new();
+        let mut compare = |what: &str, now: String, then: String| {
+            if now != then {
+                changes.push(format!("{what}: {now} → {then}"));
+            }
+        };
+        compare("vCPUs", now.cpus.to_string(), then.cpus.to_string());
+        let mib = |n| format!("{n} MiB");
+        compare("Memory", mib(now.memory_mib), mib(then.memory_mib));
+        let (a, b) = (now.display, then.display);
+        compare("Display adapter", a.to_string(), b.to_string());
+        let (a, b) = (now.resolution, then.resolution);
+        compare("Resolution", a.to_string(), b.to_string());
+        compare("Audio", now.audio.to_string(), then.audio.to_string());
+        let (a, b) = (now.clipboard, then.clipboard);
+        compare("Clipboard", a.to_string(), b.to_string());
+        let (a, b) = (self.network.mode, memory.network);
+        compare("Network", a.to_string(), b.to_string());
+        changes
     }
 }
 
@@ -181,98 +265,106 @@ impl Lease {
         Ok(())
     }
 
-    fn publish(&mut self, storage: Storage) -> Result<()> {
-        let previous = self.vm.layer_files();
-        self.vm.version = 2;
-        self.vm.storage = Some(storage);
-        self.save()?;
-        // Nothing is removed until after the new active disk and every
-        // retained snapshot have been committed. Never glob for orphans.
-        for path in previous.difference(&self.vm.layer_files()) {
-            if let Err(e) = fs::remove_file(self.dir.join(path)) {
-                tracing::warn!(%path, error=%e, "unused layer retained");
-            }
-        }
-        Ok(())
+    /// Whether a snapshot can be taken with this name, before the VM stops for
+    /// it.
+    pub fn check_snapshot(&self, name: &str) -> Result<()> {
+        self.vm.check_snapshot(name)
     }
 
-    /// Continue on a new layer that has the VM's full disk size.
-    pub(crate) fn fork(&mut self, mut storage: Storage, compact: bool) -> Result<()> {
+    /// Continue as `vm` on a new layer that has its full disk size. The layer
+    /// goes on top of the chain in `vm`, or replaces the present one. If the VM
+    /// is suspended, its state from now on belongs to the new layer.
+    pub(crate) fn fork(&mut self, mut vm: Vm, compact: bool) -> Result<()> {
         let id = Uuid::new_v4();
         let chain = if compact {
             self.vm.active()
         } else {
-            &storage.active
+            vm.active()
         };
         let source = self.open_disk(chain, false, chain == self.vm.active())?;
-        storage.active.push(id);
-        storage.validate()?;
-        let size = self.vm.sizes().disk;
-        source.child(&self.dir, self.vm.id, id, size, compact)?;
-        self.vm.expand |= source.capacity() < size;
-        drop(source);
-        let path = self.dir.join(disk::filename(id));
-        if let Err(e) = self.publish(storage) {
-            let _ = fs::remove_file(path);
-            return Err(e);
+        let storage = vm.storage.get_or_insert_default();
+        if compact {
+            storage.active.clear();
         }
-        Ok(())
+        storage.active.push(id);
+        vm.version = 2;
+        vm.validate()?;
+        let layer = disk::filename(id);
+        let old = self.vm.files();
+        let new: Vec<_> = vm.files().difference(&old).cloned().collect();
+        let result = (|| {
+            // Only a snapshot of a suspended VM adds anything besides the layer.
+            for name in new.iter().filter(|name| **name != layer) {
+                self.link_state(name)?;
+            }
+            let size = vm.sizes().disk;
+            source.child(&self.dir, vm.id, id, size, compact)?;
+            vm.expand |= source.capacity() < size;
+            drop(source);
+            if let Some(saved) = &mut vm.suspended {
+                saved.disk = Stamp::of(&self.dir.join(&layer))?;
+            }
+            self.commit(vm)
+        })();
+        if result.is_err() {
+            for name in &new {
+                let _ = fs::remove_file(self.dir.join(name));
+            }
+        }
+        result
+    }
+
+    /// Keep the VM as it is, with its memory if it is suspended.
+    pub fn create_snapshot(&mut self, name: String) -> Result<Snapshot> {
+        self.check_snapshot(&name)?;
+        let mut vm = self.vm.clone();
+        let snapshot = vm.remember(name, timestamp())?;
+        self.fork(vm, false)?;
+        Ok(snapshot)
     }
 }
 
 impl Library {
+    /// Also works for a suspended VM, whose memory the snapshot then includes.
     pub fn create_snapshot(&self, id: Uuid, name: String) -> Result<Snapshot> {
-        let mut lease = self.edit(id)?;
-        ensure!(
-            lease.vm.installed,
-            "boot the installed system once and shut down before taking a snapshot"
-        );
-        let mut storage = lease.vm.storage.clone().unwrap_or_else(|| Storage {
-            active: vec![],
-            snapshots: vec![],
-            base_gib: None,
-        });
-        let snapshot = storage.remember(name, timestamp(), lease.vm.expand)?;
-        lease.fork(storage, false)?;
-        Ok(snapshot)
+        let mut lease = self.acquire(id)?;
+        lease.check_snapshot(&name)?;
+        lease.saved_state()?;
+        lease.create_snapshot(name)
     }
 
+    /// Whether `restore_snapshot` can work, before a running VM stops for it.
+    pub fn check_restore(&self, id: Uuid, target: Uuid, keep: bool) -> Result<()> {
+        self.get(id)?
+            .restored(target, keep, &self.dir(id))
+            .map(drop)
+    }
+
+    /// The VM is suspended afterwards if the snapshot includes memory. `keep`
+    /// makes a snapshot of what the VM is now, with its memory if it is
+    /// suspended.
     pub fn restore_snapshot(&self, id: Uuid, target: Uuid, keep: bool) -> Result<Option<Snapshot>> {
-        let mut lease = self.edit(id)?;
-        let mut storage = lease.vm.storage.clone().context("no snapshots")?;
-        let Snapshot { chain, expand, .. } = storage
-            .snapshots
-            .iter()
-            .find(|s| s.id == target)
-            .context("snapshot no longer exists")?
-            .clone();
-        // Finish recovery of a dirty active layer before it becomes immutable.
-        lease.open_disk(lease.vm.active(), false, true)?;
-        let previous = keep
-            .then(|| storage.preserve(lease.vm.expand))
-            .transpose()?;
-        storage.active = chain;
-        lease.vm.expand = expand;
-        lease.fork(storage, false)?;
+        let mut lease = self.acquire(id)?;
+        if keep {
+            lease.saved_state()?;
+            // Finish recovery of a dirty active layer before it becomes immutable.
+            lease.open_disk(lease.vm.active(), false, true)?;
+        }
+        let (vm, previous) = lease.vm.restored(target, keep, &lease.dir)?;
+        lease.fork(vm, false)?;
+        // It was about the state that the VM is no longer in.
+        let _ = fs::remove_file(lease.dir.join(ERROR));
         Ok(previous)
     }
 
     pub fn delete_snapshot(&self, id: Uuid, target: Uuid) -> Result<()> {
-        let mut lease = self.edit(id)?;
-        let mut storage = lease.vm.storage.clone().context("no snapshots")?;
-        let Some(index) = storage.snapshots.iter().position(|s| s.id == target) else {
-            bail!("snapshot no longer exists");
-        };
-        lease.open_disk(&storage.snapshots[index].chain, false, false)?;
-        storage.snapshots.remove(index);
-        lease.publish(storage)
+        self.apply(id, Edit::DeleteSnapshot(target)).map(drop)
     }
 
     pub fn compact(&self, id: Uuid) -> Result<()> {
-        let mut lease = self.edit(id)?;
+        let mut lease = self.acquire(id)?;
         ensure!(lease.vm.depth() > 1, "nothing to consolidate");
-        let mut storage = lease.vm.storage.clone().context("no layers")?;
-        storage.active.clear();
-        lease.fork(storage, true)
+        lease.saved_state()?;
+        lease.fork(lease.vm.clone(), true)
     }
 }

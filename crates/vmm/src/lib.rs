@@ -49,7 +49,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use suspend::Origin;
+use suspend::{Origin, Saver};
 
 /// Shared between the console and the boot CPU. Only the boot CPU reads guest memory.
 pub struct DisplayState {
@@ -63,6 +63,7 @@ pub struct DisplayState {
     /// not being suspended.
     pub suspending: AtomicU32,
     pub reclaim: Mutex<Reclaim>,
+    pub snapshot: Mutex<LiveSnapshot>,
 }
 impl Default for DisplayState {
     fn default() -> Self {
@@ -74,7 +75,44 @@ impl Default for DisplayState {
             dpi: 96.into(),
             suspending: 0.into(),
             reclaim: Default::default(),
+            snapshot: Default::default(),
         }
+    }
+}
+impl DisplayState {
+    /// The guest that had to do these can no longer do them.
+    pub fn cancel_requests(&self) {
+        const REASON: &str = "The guest stopped or restarted first";
+        if let state @ Reclaim::Running = &mut *lock(&self.reclaim) {
+            *state = Reclaim::Failed(REASON.into());
+        }
+        self.cancel_snapshot(REASON);
+    }
+
+    fn cancel_snapshot(&self, reason: &str) {
+        let mut state = lock(&self.snapshot);
+        if state.is_pending() {
+            *state = LiveSnapshot::Failed(reason.into());
+        }
+    }
+}
+
+/// A snapshot of the running VM, from the request to the result.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum LiveSnapshot {
+    #[default]
+    Idle,
+    /// Its name. The guest does not know yet.
+    Requested(String),
+    /// Percentage of the memory already written. The guest does not run.
+    Saving(u32),
+    Done,
+    Failed(String),
+}
+
+impl LiveSnapshot {
+    pub fn is_pending(&self) -> bool {
+        matches!(self, Self::Requested(_) | Self::Saving(_))
     }
 }
 
@@ -113,6 +151,8 @@ pub enum Input {
     },
     Shutdown,
     Suspend,
+    /// Take the snapshot in `DisplayState::snapshot` and continue.
+    Snapshot,
     Force,
     /// Free the disk space that the guest does not use. The answer is in
     /// `DisplayState::reclaim`.
@@ -123,6 +163,19 @@ pub enum Exit {
     Off,
     Reboot,
     Suspended,
+    /// Only used inside `run`, which then continues.
+    Snapshot,
+}
+
+/// Why the guest starts to run.
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub enum Started {
+    /// It booted or resumed.
+    New,
+    /// It could not be suspended.
+    NotSuspended,
+    /// A snapshot was taken, or failed.
+    Snapshot,
 }
 
 /// Host resources that outlive a guest reboot.
@@ -370,7 +423,7 @@ pub fn edit(
         }
         ensure!(
             started.elapsed() < EDIT_TIME,
-            "the VM is still starting or being suspended. Try again later"
+            "the VM is still starting or being saved. Try again later"
         );
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -384,11 +437,7 @@ pub fn edit(
     );
     let ports = network.prepare(&vm.network.forwards)?;
     let folders = shares.prepare(&vm.shares)?;
-    let old = std::mem::replace(&mut lease.vm, vm);
-    if let Err(error) = lease.save() {
-        lease.vm = old;
-        return Err(error);
-    }
+    lease.commit(vm)?;
     // There is no way back from here, and the next boot gets everything.
     let errors: Vec<_> = [network.commit(ports), shares.commit(folders)]
         .into_iter()
@@ -404,6 +453,10 @@ pub fn edit(
     }))
 }
 
+fn percent(done: u64, total: u64) -> u32 {
+    (done * 100 / total.max(1)) as u32
+}
+
 /// `lease` is only locked while the guest does not run, so that `edit` can
 /// change the VM.
 #[allow(clippy::too_many_arguments)]
@@ -417,7 +470,7 @@ pub fn run(
     display: &DisplayState,
     mut present: impl FnMut(u32, u32, Option<Rect>, &mut Vec<u8>),
     mut present_cursor: impl FnMut(CursorUpdate),
-    mut ready: impl FnMut(),
+    mut ready: impl FnMut(Started),
 ) -> Result<Exit> {
     let sessions = Sessions {
         network,
@@ -445,6 +498,7 @@ pub fn run(
             present(w, h, Some(changed), &mut frame);
         }
     }
+    let mut started = Started::New;
     let result = loop {
         let (exit, stopped) = cpu::run(
             &machine,
@@ -453,46 +507,86 @@ pub fn run(
             display,
             &mut present,
             &mut present_cursor,
-            &mut ready,
+            &mut || ready(started),
         )?;
         board = stopped;
-        if exit != Exit::Suspended {
-            break exit;
-        }
-        let started = Instant::now();
-        display.suspending.store(1, Ordering::Release);
-        let mut lease = lock(lease);
-        let saved = suspend::save(&mut machine, &mut board, &lease, &origin, &|done, total| {
-            let percent = (done * 100 / total.max(1)) as u32;
-            display.suspending.store(1 + percent, Ordering::Release);
-        });
-        match saved {
-            Ok(bytes) => {
-                board.pci.close().context("close system disk")?;
-                lease.set_suspended(bytes)?;
-                // An earlier attempt may have failed.
-                let _ = std::fs::remove_file(lease.dir.join(ERROR));
-                display.suspending.store(0, Ordering::Release);
-                tracing::info!(bytes, elapsed=?started.elapsed(), "suspended VM");
-                return Ok(Exit::Suspended);
-            }
-            Err(error) => {
-                tracing::error!(?error, "could not suspend VM");
+        let mut lease = match exit {
+            Exit::Suspended | Exit::Snapshot => lock(lease),
+            Exit::Off | Exit::Reboot => break exit,
+        };
+        let began = Instant::now();
+        let wake = Sessions::wake(&machine);
+        let saver = Saver {
+            machine: &mut machine,
+            board: &mut board,
+            lease: &mut lease,
+            origin: &origin,
+            wake,
+        };
+        if exit == Exit::Snapshot {
+            started = Started::Snapshot;
+            let request = std::mem::replace(&mut *lock(&display.snapshot), LiveSnapshot::Saving(0));
+            let LiveSnapshot::Requested(name) = request else {
+                *lock(&display.snapshot) = request;
+                continue;
+            };
+            let progress = |done, total| {
+                *lock(&display.snapshot) = LiveSnapshot::Saving(percent(done, total));
+            };
+            let (result, suspended) = saver.snapshot(name, &progress)?;
+            let elapsed = began.elapsed();
+            *lock(&display.snapshot) = match result {
+                Ok(snapshot) => {
+                    tracing::info!(name = snapshot.name, ?elapsed, "saved a snapshot");
+                    LiveSnapshot::Done
+                }
+                Err(error) => {
+                    tracing::error!(?error, "could not save a snapshot");
+                    LiveSnapshot::Failed(format!("{error:#}"))
+                }
+            };
+            if let Some(error) = suspended {
+                tracing::error!(?error, "the VM cannot continue");
                 let _ = std::fs::write(
                     lease.dir.join(ERROR),
-                    format!("Could not suspend the VM, so it continues to run. {error:#}"),
+                    format!(
+                        "The VM is suspended, because it could not continue after its memory was saved. {error:#}"
+                    ),
                 );
-                display.suspending.store(0, Ordering::Release);
-                board.pci.serial.correct_clock();
+                return Ok(Exit::Suspended);
+            }
+        } else {
+            started = Started::NotSuspended;
+            display.cancel_snapshot("The VM is being suspended");
+            display.suspending.store(1, Ordering::Release);
+            let saved = saver.suspend(&|done, total| {
+                let percent = percent(done, total);
+                display.suspending.store(1 + percent, Ordering::Release);
+            })?;
+            display.suspending.store(0, Ordering::Release);
+            match saved {
+                Ok(bytes) => {
+                    // An earlier attempt may have failed.
+                    let _ = std::fs::remove_file(lease.dir.join(ERROR));
+                    tracing::info!(bytes, elapsed=?began.elapsed(), "suspended VM");
+                    return Ok(Exit::Suspended);
+                }
+                Err(error) => {
+                    tracing::error!(?error, "could not suspend VM");
+                    let _ = std::fs::write(
+                        lease.dir.join(ERROR),
+                        format!("Could not suspend the VM, so it continues to run. {error:#}"),
+                    );
+                }
             }
         }
+        // Time stood still for the guest.
+        board.pci.serial.correct_clock();
     };
     display.tablet_ready.store(false, Ordering::Release);
     display.gpu_ready.store(false, Ordering::Release);
     display.clipboard_ready.store(false, Ordering::Release);
-    if let state @ Reclaim::Running = &mut *display.reclaim.lock().unwrap() {
-        *state = Reclaim::Failed("The guest stopped or restarted first".into());
-    }
+    display.cancel_requests();
     board.pci.close().context("close system disk")?;
     Ok(result)
 }

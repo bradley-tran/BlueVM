@@ -68,6 +68,13 @@ fn stopped_vm_changes_from_the_next_start() -> Result<()> {
     assert!(output.contains("from the next start"), "{output}");
     assert!(lib.get(id)?.shares.is_empty());
 
+    answer(home, &["rename", "Debian", "Work"])?;
+    let output = run(home, &["rename", "Work", "-x"])?;
+    assert!(!output.status.success());
+    let output = run(home, &["rename", "Work", "Debian"])?;
+    let output = String::from_utf8(output.stdout)?;
+    assert_eq!(output.trim(), "Renamed Work to Debian");
+
     let vm = answer(home, &["network", "Debian", "off"])?;
     assert_eq!(vm["network"]["forwards"][0]["host"], 2222);
     let output = run(home, &["forward", "remove", "Debian", "2222:22"])?;
@@ -111,6 +118,9 @@ async fn running_vm_changes_at_once() -> Result<()> {
     assert_eq!(share["active"], false);
     let warning: Value = serde_json::from_slice(&output.stderr)?;
     assert_eq!(warning["warning"], "Restart the guest.");
+    let renamed = answer(home, &["rename", "Debian", "Work"])?;
+    assert_eq!(renamed, json!({"id": id, "name": "Work"}));
+    answer(home, &["rename", "work", "Debian"])?;
     // Other settings still need a stopped VM.
     let output = run(home, &["set", "Debian", "--cpus", "2"])?;
     assert!(!output.status.success());

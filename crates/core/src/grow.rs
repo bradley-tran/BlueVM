@@ -77,8 +77,8 @@ impl Lease {
         );
         // Snapshots keep the old size, so a larger layer goes on top.
         storage.base_gib.get_or_insert(old);
-        self.vm.storage = Some(storage.clone());
-        self.fork(storage, false)
+        self.vm.storage = Some(storage);
+        self.fork(self.vm.clone(), false)
     }
 }
 

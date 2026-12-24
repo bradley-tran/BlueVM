@@ -8,6 +8,7 @@ use std::{
 
 mod edits;
 mod growth;
+mod snapshots;
 mod suspend;
 
 thread_local! {
@@ -739,7 +740,7 @@ fn check_boot(
                 was_started = started;
             },
             |_| {},
-            || entries.set(entries.get() + 1),
+            |_| entries.set(entries.get() + 1),
         )?;
         if exit != Exit::Suspended {
             break exit;

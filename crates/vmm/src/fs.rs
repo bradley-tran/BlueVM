@@ -1484,6 +1484,28 @@ mod tests {
             })
         }
 
+        /// Suspend the guest, which closes its files on the host.
+        fn suspend(&mut self) -> Result<(serde_json::Value, Vec<u8>)> {
+            let saved = serde_json::to_value(self.dev.save()?)?;
+            self.dev = Fs::new(Box::new(MockBackend(Default::default())));
+            let mut memory = vec![0; self.ram.len];
+            self.ram.get(0, &mut memory)?;
+            Ok((saved, memory))
+        }
+
+        fn resume(
+            &mut self,
+            dev: Fs,
+            (saved, memory): &(serde_json::Value, Vec<u8>),
+        ) -> Result<()> {
+            // The old one closes its files first.
+            self.dev = Fs::new(Box::new(MockBackend(Default::default())));
+            self.dev = dev;
+            self.ram.put(0, memory)?;
+            self.dev
+                .restore(serde_json::from_value(saved.clone())?, &self.ram)
+        }
+
         /// The contents of the directory with the shared folders.
         fn folders(&mut self) -> Vec<String> {
             let fh = self.open(FUSE_OPENDIR, 1, lx::O_RDONLY);
@@ -1598,30 +1620,29 @@ mod tests {
         let (mut names, offset) = guest.list(many.0, many.1, 0, 512);
         assert!(names.len() > 5 && names.len() < 30, "{names:?}");
 
-        let mut saved = serde_json::to_value(guest.dev.save()?)?;
+        // Nothing keeps the files open while the VM is suspended.
+        let mut saved = guest.suspend()?;
         // As in v0.17, which did not store where each folder is.
         assert_eq!(
-            saved["shares"].as_object_mut().unwrap().remove("slots"),
+            saved.0["shares"].as_object_mut().unwrap().remove("slots"),
             Some(serde_json::json!([0, 1]))
         );
-        let saved = serde_json::to_vec(&saved)?;
-        // Nothing keeps the files open while the VM is suspended.
-        guest.dev = Fs::new(Box::new(MockBackend(Default::default())));
         fs::remove_file(path("gone"))?;
         fs::rename(path("moved"), path("elsewhere"))?;
         fs::remove_file(path("replaced"))?;
         fs::write(path("replaced"), "host")?;
 
+        // A folder that only allows reading by now.
         let mut other = vm.clone();
         other.shares[0].read_only = true;
-        let error = device(&other)?
-            .restore(serde_json::from_slice(&saved)?, &guest.ram)
-            .unwrap_err();
-        assert!(error.to_string().contains("have changed"), "{error}");
-        guest.dev = device(&vm)?;
-        guest
-            .dev
-            .restore(serde_json::from_slice(&saved)?, &guest.ram)?;
+        guest.resume(device(&other)?, &saved)?;
+        let (node, fh) = open["keep"];
+        assert_eq!(guest.read(node, fh), (0, b"keep".to_vec()));
+        for name in ["keep", "append"] {
+            let (node, fh) = open[name];
+            assert_eq!(guest.write(node, fh, 0, b"x"), -lx::EROFS, "{name}");
+        }
+        guest.resume(device(&vm)?, &saved)?;
 
         let (node, fh) = open["keep"];
         assert_eq!(guest.read(node, fh), (0, b"keep".to_vec()));
@@ -1667,6 +1688,66 @@ mod tests {
         assert_eq!(guest.lookup(root, "keep"), open["keep"].0);
         let fresh = guest.open(FUSE_OPEN, open["keep"].0, lx::O_RDONLY);
         assert!(open.values().all(|&(_, fh)| fh != fresh));
+        Ok(())
+    }
+
+    #[test]
+    fn older_state_gets_the_folders_of_today() -> Result<()> {
+        const ESTALE: i32 = 116;
+        let host = tempfile::tempdir()?;
+        let share = |name: &str, dir: &str| SharedFolder {
+            name: name.into(),
+            path: host.path().join(dir),
+            read_only: false,
+        };
+        for dir in ["a", "b", "c", "d"] {
+            fs::create_dir(host.path().join(dir))?;
+            fs::write(host.path().join(dir).join("file"), dir)?;
+        }
+        let device = |shares: &[SharedFolder]| {
+            ShareSession::new(&make_vm(shares.to_vec()))?.device(Arc::new(|| {}))
+        };
+        let mut guest = Guest::new(device(&[
+            share("kept", "a"),
+            share("moved", "b"),
+            share("gone", "c"),
+        ])?)?;
+        let mut open = Vec::new();
+        for name in ["kept", "moved", "gone"] {
+            let root = guest.lookup(1, name);
+            let file = guest.lookup(root, "file");
+            open.push((root, file, guest.open(FUSE_OPEN, file, lx::O_RDWR)));
+        }
+        let saved = guest.suspend()?;
+
+        let today = [share("new", "c"), share("moved", "d"), share("kept", "a")];
+        guest.resume(device(&today)?, &saved)?;
+        assert_eq!(guest.folders(), ["kept", "new", "moved"]);
+        let (root, file, fh) = open[0];
+        assert_eq!(guest.read(file, fh), (0, b"a".to_vec()));
+        assert_eq!(guest.write(file, fh, 1, b"!"), 0);
+        assert_eq!(guest.lookup(root, "file"), file);
+        // The guest cannot reach folders that are not shared any more, nor does
+        // it take another folder for them.
+        for &(root, file, fh) in &open[1..] {
+            assert_eq!(guest.read(file, fh).0, -ESTALE);
+            assert_eq!(guest.write(file, fh, 0, b"x"), -ESTALE);
+            assert_eq!(guest.call(FUSE_LOOKUP, root, b"file\0").0, -ESTALE);
+        }
+        assert_eq!(guest.call(FUSE_LOOKUP, 1, b"gone\0").0, -lx::ENOENT);
+        for (name, content) in [("moved", b"d"), ("new", b"c")] {
+            let root = guest.lookup(1, name);
+            assert!(open.iter().all(|o| o.0 != root));
+            let file = guest.lookup(root, "file");
+            let fh = guest.open(FUSE_OPEN, file, lx::O_RDONLY);
+            assert_eq!(guest.read(file, fh), (0, content.to_vec()));
+        }
+        assert_eq!(fs::read(host.path().join("c").join("file"))?, b"c");
+
+        // Nothing is shared any more.
+        guest.resume(device(&[])?, &saved)?;
+        assert!(guest.folders().is_empty());
+        assert_eq!(guest.read(open[0].1, open[0].2).0, -ESTALE);
         Ok(())
     }
 
@@ -1758,13 +1839,9 @@ mod tests {
         assert_eq!(guest.write(file, fh, 0, b"O"), 0);
 
         // One slot is empty now, and the next runner gets another order.
-        let saved = serde_json::to_vec(&guest.dev.save()?)?;
-        guest.dev = Fs::new(Box::new(MockBackend(Default::default())));
+        let saved = guest.suspend()?;
         let session = ShareSession::new(&make_vm(vec![one.clone(), two.clone()]))?;
-        guest.dev = session.device(Arc::new(|| {}))?;
-        guest
-            .dev
-            .restore(serde_json::from_slice(&saved)?, &guest.ram)?;
+        guest.resume(session.device(Arc::new(|| {}))?, &saved)?;
         assert_eq!(guest.folders(), ["two", "one"]);
         assert_eq!(guest.read(file, fh), (0, b"One!!".to_vec()));
         assert_eq!(guest.lookup(new_root, "file"), file);
