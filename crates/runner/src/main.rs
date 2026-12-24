@@ -3,15 +3,15 @@ mod console;
 mod session;
 use anyhow::{Context, Result, bail, ensure};
 use bluevm_core::{
-    AudioMode, ClipboardMode, Desktop, DisplayMode, ERROR, Library, Resolution, Uuid,
-    control::{self, Action},
+    AudioMode, ClipboardMode, Desktop, DisplayMode, ERROR, Lease, Library, Resolution, Uuid,
+    control::{self, Action, Request},
 };
 use bluevm_vmm::{CursorUpdate, DisplayState, Exit, Input, Reclaim, Rect};
 use bytes::Bytes;
 use std::{
     fs::{self, File},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -228,6 +228,15 @@ impl Shared {
     }
 }
 
+/// The parts of the VM that can change while it runs. Only the VM thread and
+/// the control server hold them, because the next runner needs the lease as soon
+/// as the VM has stopped. The console can stay open longer.
+struct Live {
+    lease: Mutex<Lease>,
+    network: bluevm_vmm::NetworkSession,
+    shares: bluevm_vmm::ShareSession,
+}
+
 fn run() -> Result<()> {
     let arg = std::env::args().nth(1).context("missing VM id")?;
     if arg == "--doctor" {
@@ -235,7 +244,7 @@ fn run() -> Result<()> {
     }
     let id: Uuid = arg.parse()?;
     let lib = Library::open()?;
-    let mut lease = lib.acquire(id)?;
+    let lease = lib.acquire(id)?;
     let dir = lease.dir.clone();
     let name = lease.vm.name.clone();
     let _ = fs::remove_file(dir.join(ERROR));
@@ -276,10 +285,20 @@ fn run() -> Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
+    let live = Arc::new(OnceLock::<Live>::new());
     let ipc = state.clone();
+    let target = live.clone();
     let server = runtime.spawn(async move {
         let handler = ipc.clone();
-        if let Err(e) = control::serve(id, move |a| handler.handle(a)).await {
+        let handle = move |request| match request {
+            Request::Action(action) => handler.handle(action),
+            Request::Edit(edit) => {
+                let live = target.get().context("still booting")?;
+                let later = bluevm_vmm::edit(&live.lease, &live.network, &live.shares, edit)?;
+                Ok(later.unwrap_or_default().into_bytes())
+            }
+        };
+        if let Err(e) = control::serve(id, handle).await {
             tracing::error!(error=%e,"control server failed");
             let _ = ipc.tx.send(Input::Force);
             return Err(e);
@@ -301,14 +320,19 @@ fn run() -> Result<()> {
             let shares = bluevm_vmm::ShareSession::new(&lease.vm)?;
             let clipboard =
                 bluevm_vmm::ClipboardSession::new(&lease.vm, worker.clipboard_paused.clone());
+            let live = live.get_or_init(|| Live {
+                lease: Mutex::new(lease),
+                network,
+                shares,
+            });
             let pool = Pool::new();
             loop {
                 let mut started = false;
                 let exit = bluevm_vmm::run(
-                    &mut lease,
-                    &network,
+                    &live.lease,
+                    &live.network,
                     &audio,
-                    &shares,
+                    &live.shares,
                     &clipboard,
                     &rx,
                     &worker.display,

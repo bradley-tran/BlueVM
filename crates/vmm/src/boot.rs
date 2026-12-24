@@ -377,13 +377,7 @@ const PARAMS: u64 = 0x7000;
 const KERNEL: u64 = 0x100000;
 const CMD: u64 = 0x20000;
 
-fn cmdline(
-    installer: InstallerId,
-    _cpus: u32,
-    display: DisplayMode,
-    boot_args: &str,
-    mount_shares: bool,
-) -> String {
+fn cmdline(installer: InstallerId, _cpus: u32, display: DisplayMode, boot_args: &str) -> String {
     // Virtio GPU requires kernel mode setting on every guest (omitting nomodeset).
     // In software framebuffer mode, Debian keeps vesafb while the others use simpledrm.
     let graphics = match (display, installer) {
@@ -391,17 +385,17 @@ fn cmdline(
         (DisplayMode::Framebuffer, InstallerId::Debian) => "nomodeset ",
         (DisplayMode::Framebuffer, _) => "",
     };
-    let shares = if mount_shares {
-        format!(
-            "systemd.mount-extra={}:{}:virtiofs:defaults,nofail ",
-            bluevm_core::SHARE_TAG,
-            bluevm_core::GUEST_SHARE_ROOT
-        )
-    } else {
-        String::new()
-    };
+    // Also without folders, so that the running guest can get some later.
+    let shares = format!(
+        "systemd.mount-extra={}:{}:virtiofs:defaults,nofail ",
+        bluevm_core::SHARE_TAG,
+        bluevm_core::GUEST_SHARE_ROOT
+    );
+    // Linux panics if too few timer interrupts arrive within a few milliseconds,
+    // which happens when the host is busy. It skips this check by itself on KVM
+    // and Hyper-V.
     format!(
-        "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 console=tty0 pci=conf1,nocrs tsc=reliable clocksource=tsc i8042.nopnp reboot=k {graphics}plymouth.enable=0 {shares}{boot_args} \0"
+        "console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 console=tty0 pci=conf1,nocrs no_timer_check tsc=reliable clocksource=tsc i8042.nopnp reboot=k {graphics}plymouth.enable=0 {shares}{boot_args} \0"
     )
 }
 
@@ -450,13 +444,7 @@ fn scaling(dpi: u32) -> String {
     )
 }
 
-pub fn load(
-    m: &Machine,
-    boot: &Boot,
-    display: DisplayMode,
-    mount_shares: bool,
-    dpi: u32,
-) -> Result<()> {
+pub fn load(m: &Machine, boot: &Boot, display: DisplayMode, dpi: u32) -> Result<()> {
     let k = &boot.kernel;
     ensure!(
         k.len() > 0x290 && &k[0x202..0x206] == b"HdrS" && k[0x211] & 1 == 1,
@@ -478,7 +466,7 @@ pub fn load(
         "insufficient boot memory"
     );
     let limit = u32_at(k, 0x238) as usize;
-    let mut cmd = cmdline(boot.installer, m.cpus, display, &boot.args, mount_shares);
+    let mut cmd = cmdline(boot.installer, m.cpus, display, &boot.args);
     let scaling = scaling(dpi);
     if cmd.len() + scaling.len() <= limit {
         // systemd keeps the first credential of a name.
@@ -668,28 +656,15 @@ fn acpi(r: &Ram, cpus: u32) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn cmdline_includes_share_mount_only_when_active() {
-        let without = cmdline(
-            InstallerId::Debian,
-            2,
-            DisplayMode::Framebuffer,
-            "root=UUID=abc ro rootwait",
-            false,
-        );
-        assert!(!without.contains("systemd.mount-extra="));
-        assert!(without.contains("nomodeset "));
-        assert!(without.ends_with("root=UUID=abc ro rootwait \0"));
-
-        let with = cmdline(
-            InstallerId::Debian,
-            2,
-            DisplayMode::Gpu,
-            "root=UUID=abc ro rootwait",
-            true,
-        );
-        assert!(!with.contains("nomodeset"));
-        assert!(with.contains("systemd.mount-extra=bluevm:/mnt/shared:virtiofs:defaults,nofail "));
-        assert!(with.ends_with("root=UUID=abc ro rootwait \0"));
+    fn cmdline_follows_the_display_and_mounts_shares() {
+        for (display, nomodeset) in [(DisplayMode::Framebuffer, true), (DisplayMode::Gpu, false)] {
+            let cmd = cmdline(InstallerId::Debian, 2, display, "root=UUID=abc ro rootwait");
+            assert_eq!(cmd.contains("nomodeset "), nomodeset);
+            assert!(
+                cmd.contains("systemd.mount-extra=bluevm:/mnt/shared:virtiofs:defaults,nofail ")
+            );
+            assert!(cmd.ends_with("root=UUID=abc ro rootwait \0"));
+        }
     }
 
     #[test]
@@ -789,21 +764,15 @@ mod tests {
             assert!(boot.initrd.starts_with(b"init"));
             assert_eq!(boot.initrd.len() > 4, id == InstallerId::Ubuntu);
             assert_eq!(boot.args, args);
-            let cmd = cmdline(id, 2, DisplayMode::Framebuffer, &boot.args, true);
+            let cmd = cmdline(id, 2, DisplayMode::Framebuffer, &boot.args);
             assert_eq!(cmd.contains("nomodeset"), id == InstallerId::Debian);
-            assert!(!cmdline(id, 2, DisplayMode::Gpu, &boot.args, true).contains("nomodeset"));
+            assert!(!cmdline(id, 2, DisplayMode::Gpu, &boot.args).contains("nomodeset"));
             assert!(cmd.contains("systemd.mount-extra="));
             assert!(cmd.contains(args));
             assert!(cmd.ends_with('\0'));
             assert!(
-                !cmdline(
-                    id,
-                    2,
-                    DisplayMode::Framebuffer,
-                    "root=UUID=x ro rootwait",
-                    false
-                )
-                .contains("live-media=")
+                !cmdline(id, 2, DisplayMode::Framebuffer, "root=UUID=x ro rootwait")
+                    .contains("live-media=")
             );
         }
         Ok(())
@@ -920,7 +889,7 @@ mod tests {
         // Each archive starts on a four-byte boundary.
         assert_eq!(boot.initrd, [1, 1, 1, 1, 1, 0, 0, 0, 2, 2, 2]);
         for display in DisplayMode::ALL {
-            let cmd = cmdline(boot.installer, 2, display, &boot.args, false);
+            let cmd = cmdline(boot.installer, 2, display, &boot.args);
             assert!(!cmd.contains("nomodeset") && cmd.ends_with(" root=live:X \0"));
         }
         entry.initrds.push("/gone".into());

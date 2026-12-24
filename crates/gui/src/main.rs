@@ -4,10 +4,10 @@ mod tests;
 mod view;
 use anyhow::{Context, Result};
 use bluevm_core::{
-    AudioMode, Candidate, ClipboardMode, DEFAULT_CPUS, DisplayMode, Forward, GUEST_SHARE_ROOT,
-    INSTALLERS, InstallerId, Library, MAX_SHARES, Network, NetworkMode, Resolution, Resources,
-    ShareAccess, SharedFolder, Uuid, Vm,
-    control::{self, Action, State},
+    AudioMode, Candidate, ClipboardMode, DEFAULT_CPUS, DisplayMode, Edit, Forward,
+    GUEST_SHARE_ROOT, INSTALLERS, InstallerId, Library, MAX_SHARES, Network, NetworkMode, Protocol,
+    Resolution, Resources, ShareAccess, SharedFolder, Uuid, Vm,
+    control::{self, Action, Applied, State},
     suggest_share_name, validate_shares,
 };
 use iced::{Subscription, Task, Theme, widget::image, window};
@@ -74,6 +74,8 @@ enum Page {
     Create,
     Clone(Option<Uuid>),
     Edit,
+    /// What can change while the VM runs.
+    EditRunning,
     Delete,
     Force,
     Discard,
@@ -113,6 +115,12 @@ impl Default for ShareDraft {
         }
     }
 }
+#[derive(Debug, Clone, Default)]
+struct ForwardDraft {
+    protocol: Protocol,
+    host: String,
+    guest: String,
+}
 #[derive(Debug, Clone)]
 struct Form {
     name: String,
@@ -131,7 +139,7 @@ struct Form {
     /// The current size, because a disk cannot shrink.
     min_disk: u32,
     mode: NetworkMode,
-    forwards: Vec<(String, String)>,
+    forwards: Vec<ForwardDraft>,
     shares: Vec<ShareDraft>,
 }
 impl Form {
@@ -177,8 +185,9 @@ impl Form {
                 .forwards
                 .iter()
                 .enumerate()
-                .map(|(i, (host, guest))| {
-                    Forward::parse(host, guest).with_context(|| format!("TCP forward {}", i + 1))
+                .map(|(i, draft)| {
+                    Forward::parse(draft.protocol, &draft.host, &draft.guest)
+                        .with_context(|| format!("Port forward {}", i + 1))
                 })
                 .collect::<Result<_>>()?,
         };
@@ -276,6 +285,7 @@ enum Msg {
     Network(NetworkMode),
     AddForward,
     RemoveForward(usize),
+    ForwardProtocol(usize, Protocol),
     HostPort(usize, String),
     GuestPort(usize, String),
     AddShare,
@@ -293,6 +303,22 @@ enum Msg {
     Completed(Result<(Uuid, String), String>),
     Host(Option<String>),
     Dismiss,
+}
+
+/// Apply what a running VM can change. The VM may have stopped since the form
+/// was opened.
+async fn change(id: Option<Uuid>, form: Form) -> Result<(Uuid, String)> {
+    let id = id.context("select a VM")?;
+    let edit = Edit::Replace {
+        forwards: form.network()?.forwards,
+        shares: form.shares()?,
+    };
+    let note = match control::edit(&Library::open()?, id, edit).await? {
+        Applied::Stopped => "Settings saved.".into(),
+        Applied::Live => "Settings saved. The running guest uses them now.".into(),
+        Applied::Later(text) => format!("Settings saved. {text}"),
+    };
+    Ok((id, note))
 }
 
 async fn blocking<T: Send + 'static>(
@@ -580,7 +606,7 @@ impl App {
                 if page == Page::Create {
                     self.form = Form::default()
                 }
-                if matches!(page, Page::Edit | Page::Clone(_))
+                if matches!(page, Page::Edit | Page::EditRunning | Page::Clone(_))
                     && let Some(i) = self.selected()
                 {
                     let cloning = matches!(page, Page::Clone(_));
@@ -612,7 +638,11 @@ impl App {
                             i.vm.network
                                 .forwards
                                 .iter()
-                                .map(|f| (f.host.to_string(), f.guest.to_string()))
+                                .map(|f| ForwardDraft {
+                                    protocol: f.protocol,
+                                    host: f.host.to_string(),
+                                    guest: f.guest.to_string(),
+                                })
                                 .collect()
                         },
                         shares: if cloning {
@@ -702,14 +732,19 @@ impl App {
             Msg::RemoveForward(i) if i < self.form.forwards.len() => {
                 self.form.forwards.remove(i);
             }
+            Msg::ForwardProtocol(i, protocol) => {
+                if let Some(rule) = self.form.forwards.get_mut(i) {
+                    rule.protocol = protocol;
+                }
+            }
             Msg::HostPort(i, v) => {
                 if let Some(rule) = self.form.forwards.get_mut(i) {
-                    rule.0 = v;
+                    rule.host = v;
                 }
             }
             Msg::GuestPort(i, v) => {
                 if let Some(rule) = self.form.forwards.get_mut(i) {
-                    rule.1 = v;
+                    rule.guest = v;
                 }
             }
             Msg::AddShare if self.form.shares.len() < MAX_SHARES => {
@@ -801,12 +836,16 @@ impl App {
                         Msg::Submit if page == Page::Create => {
                             "Verifying the installation image and creating the disk…"
                         }
+                        Msg::Submit if page == Page::EditRunning => "Applying the changes…",
                         _ => "Working…",
                     }
                     .into(),
                 );
                 return Task::perform(
                     async move {
+                        if matches!(msg, Msg::Submit) && page == Page::EditRunning {
+                            return change(id, form).await.map_err(|e| format!("{e:#}"));
+                        }
                         if matches!(msg, Msg::Submit) && page != Page::Force {
                             return blocking(move || {
                                 let lib = Library::open()?;

@@ -15,7 +15,7 @@ cargo test --workspace --locked
 
 The GUI and CLI start the `bluevm-runner.exe` beside them. After changing VM code, run `cargo build --workspace --locked` and start the VM again. Running `cargo run -p bluevm-gui` alone can leave an older runner in place. The debug profile optimizes the virtual machine monitor while keeping debug assertions enabled.
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.17.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.18.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
 ## Measuring RAW write performance
 
@@ -115,13 +115,17 @@ $env:BLUEVM_TEST_CUSTOM_ISO = (Resolve-Path .\linuxmint-27-cinnamon-64bit.iso).P
 cargo test --locked -p bluevm-vmm --lib -- --include-ignored --test-threads=1
 ```
 
-`BLUEVM_TEST_CUSTOM_ISO` can be any Linux ISO that is not in the catalog. On a host with enough free RAM for two guests, build once with `--no-run` and run the test binary twice at the same time with different test names. A complete Fedora or Debian matrix takes about two minutes per display mode. Do not compile or run other heavy work at the same time. If every CPU of the host is busy, a guest can stop early in its boot with `IO-APIC + timer doesn't work!`. With v0.16 and v0.17, this happened in three of five starts of Linux Mint each.
+`BLUEVM_TEST_CUSTOM_ISO` can be any Linux ISO that is not in the catalog. On a host with enough free RAM for two guests, build once with `--no-run` and run the test binary twice at the same time with different test names. A complete Fedora or Debian matrix takes about two minutes per display mode. Do not compile or run other heavy work at the same time.
 
 The tests that end in `_suspend` cover suspend and resume. The boot tests suspend each guest as the kernel starts, in the initramfs and after systemd starts, at 1, 2, 4 and 8 vCPUs, and resume it with new host sessions. Their first attempt cannot write its file, so they also check that the guest continues after a failed save. `live_workload_suspend` suspends a Debian live guest 20 times while it writes checksummed files to its disk and to a shared folder, then verifies every file and runs `e2fsck`. It takes about four minutes.
 
 `live_discard` writes, deletes and trims files in a Debian live guest and checks that the disk file shrinks. It takes about a minute.
 
 `live_frames` shows numbered frames at 60 Hz in a Debian live guest and checks that they arrive complete, in order and evenly spaced, with at most 12 of 1,200 missing. It takes about a minute.
+
+`live_edit` starts a Debian live guest without port forwards and shared folders, then adds, changes and removes them while it runs. It checks each step in the guest and on Windows, with TCP connections and files open, and again after a suspend and resume. It takes about a minute.
+
+`live_busy_host` keeps every CPU of the host busy and starts the unverified ISO 20 times with 4 vCPUs. In v0.17, about half of these starts stopped with `IO-APIC + timer doesn't work!`, because the kernel's check of its timer missed ticks. BlueVM now passes `no_timer_check`. The test takes about four minutes.
 
 `live_scaling` checks that Xfce in a Debian live guest takes over a host DPI of 144 and that the user's own choice comes first. It takes about a minute.
 
@@ -150,7 +154,7 @@ With NAT enabled, check DNS, load an HTTPS page, and follow the SSH example abov
 
 With audio enabled on each guest, confirm `lspci -nn | grep 1059`, `lsmod | grep virtio_snd`, `aplay -l` and `wpctl status` select the VirtIO Sound sink automatically. Run `speaker-test -t sine -f 440 -c 2 -l 1` and play video to verify clean stereo playback and A/V sync. Toggle **Mute** / **Unmute** in the toolbar and with **Right Ctrl + M**, close and reopen the console while audio is playing, switch the Windows default playback device mid-stream, and confirm **BlueVM — `<VM name>`** appears in the Windows Volume Mixer. Verify a v0.5 VM starts with audio **Off** and enables cleanly via **Settings** or `bluevm set <vm> --audio on`.
 
-With shared folders attached on each guest (one read-only and one read-write), confirm `lspci -nn | grep 105a` and `findmnt /mnt/shared` show `bluevm` mounted automatically. Verify the read-only folder refuses writes even as `root`, and that files created, edited, renamed, `mmap`-ed and deleted in the read-write folder appear immediately on Windows. Restart the VM and confirm `/mnt/shared` remounts cleanly. Move a configured Windows folder while stopped and confirm `bluevm list` still succeeds while `bluevm start` reports the missing folder.
+With shared folders attached on each guest (one read-only and one read-write), confirm `lspci -nn | grep 105a` and `findmnt /mnt/shared` show `bluevm` mounted automatically. Verify the read-only folder refuses writes even as `root`, and that files created, edited, renamed, `mmap`-ed and deleted in the read-write folder appear immediately on Windows. Restart the VM and confirm `/mnt/shared` remounts cleanly. While an SSH session through a forward and a file copy run, add and remove other forwards and folders in both clients. Confirm that the session and the copy continue and that the changes survive a guest restart. Move a configured Windows folder while stopped and confirm `bluevm list` still succeeds while `bluevm start` reports the missing folder.
 
 With **Virtio GPU** enabled on each guest (Debian Xfce and Ubuntu GNOME Wayland), confirm `lspci -nn | grep 1050` and `lsmod | grep virtio_gpu`. Verify the guest desktop boots cleanly at the initial resolution, then resize the console window, maximize, and toggle fullscreen (**Right Ctrl + F**); confirm the guest desktop resizes dynamically without black bars and the toolbar updates to the live resolution. Toggle **Auto-resize** / **Fixed size** and verify resizing stops while fixed and resumes when re-enabled. Start Debian Xfce, Ubuntu and Fedora KDE with Windows at 100%, 125% and 200%, and confirm that their text matches Windows within the [limits of each desktop](../README.md#display-scaling). In Ubuntu and Fedora KDE, change the scaling in Windows and maximize the console, and confirm that the guest follows and that open windows survive. Move the pointer across window edges and check the hardware cursor shape and hotspot alignment. Confirm idle CPU drops once the desktop is still and frame delivery feels smooth up to 60 fps during animation. Verify a v0.8 VM keeps **Software framebuffer** until switched via **Settings** or `bluevm set <vm> --display gpu`.
 

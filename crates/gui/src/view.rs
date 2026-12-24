@@ -363,7 +363,7 @@ impl App {
         }
         let content = match self.page {
             Page::Clone(_) if self.clone_job.is_some() => self.clone_progress(),
-            Page::Create | Page::Edit | Page::Clone(_) => self.form_view(),
+            Page::Create | Page::Edit | Page::EditRunning | Page::Clone(_) => self.form_view(),
             Page::Delete | Page::Force | Page::Discard => self.confirm(),
             Page::Snapshots | Page::Restore(_) | Page::DeleteSnapshot(_) | Page::Compact => {
                 self.snapshots_view()
@@ -397,7 +397,9 @@ impl App {
         .spacing(10)
         .align_y(Center);
         if item.state == State::Running {
-            head = head.push(tool("Open console", '\u{e8a7}', Msg::Control(Action::Show)));
+            head = head
+                .push(tool("Settings", '\u{e713}', Msg::Navigate(Page::EditRunning)).style(outline))
+                .push(tool("Open console", '\u{e8a7}', Msg::Control(Action::Show)));
         } else if item.state == State::Stopped {
             head = head
                 .push(tool("Settings", '\u{e713}', Msg::Navigate(Page::Edit)).style(outline))
@@ -605,7 +607,7 @@ impl App {
         .spacing(10);
         for (i, rule) in vm.network.forwards.iter().enumerate() {
             net = net.push(value(
-                if i == 0 { "TCP forwards" } else { "" },
+                if i == 0 { "Port forwards" } else { "" },
                 format!(
                     "{}{}",
                     rule,
@@ -645,10 +647,10 @@ impl App {
                             "Folder “{}” was not found at {}. {}",
                             share.name,
                             share.path.display(),
-                            if item.state == State::Suspended {
-                                "Put it back before resuming."
-                            } else {
-                                "Fix or remove it before starting."
+                            match item.state {
+                                State::Suspended => "Put it back before resuming.",
+                                State::Running => "Fix or remove it in Settings.",
+                                _ => "Fix or remove it before starting.",
                             }
                         ))
                         .size(13)
@@ -892,6 +894,7 @@ impl App {
         let f = &self.form;
         let creating = self.page == Page::Create;
         let cloning = matches!(self.page, Page::Clone(_));
+        let running = self.page == Page::EditRunning;
         let back = if matches!(self.page, Page::Clone(Some(_))) {
             Page::Snapshots
         } else {
@@ -1174,7 +1177,8 @@ impl App {
         ]
         .align_y(Center)
         .spacing(12);
-        let mut net = column![
+        let add_forward = || action("Add port forward", Msg::AddForward).style(outline);
+        let adapter = column![
             row![
                 label("Adapter"),
                 pick_list(
@@ -1186,7 +1190,7 @@ impl App {
                 .text_size(15)
                 .padding(8),
                 space().width(Fill),
-                (!cloning).then(|| action("Add TCP forward", Msg::AddForward).style(outline))
+                (!cloning).then(add_forward)
             ]
             .spacing(12)
             .align_y(Center),
@@ -1198,9 +1202,26 @@ impl App {
             })
         ]
         .spacing(10);
+        let mut net = if running {
+            let about = match f.mode {
+                NetworkMode::Nat => {
+                    "Programs on this PC reach the guest at 127.0.0.1. Open TCP connections continue without their forward."
+                }
+                NetworkMode::Off => "This VM has no network adapter, so forwards have no effect.",
+            };
+            column![
+                row![container(hint(about)).width(Fill), add_forward()]
+                    .spacing(12)
+                    .align_y(Center)
+            ]
+            .spacing(10)
+        } else {
+            adapter
+        };
         if !f.forwards.is_empty() {
             net = net.push(
                 row![
+                    container(label("Protocol")).width(90),
                     container(label("Host port · 127.0.0.1")).width(Fill),
                     container(label("Guest port")).width(Fill),
                     space().width(90)
@@ -1208,14 +1229,20 @@ impl App {
                 .spacing(10),
             )
         }
-        for (i, (host, guest)) in f.forwards.iter().enumerate() {
+        for (i, draft) in f.forwards.iter().enumerate() {
             net = net.push(
                 row![
-                    text_input("2222", host)
+                    pick_list(Protocol::ALL, Some(draft.protocol), move |p| {
+                        Msg::ForwardProtocol(i, p)
+                    })
+                    .width(90)
+                    .text_size(15)
+                    .padding(8),
+                    text_input("2222", &draft.host)
                         .on_input(move |v| Msg::HostPort(i, v))
                         .size(15)
                         .padding(8),
-                    text_input("22", guest)
+                    text_input("22", &draft.guest)
                         .on_input(move |v| Msg::GuestPort(i, v))
                         .size(15)
                         .padding(8),
@@ -1309,15 +1336,23 @@ impl App {
             valid = false;
             shared = shared.push(text(format!("{e:#}")).style(text::danger).size(13));
         }
-        let body = column![
-            section('\u{e946}', "General", general),
-            section('\u{e950}', "Hardware", hardware),
-            section('\u{e7f4}', "Display", display),
-            section('\u{e767}', "Audio", audio),
-            section('\u{e77f}', "Clipboard", clipboard),
-            section('\u{e774}', "Network", net),
-            (!cloning).then(|| section('\u{e8b7}', "Shared folders", shared)),
-        ]
+        let body = if running {
+            column![
+                hint("These settings change while the VM runs. Shut it down to change the others."),
+                section('\u{e774}', "Port forwards", net),
+                section('\u{e8b7}', "Shared folders", shared),
+            ]
+        } else {
+            column![
+                section('\u{e946}', "General", general),
+                section('\u{e950}', "Hardware", hardware),
+                section('\u{e7f4}', "Display", display),
+                section('\u{e767}', "Audio", audio),
+                section('\u{e77f}', "Clipboard", clipboard),
+                section('\u{e774}', "Network", net),
+                (!cloning).then(|| section('\u{e8b7}', "Shared folders", shared)),
+            ]
+        }
         .spacing(12);
         let save = button(
             text(if creating {

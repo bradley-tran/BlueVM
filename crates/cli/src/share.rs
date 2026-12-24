@@ -1,5 +1,6 @@
-use anyhow::{Result, ensure};
-use bluevm_core::{Library, SharedFolder};
+use crate::report;
+use anyhow::{Context, Result, ensure};
+use bluevm_core::{Edit, Library, SharedFolder, control};
 use clap::Subcommand;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -8,7 +9,7 @@ use std::path::PathBuf;
 pub(super) enum Command {
     /// List shared folders for a VM. Also works while running.
     List { vm: String },
-    /// Share a Windows directory with a stopped VM (read-only by default).
+    /// Share a Windows directory with a VM (read-only by default). Also works while running.
     Add {
         vm: String,
         name: String,
@@ -17,7 +18,7 @@ pub(super) enum Command {
         #[arg(long = "read-write", alias = "rw")]
         read_write: bool,
     },
-    /// Change a shared folder's access mode or host path while stopped.
+    /// Change a shared folder's access mode or host path. Also works while running.
     Set {
         vm: String,
         name: String,
@@ -31,7 +32,8 @@ pub(super) enum Command {
         #[arg(long = "read-write", alias = "rw", conflicts_with = "read_only")]
         read_write: bool,
     },
-    /// Stop sharing a folder with a stopped VM. Host files are never deleted.
+    /// Stop sharing a folder. While the VM runs, its programs lose their open files there.
+    /// Host files are never deleted.
     Remove { vm: String, name: String },
 }
 
@@ -44,25 +46,24 @@ fn entry(share: &SharedFolder) -> Value {
     })
 }
 
-pub(super) fn execute(lib: &Library, command: Command, json: bool) -> Result<()> {
+pub(super) async fn execute(lib: &Library, command: Command, json: bool) -> Result<()> {
     let vm = lib.find(match &command {
         Command::List { vm }
         | Command::Add { vm, .. }
         | Command::Set { vm, .. }
         | Command::Remove { vm, .. } => vm,
     })?;
-    let result = match command {
+    let (name, word, edit) = match command {
         Command::List { .. } => {
-            if !json {
-                if vm.shares.is_empty() {
-                    println!("No shared folders for {}.", vm.name);
-                } else {
-                    for share in &vm.shares {
-                        println!("{share}");
-                    }
-                }
+            if json {
+                println!("{}", json!(vm.shares.iter().map(entry).collect::<Vec<_>>()));
+            } else if vm.shares.is_empty() {
+                println!("No shared folders for {}.", vm.name);
             }
-            json!(vm.shares.iter().map(entry).collect::<Vec<_>>())
+            for share in vm.shares.iter().filter(|_| !json) {
+                println!("{share}");
+            }
+            return Ok(());
         }
         Command::Add {
             name,
@@ -70,23 +71,12 @@ pub(super) fn execute(lib: &Library, command: Command, json: bool) -> Result<()>
             read_write,
             ..
         } => {
-            let updated = lib.add_share(
-                vm.id,
-                SharedFolder {
-                    name: name.clone(),
-                    path,
-                    read_only: !read_write,
-                },
-            )?;
-            let added = updated
-                .shares
-                .iter()
-                .find(|s| s.name.to_lowercase() == name.to_lowercase())
-                .unwrap();
-            if !json {
-                println!("Added share  {added}");
-            }
-            entry(added)
+            let share = SharedFolder {
+                name: name.clone(),
+                path,
+                read_only: !read_write,
+            };
+            (name, "Added", Edit::AddShare(share))
         }
         Command::Set {
             name,
@@ -95,36 +85,39 @@ pub(super) fn execute(lib: &Library, command: Command, json: bool) -> Result<()>
             read_write,
             ..
         } => {
-            let mode = if read_only {
-                Some(true)
-            } else if read_write {
-                Some(false)
-            } else {
-                None
-            };
             ensure!(
-                path.is_some() || mode.is_some(),
+                path.is_some() || read_only || read_write,
                 "specify --path, --read-only or --read-write"
             );
-            let updated = lib.update_share(vm.id, &name, path, mode)?;
-            let changed = updated
-                .shares
-                .iter()
-                .find(|s| s.name.to_lowercase() == name.to_lowercase())
-                .unwrap();
-            if !json {
-                println!("Updated share  {changed}");
-            }
-            entry(changed)
+            let edit = Edit::UpdateShare {
+                name: name.clone(),
+                path,
+                read_only: (read_only || read_write).then_some(read_only),
+            };
+            (name, "Updated", edit)
         }
-        Command::Remove { name, .. } => {
-            lib.remove_share(vm.id, &name)?;
-            if !json {
-                println!("Removed share  {name}");
-            }
-            json!({"removed": name})
-        }
+        Command::Remove { name, .. } => (name.clone(), "Removed", Edit::RemoveShare(name)),
     };
+    let removed = matches!(edit, Edit::RemoveShare(_));
+    let applied = control::edit(lib, vm.id, edit).await?;
+    let mut result = if removed {
+        if !json {
+            println!("{word} share  {name}");
+        }
+        json!({"removed": name})
+    } else {
+        // The path is complete now.
+        let vm = lib.get(vm.id)?;
+        let mut shares = vm.shares.iter();
+        let share = shares
+            .find(|s| s.name.to_lowercase() == name.to_lowercase())
+            .context("the shared folder was removed again")?;
+        if !json {
+            println!("{word} share  {share}");
+        }
+        entry(share)
+    };
+    result["active"] = json!(report(&applied, json));
     if json {
         println!("{result}");
     }

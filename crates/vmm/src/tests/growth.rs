@@ -73,16 +73,14 @@ fn check(lib: &Library, id: Uuid, dir: &Path, args: &str, reclaim: bool) -> Resu
         std::fs::write(file("reclaim"), [])?;
     }
     if vm.shares.iter().any(|share| share.name == "work") {
-        lib.remove_share(id, "work")?;
+        lib.apply(id, Edit::RemoveShare("work".into()))?;
     }
-    lib.add_share(
-        id,
-        SharedFolder {
-            name: "work".into(),
-            path: work.path().into(),
-            read_only: false,
-        },
-    )?;
+    let share = SharedFolder {
+        name: "work".into(),
+        path: work.path().into(),
+        read_only: false,
+    };
+    lib.apply(id, Edit::AddShare(share))?;
     ARGS.set(format!("{} {args}", unit_args()));
     let result = drive_vm(
         lib,

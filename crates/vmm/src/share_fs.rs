@@ -16,9 +16,9 @@ use lxutil::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 
@@ -28,16 +28,24 @@ const ENTRY_TIMEOUT: Duration = Duration::from_secs(0);
 const SYNTHETIC_ROOT_FH: u64 = u64::MAX;
 const INO_NAMESPACE_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
 
-struct ShareVolume {
-    name: String,
-    id: u32,
-    read_only: bool,
+/// What the guest gets for a file or directory of a folder that is no longer
+/// shared.
+fn stale() -> lx::Error {
+    const ESTALE: i32 = 116;
+    lx::Error::from_lx(ESTALE)
+}
+
+/// An open shared folder.
+pub(crate) struct ShareVolume {
+    share: SharedFolder,
+    /// Its place in the root directory. Nodes and open files refer to it.
+    slot: usize,
     stable_ids: bool,
     volume: LxVolume,
 }
 
 impl ShareVolume {
-    fn new(id: u32, share: &SharedFolder) -> Result<Self> {
+    pub(crate) fn open(share: &SharedFolder) -> Result<Self> {
         let mut opts = LxVolumeOptions::new();
         opts.default_uid(1000).default_gid(1000);
         if share.read_only {
@@ -52,31 +60,30 @@ impl ShareVolume {
         })?;
         let stable_ids = volume.supports_stable_file_id();
         Ok(Self {
-            name: share.name.clone(),
-            id,
-            read_only: share.read_only,
+            share: share.clone(),
+            slot: 0,
             stable_ids,
             volume,
         })
     }
 
     fn map_ino(&self, raw: u64) -> u64 {
-        raw ^ u64::from(self.id).wrapping_mul(INO_NAMESPACE_MULTIPLIER)
+        raw ^ (self.slot as u64 + 1).wrapping_mul(INO_NAMESPACE_MULTIPLIER)
     }
 
     fn dedup_key(&self, raw_ino: u64, rel_path: &Path) -> DedupKey {
         if self.stable_ids {
-            DedupKey::Ino(self.id, raw_ino)
+            DedupKey::Ino(self.slot, raw_ino)
         } else {
-            DedupKey::Path(self.id, rel_path.to_path_buf())
+            DedupKey::Path(self.slot, rel_path.to_path_buf())
         }
     }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum DedupKey {
-    Ino(u32, u64),
-    Path(u32, PathBuf),
+    Ino(usize, u64),
+    Path(usize, PathBuf),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -194,6 +201,10 @@ impl From<SavedSession> for SessionInfoState {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SavedShares {
     shares: Vec<SharedFolder>,
+    /// Where each folder is in the root directory. Before v0.18 they were
+    /// always in order.
+    #[serde(default)]
+    slots: Vec<usize>,
     session: Option<SavedSession>,
     /// Node, inode, and whether a lookup still finds it by its key.
     inodes: Vec<(u64, Inode, bool)>,
@@ -270,9 +281,17 @@ impl FsState {
         Ok(fh)
     }
 
+    /// Drop everything that belongs to a folder, which closes its files.
+    fn remove_volume(&mut self, slot: usize) {
+        self.files.retain(|_, open| open.vol_idx != slot);
+        self.inodes.retain(|_, inode| inode.vol_idx != slot);
+        self.dedup.retain(|key, _| match key {
+            DedupKey::Ino(s, _) | DedupKey::Path(s, _) => *s != slot,
+        });
+    }
+
     fn insert_or_lookup(
         &mut self,
-        vol_idx: usize,
         vol: &ShareVolume,
         rel_path: PathBuf,
         raw_ino: u64,
@@ -297,7 +316,7 @@ impl FsState {
         self.inodes.insert(
             node_id,
             Inode {
-                vol_idx,
+                vol_idx: vol.slot,
                 rel_path,
                 raw_ino,
                 guest_ino,
@@ -309,9 +328,8 @@ impl FsState {
         Ok((node_id, guest_ino))
     }
 
-    fn evict_path_key(&mut self, vol_id: u32, path: &Path) {
-        self.dedup
-            .remove(&DedupKey::Path(vol_id, path.to_path_buf()));
+    fn evict_path_key(&mut self, slot: usize, path: &Path) {
+        self.dedup.remove(&DedupKey::Path(slot, path.to_path_buf()));
     }
 
     fn update_renamed_paths(&mut self, vol_idx: usize, old_path: &Path, new_path: &Path) {
@@ -331,22 +349,55 @@ impl FsState {
 /// Clones share their state, so the worker can save what its session uses.
 #[derive(Clone)]
 pub(crate) struct AggregateFs {
-    shares: Arc<[SharedFolder]>,
-    volumes: Arc<[ShareVolume]>,
+    /// By slot. Never locked before the state.
+    volumes: Arc<RwLock<BTreeMap<usize, Arc<ShareVolume>>>>,
     state: Arc<Mutex<FsState>>,
 }
 
 impl AggregateFs {
     pub(crate) fn new(shares: &[SharedFolder]) -> Result<Self> {
-        let mut volumes = Vec::with_capacity(shares.len());
-        for (i, share) in shares.iter().enumerate() {
-            volumes.push(ShareVolume::new(u32::try_from(i + 1)?, share)?);
-        }
-        Ok(Self {
-            shares: shares.into(),
-            volumes: volumes.into(),
+        let volumes = shares.iter().map(ShareVolume::open);
+        let volumes = volumes.collect::<Result<Vec<_>>>()?;
+        let fs = Self {
+            volumes: Default::default(),
             state: Arc::new(Mutex::new(FsState::new())),
-        })
+        };
+        fs.update(shares, volumes);
+        Ok(fs)
+    }
+
+    /// Switch to other folders between two requests. `opened` contains those
+    /// that are not here yet, or only with other access.
+    pub(crate) fn update(&self, shares: &[SharedFolder], opened: Vec<ShareVolume>) {
+        let mut state = self.state.lock().unwrap();
+        let mut volumes = self.volumes.write().unwrap();
+        let same = |a: &SharedFolder, b: &SharedFolder| (&a.name, &a.path) == (&b.name, &b.path);
+        volumes.retain(|&slot, vol| {
+            let keep = shares.iter().any(|share| same(share, &vol.share));
+            if !keep {
+                state.remove_volume(slot);
+            }
+            keep
+        });
+        for mut vol in opened {
+            let known = volumes.values().find(|v| same(&v.share, &vol.share));
+            if let Some(slot) = known.map(|v| v.slot) {
+                vol.slot = slot;
+                // Files that are already open must not stay writable.
+                let files = state.files.values_mut();
+                for file in files.filter(|f| f.vol_idx == vol.slot) {
+                    file.read_only |= vol.share.read_only;
+                }
+            } else if let Some((last, _)) = volumes.last_key_value() {
+                vol.slot = last + 1;
+            }
+            volumes.insert(vol.slot, Arc::new(vol));
+        }
+    }
+
+    fn volume(&self, slot: usize) -> lx::Result<Arc<ShareVolume>> {
+        let volumes = self.volumes.read().unwrap();
+        volumes.get(&slot).cloned().ok_or_else(stale)
     }
 
     pub(crate) fn save(&self, session: SessionState) -> Result<SavedShares> {
@@ -355,27 +406,31 @@ impl AggregateFs {
             .inodes
             .iter()
             .map(|(&id, inode)| {
-                let key = self.volumes[inode.vol_idx].dedup_key(inode.raw_ino, &inode.rel_path);
-                (id, inode.clone(), state.dedup.get(&key) == Some(&id))
+                let vol = self.volume(inode.vol_idx)?;
+                let key = vol.dedup_key(inode.raw_ino, &inode.rel_path);
+                Ok((id, inode.clone(), state.dedup.get(&key) == Some(&id)))
             })
-            .collect();
+            .collect::<lx::Result<_>>()?;
         inodes.sort_unstable_by_key(|(id, ..)| *id);
         let mut files: Vec<_> = state
             .files
             .iter()
-            .map(|(&fh, open)| SavedFile {
-                fh,
-                node_id: open.node_id,
-                flags: open.flags,
-                identity: open
-                    .file
-                    .as_ref()
-                    .and_then(|f| Identity::of(f, self.volumes[open.vol_idx].stable_ids).ok()),
+            .map(|(&fh, open)| {
+                let vol = self.volume(open.vol_idx)?;
+                let identity = |file| Identity::of(file, vol.stable_ids).ok();
+                Ok(SavedFile {
+                    fh,
+                    node_id: open.node_id,
+                    flags: open.flags,
+                    identity: open.file.as_ref().and_then(identity),
+                })
             })
-            .collect();
+            .collect::<lx::Result<_>>()?;
         files.sort_unstable_by_key(|f| f.fh);
+        let volumes = self.volumes.read().unwrap();
         Ok(SavedShares {
-            shares: self.shares.to_vec(),
+            shares: volumes.values().map(|vol| vol.share.clone()).collect(),
+            slots: volumes.keys().copied().collect(),
             session: match session {
                 SessionState::Uninitialized => None,
                 SessionState::Initialized(info) => Some(info.into()),
@@ -388,16 +443,32 @@ impl AggregateFs {
     }
 
     pub(crate) fn restore(&self, saved: SavedShares) -> Result<SessionState> {
-        ensure!(
-            *saved.shares == *self.shares,
-            "the shared folders have changed"
-        );
         let mut state = self.state.lock().unwrap();
         state.clear();
+        {
+            let mut volumes = self.volumes.write().unwrap();
+            let slots = match saved.slots.is_empty() {
+                true => (0..saved.shares.len()).collect(),
+                false => saved.slots,
+            };
+            // Changes to a running VM can give both lists another order.
+            let known = |share: &SharedFolder| volumes.values().any(|vol| vol.share == *share);
+            ensure!(
+                saved.shares.len() == volumes.len()
+                    && saved.shares.len() == slots.len()
+                    && saved.shares.iter().all(known),
+                "the shared folders have changed"
+            );
+            volumes.clear();
+            for (share, slot) in saved.shares.iter().zip(slots) {
+                let mut vol = ShareVolume::open(share)?;
+                vol.slot = slot;
+                volumes.insert(slot, Arc::new(vol));
+            }
+        }
         for (id, inode, known) in saved.inodes {
             let vol = self
-                .volumes
-                .get(inode.vol_idx)
+                .volume(inode.vol_idx)
                 .context("saved shared folder mismatch")?;
             if known {
                 state
@@ -412,7 +483,7 @@ impl AggregateFs {
                 tracing::warn!(fh = saved.fh, "dropping a shared file without a node");
                 continue;
             };
-            let vol = &self.volumes[inode.vol_idx];
+            let vol = self.volume(inode.vol_idx)?;
             // Never let the guest continue in a file that took this one's place.
             let file = saved.identity.and_then(|identity| {
                 let file = vol.volume.open(&inode.rel_path, saved.flags, None).ok()?;
@@ -420,7 +491,7 @@ impl AggregateFs {
             });
             if file.is_none() {
                 tracing::warn!(
-                    share = vol.name,
+                    share = vol.share.name,
                     path = %inode.rel_path.display(),
                     "a file that the guest had open is gone or was replaced"
                 );
@@ -429,7 +500,7 @@ impl AggregateFs {
                 vol_idx: inode.vol_idx,
                 node_id: saved.node_id,
                 guest_ino: inode.guest_ino,
-                read_only: vol.read_only,
+                read_only: vol.share.read_only,
                 flags: saved.flags,
                 file,
             };
@@ -441,6 +512,10 @@ impl AggregateFs {
             None => SessionState::Uninitialized,
             Some(info) => SessionState::Initialized(info.into()),
         })
+    }
+
+    fn root_links(&self) -> u32 {
+        self.volumes.read().unwrap().len() as u32 + 2
     }
 
     fn synthetic_root_attr(&self) -> fuse_attr {
@@ -455,7 +530,7 @@ impl AggregateFs {
             mtimensec: 0,
             ctimensec: 0,
             mode: lx::S_IFDIR | 0o555,
-            nlink: (self.volumes.len() as u32).saturating_add(2),
+            nlink: self.root_links(),
             uid: 0,
             gid: 0,
             rdev: 0,
@@ -480,7 +555,7 @@ impl AggregateFs {
             mask: mask.into_bits() & returned,
             blksize: 512,
             attributes: 0,
-            nlink: (self.volumes.len() as u32).saturating_add(2),
+            nlink: self.root_links(),
             uid: 0,
             gid: 0,
             mode: (lx::S_IFDIR | 0o555) as u16,
@@ -503,16 +578,16 @@ impl AggregateFs {
 
     fn get_inode(&self, node_id: u64) -> lx::Result<(usize, PathBuf, u64)> {
         let state = self.state.lock().unwrap();
-        let inode = state.inodes.get(&node_id).ok_or(lx::Error::EINVAL)?;
+        let inode = state.inodes.get(&node_id).ok_or_else(stale)?;
         Ok((inode.vol_idx, inode.rel_path.clone(), inode.guest_ino))
     }
 
-    fn check_writable(&self, vol_idx: usize) -> lx::Result<()> {
-        if self.volumes[vol_idx].read_only {
-            Err(lx::Error::EROFS)
-        } else {
-            Ok(())
+    fn writable(&self, slot: usize) -> lx::Result<Arc<ShareVolume>> {
+        let vol = self.volume(slot)?;
+        if vol.share.read_only {
+            return Err(lx::Error::EROFS);
         }
+        Ok(vol)
     }
 
     fn child_rel_path(parent: &Path, name: &LxStr) -> lx::Result<PathBuf> {
@@ -524,18 +599,15 @@ impl AggregateFs {
 
     fn entry_for_stat(
         &self,
-        vol_idx: usize,
+        vol: &ShareVolume,
         rel_path: PathBuf,
         stat: &lx::Stat,
     ) -> lx::Result<fuse_entry_out> {
-        let vol = &self.volumes[vol_idx];
-        let (node_id, guest_ino) = self.state.lock().unwrap().insert_or_lookup(
-            vol_idx,
-            vol,
-            rel_path,
-            stat.inode_nr,
-            stat.mode,
-        )?;
+        let (node_id, guest_ino) =
+            self.state
+                .lock()
+                .unwrap()
+                .insert_or_lookup(vol, rel_path, stat.inode_nr, stat.mode)?;
         Ok(fuse_entry_out::new(
             node_id,
             ENTRY_TIMEOUT,
@@ -544,45 +616,34 @@ impl AggregateFs {
         ))
     }
 
-    fn lookup_share_root(&self, vol_idx: usize) -> lx::Result<fuse_entry_out> {
-        let vol = &self.volumes[vol_idx];
+    fn lookup_share_root(&self, vol: &ShareVolume) -> lx::Result<fuse_entry_out> {
         let stat = vol.volume.lstat(Path::new(""))?;
-        self.entry_for_stat(vol_idx, PathBuf::new(), &stat)
-    }
-
-    fn lookup_in_dir(
-        &self,
-        vol_idx: usize,
-        parent_path: &Path,
-        name: &LxStr,
-    ) -> lx::Result<fuse_entry_out> {
-        let child_path = Self::child_rel_path(parent_path, name)?;
-        let stat = self.volumes[vol_idx].volume.lstat(&child_path)?;
-        self.entry_for_stat(vol_idx, child_path, &stat)
+        self.entry_for_stat(vol, PathBuf::new(), &stat)
     }
 
     fn read_synthetic_root_dir(&self, offset: u64, size: u32, plus: bool) -> lx::Result<Vec<u8>> {
         let mut buffer = Vec::with_capacity(size as usize);
+        let volumes = self.volumes.read().unwrap().clone();
         let mut index = offset;
-        let mut count = 0u32;
-        while let Some(next) = index.checked_add(1) {
+        loop {
+            let mut next = index.saturating_add(1);
             let fit = match index {
                 0 => emit_dot(&mut buffer, ".", FUSE_ROOT_ID, next, plus),
                 1 => emit_dot(&mut buffer, "..", FUSE_ROOT_ID, next, plus),
                 n => {
-                    let Some(vol_idx) = usize::try_from(n - 2)
-                        .ok()
-                        .filter(|&i| i < self.volumes.len())
-                    else {
+                    // Slots can be empty. A listing continues after the last
+                    // folder that it returned, whatever changes meanwhile.
+                    let mut rest = volumes.range((n - 2) as usize..);
+                    let Some((&slot, vol)) = rest.next() else {
                         break;
                     };
-                    let vol = &self.volumes[vol_idx];
-                    let name = LxStr::new(&vol.name);
+                    next = slot as u64 + 3;
+                    let name = LxStr::new(&vol.share.name);
                     if plus {
                         if !buffer.check_dir_entry_plus(name) {
                             false
                         } else {
-                            match self.lookup_share_root(vol_idx) {
+                            match self.lookup_share_root(vol) {
                                 Ok(entry) => buffer.dir_entry_plus(name, next, entry),
                                 Err(err)
                                     if err == lx::Error::ENOENT || err == lx::Error::EACCES =>
@@ -617,13 +678,12 @@ impl AggregateFs {
                 }
             };
             if !fit {
+                if buffer.is_empty() {
+                    return Err(lx::Error::EINVAL);
+                }
                 break;
             }
-            count += 1;
             index = next;
-        }
-        if count == 0 && index < (self.volumes.len() as u64).saturating_add(2) {
-            return Err(lx::Error::EINVAL);
         }
         Ok(buffer)
     }
@@ -631,7 +691,7 @@ impl AggregateFs {
     fn read_real_dir(&self, fh: u64, offset: u64, size: u32, plus: bool) -> lx::Result<Vec<u8>> {
         let (vol_idx, parent_path, self_guest_ino) = {
             let state = self.state.lock().unwrap();
-            let open = state.files.get(&fh).ok_or(lx::Error::EBADF)?;
+            let open = state.files.get(&fh).ok_or_else(stale)?;
             let parent_path = state
                 .inodes
                 .values()
@@ -640,7 +700,7 @@ impl AggregateFs {
                 .ok_or(lx::Error::ENOENT)?;
             (open.vol_idx, parent_path, open.guest_ino)
         };
-        let vol = &self.volumes[vol_idx];
+        let vol = self.volume(vol_idx)?;
         let mut buffer = Vec::with_capacity(size as usize);
         let mut entry_count = 0u32;
         let mut state = self.state.lock().unwrap();
@@ -651,7 +711,7 @@ impl AggregateFs {
             next_node,
             ..
         } = &mut *state;
-        let open = files.get_mut(&fh).ok_or(lx::Error::EBADF)?;
+        let open = files.get_mut(&fh).ok_or_else(stale)?;
         let file = open.file.as_mut().ok_or(lx::Error::EIO)?;
         let result = file.read_dir(offset as lx::off_t, |entry| {
             entry_count += 1;
@@ -761,15 +821,14 @@ impl AggregateFs {
             return Err(lx::Error::EROFS);
         }
         let (vol_idx, parent_path, _) = self.get_inode(request.node_id())?;
-        self.check_writable(vol_idx)?;
+        let vol = self.writable(vol_idx)?;
         let child_path = Self::child_rel_path(&parent_path, name)?;
-        let vol = &self.volumes[vol_idx];
         vol.volume.unlink(&child_path, flags)?;
         if !vol.stable_ids {
             self.state
                 .lock()
                 .unwrap()
-                .evict_path_key(vol.id, &child_path);
+                .evict_path_key(vol.slot, &child_path);
         }
         Ok(())
     }
@@ -790,15 +849,19 @@ impl Fuse for AggregateFs {
 
     fn lookup(&self, request: &Request, name: &LxStr) -> lx::Result<fuse_entry_out> {
         if request.node_id() == FUSE_ROOT_ID {
-            let vol_idx = self
-                .volumes
-                .iter()
-                .position(|v| v.name.as_bytes() == name.as_bytes())
-                .ok_or(lx::Error::ENOENT)?;
-            return self.lookup_share_root(vol_idx);
+            let vol = {
+                let volumes = self.volumes.read().unwrap();
+                let mut volumes = volumes.values();
+                let vol = volumes.find(|v| v.share.name.as_bytes() == name.as_bytes());
+                vol.cloned().ok_or(lx::Error::ENOENT)?
+            };
+            return self.lookup_share_root(&vol);
         }
         let (vol_idx, parent_path, _) = self.get_inode(request.node_id())?;
-        self.lookup_in_dir(vol_idx, &parent_path, name)
+        let vol = self.volume(vol_idx)?;
+        let child_path = Self::child_rel_path(&parent_path, name)?;
+        let stat = vol.volume.lstat(&child_path)?;
+        self.entry_for_stat(&vol, child_path, &stat)
     }
 
     fn forget(&self, node_id: u64, lookup_count: u64) {
@@ -806,19 +869,18 @@ impl Fuse for AggregateFs {
             return;
         }
         let mut state = self.state.lock().unwrap();
-        let remove_key = if let Some(inode) = state.inodes.get_mut(&node_id) {
-            inode.lookup_count = inode.lookup_count.saturating_sub(lookup_count);
-            if inode.lookup_count == 0 {
-                let vol = &self.volumes[inode.vol_idx];
-                Some(vol.dedup_key(inode.raw_ino, &inode.rel_path))
-            } else {
-                None
-            }
-        } else {
-            None
+        // The guest also forgets the nodes of folders that are gone.
+        let Some(inode) = state.inodes.get_mut(&node_id) else {
+            return;
         };
-        if let Some(key) = remove_key {
-            state.inodes.remove(&node_id);
+        inode.lookup_count = inode.lookup_count.saturating_sub(lookup_count);
+        if inode.lookup_count > 0 {
+            return;
+        }
+        if let Some(inode) = state.inodes.remove(&node_id)
+            && let Ok(vol) = self.volume(inode.vol_idx)
+        {
+            let key = vol.dedup_key(inode.raw_ino, &inode.rel_path);
             if state.dedup.get(&key) == Some(&node_id) {
                 state.dedup.remove(&key);
             }
@@ -831,14 +893,14 @@ impl Fuse for AggregateFs {
             && !(node_id == FUSE_ROOT_ID && fh == SYNTHETIC_ROOT_FH)
         {
             let state = self.state.lock().unwrap();
-            let open = state.files.get(&fh).ok_or(lx::Error::EBADF)?;
+            let open = state.files.get(&fh).ok_or_else(stale)?;
             let stat: lx::Stat = open.file()?.fstat()?.into();
             stat_to_fuse_attr(&stat, open.guest_ino)
         } else if node_id == FUSE_ROOT_ID {
             self.synthetic_root_attr()
         } else {
             let (vol_idx, rel_path, guest_ino) = self.get_inode(node_id)?;
-            let stat = self.volumes[vol_idx].volume.lstat(&rel_path)?;
+            let stat = self.volume(vol_idx)?.volume.lstat(&rel_path)?;
             stat_to_fuse_attr(&stat, guest_ino)
         };
         Ok(fuse_attr_out::new(ATTRIBUTE_TIMEOUT, attr))
@@ -857,13 +919,13 @@ impl Fuse for AggregateFs {
             && !(node_id == FUSE_ROOT_ID && fh == SYNTHETIC_ROOT_FH)
         {
             let state = self.state.lock().unwrap();
-            let open = state.files.get(&fh).ok_or(lx::Error::EBADF)?;
+            let open = state.files.get(&fh).ok_or_else(stale)?;
             statx_to_fuse_statx(&open.file()?.fstat()?, open.guest_ino)
         } else if node_id == FUSE_ROOT_ID {
             self.synthetic_root_statx(mask)
         } else {
             let (vol_idx, rel_path, guest_ino) = self.get_inode(node_id)?;
-            statx_to_fuse_statx(&self.volumes[vol_idx].volume.statx(&rel_path)?, guest_ino)
+            statx_to_fuse_statx(&self.volume(vol_idx)?.volume.statx(&rel_path)?, guest_ino)
         };
         Ok(fuse_statx_out::new(ATTRIBUTE_TIMEOUT, flags, statx))
     }
@@ -877,7 +939,7 @@ impl Fuse for AggregateFs {
         let attrs = setattr_to_lx(arg, request.uid());
         let attr = if arg.valid & FATTR_FH != 0 {
             let state = self.state.lock().unwrap();
-            let open = state.files.get(&arg.fh).ok_or(lx::Error::EBADF)?;
+            let open = state.files.get(&arg.fh).ok_or_else(stale)?;
             if mutating && open.read_only {
                 return Err(lx::Error::EROFS);
             }
@@ -886,12 +948,12 @@ impl Fuse for AggregateFs {
             stat_to_fuse_attr(&stat, open.guest_ino)
         } else {
             let (vol_idx, rel_path, guest_ino) = self.get_inode(node_id)?;
-            if mutating {
-                self.check_writable(vol_idx)?;
-            }
-            let stat = self.volumes[vol_idx]
-                .volume
-                .set_attr_stat(&rel_path, attrs)?;
+            let vol = if mutating {
+                self.writable(vol_idx)?
+            } else {
+                self.volume(vol_idx)?
+            };
+            let stat = vol.volume.set_attr_stat(&rel_path, attrs)?;
             stat_to_fuse_attr(&stat, guest_ino)
         };
         Ok(fuse_attr_out::new(ATTRIBUTE_TIMEOUT, attr))
@@ -903,8 +965,8 @@ impl Fuse for AggregateFs {
             return Err(lx::Error::EISDIR);
         }
         let (vol_idx, rel_path, guest_ino) = self.get_inode(request.node_id())?;
-        let vol = &self.volumes[vol_idx];
-        if vol.read_only
+        let vol = self.volume(vol_idx)?;
+        if vol.share.read_only
             && (matches!(opts & lx::O_ACCESS_MASK, lx::O_WRONLY | lx::O_RDWR)
                 || opts & lx::O_TRUNC != 0)
         {
@@ -917,7 +979,7 @@ impl Fuse for AggregateFs {
             vol_idx,
             node_id: request.node_id(),
             guest_ino,
-            read_only: vol.read_only,
+            read_only: vol.share.read_only,
             flags: reopen_flags(opts),
             file: Some(file),
         })?;
@@ -935,15 +997,14 @@ impl Fuse for AggregateFs {
             return Err(lx::Error::EROFS);
         }
         let (vol_idx, parent_path, _) = self.get_inode(request.node_id())?;
-        self.check_writable(vol_idx)?;
+        let vol = self.writable(vol_idx)?;
         let child_path = Self::child_rel_path(&parent_path, name)?;
-        let vol = &self.volumes[vol_idx];
         let create_opts = LxCreateOptions::new(arg.mode, request.uid(), request.gid());
         let file = vol.volume.open(&child_path, opts, Some(create_opts))?;
         let stat: lx::Stat = file.fstat()?.into();
         let mut state = self.state.lock().unwrap();
         let (node_id, guest_ino) =
-            state.insert_or_lookup(vol_idx, vol, child_path, stat.inode_nr, stat.mode)?;
+            state.insert_or_lookup(&vol, child_path, stat.inode_nr, stat.mode)?;
         let fh = state.alloc_fh(OpenFile {
             vol_idx,
             node_id,
@@ -973,15 +1034,15 @@ impl Fuse for AggregateFs {
             return Err(lx::Error::EROFS);
         }
         let (vol_idx, parent_path, _) = self.get_inode(request.node_id())?;
-        self.check_writable(vol_idx)?;
+        let vol = self.writable(vol_idx)?;
         let child_path = Self::child_rel_path(&parent_path, name)?;
         let opts = LxCreateOptions::new(
             lx::S_IFDIR | (arg.mode & 0o7777),
             request.uid(),
             request.gid(),
         );
-        let stat = self.volumes[vol_idx].volume.mkdir_stat(&child_path, opts)?;
-        self.entry_for_stat(vol_idx, child_path, &stat)
+        let stat = vol.volume.mkdir_stat(&child_path, opts)?;
+        self.entry_for_stat(&vol, child_path, &stat)
     }
 
     fn mknod(
@@ -994,13 +1055,13 @@ impl Fuse for AggregateFs {
             return Err(lx::Error::EROFS);
         }
         let (vol_idx, parent_path, _) = self.get_inode(request.node_id())?;
-        self.check_writable(vol_idx)?;
+        let vol = self.writable(vol_idx)?;
         let child_path = Self::child_rel_path(&parent_path, name)?;
         let opts = LxCreateOptions::new(arg.mode, request.uid(), request.gid());
-        let stat = self.volumes[vol_idx]
+        let stat = vol
             .volume
             .mknod_stat(&child_path, opts, arg.rdev as usize)?;
-        self.entry_for_stat(vol_idx, child_path, &stat)
+        self.entry_for_stat(&vol, child_path, &stat)
     }
 
     fn symlink(
@@ -1013,13 +1074,11 @@ impl Fuse for AggregateFs {
             return Err(lx::Error::EROFS);
         }
         let (vol_idx, parent_path, _) = self.get_inode(request.node_id())?;
-        self.check_writable(vol_idx)?;
+        let vol = self.writable(vol_idx)?;
         let child_path = Self::child_rel_path(&parent_path, name)?;
         let opts = LxCreateOptions::new(lx::S_IFLNK | 0o777, request.uid(), request.gid());
-        let stat = self.volumes[vol_idx]
-            .volume
-            .symlink_stat(&child_path, target, opts)?;
-        self.entry_for_stat(vol_idx, child_path, &stat)
+        let stat = vol.volume.symlink_stat(&child_path, target, opts)?;
+        self.entry_for_stat(&vol, child_path, &stat)
     }
 
     fn read_link(&self, request: &Request) -> lx::Result<LxString> {
@@ -1027,7 +1086,7 @@ impl Fuse for AggregateFs {
             return Err(lx::Error::EINVAL);
         }
         let (vol_idx, rel_path, _) = self.get_inode(request.node_id())?;
-        self.volumes[vol_idx].volume.read_link(&rel_path)
+        self.volume(vol_idx)?.volume.read_link(&rel_path)
     }
 
     fn link(&self, request: &Request, name: &LxStr, target: u64) -> lx::Result<fuse_entry_out> {
@@ -1039,11 +1098,9 @@ impl Fuse for AggregateFs {
         if vol_idx != target_vol_idx {
             return Err(lx::Error::EXDEV);
         }
-        self.check_writable(vol_idx)?;
+        let vol = self.writable(vol_idx)?;
         let child_path = Self::child_rel_path(&parent_path, name)?;
-        let stat = self.volumes[vol_idx]
-            .volume
-            .link_stat(&target_path, &child_path)?;
+        let stat = vol.volume.link_stat(&target_path, &child_path)?;
         if let Some(inode) = self.state.lock().unwrap().inodes.get_mut(&target) {
             inode.lookup_count = inode.lookup_count.saturating_add(1);
         }
@@ -1079,15 +1136,14 @@ impl Fuse for AggregateFs {
         if vol_idx != new_vol_idx {
             return Err(lx::Error::EXDEV);
         }
-        self.check_writable(vol_idx)?;
+        let vol = self.writable(vol_idx)?;
         let old_path = Self::child_rel_path(&old_parent, name)?;
         let new_path = Self::child_rel_path(&new_parent, new_name)?;
-        let vol = &self.volumes[vol_idx];
         vol.volume.rename(&old_path, &new_path, flags)?;
         let mut state = self.state.lock().unwrap();
         if !vol.stable_ids {
-            state.evict_path_key(vol.id, &old_path);
-            state.evict_path_key(vol.id, &new_path);
+            state.evict_path_key(vol.slot, &old_path);
+            state.evict_path_key(vol.slot, &new_path);
         }
         state.update_renamed_paths(vol_idx, &old_path, &new_path);
         Ok(())
@@ -1097,7 +1153,7 @@ impl Fuse for AggregateFs {
         let mut buffer = vec![0u8; arg.size as usize];
         let n = {
             let state = self.state.lock().unwrap();
-            let open = state.files.get(&arg.fh).ok_or(lx::Error::EBADF)?;
+            let open = state.files.get(&arg.fh).ok_or_else(stale)?;
             open.file()?.pread(&mut buffer, arg.offset as lx::off_t)?
         };
         buffer.truncate(n);
@@ -1106,7 +1162,7 @@ impl Fuse for AggregateFs {
 
     fn write(&self, request: &Request, arg: &fuse_write_in, data: &[u8]) -> lx::Result<usize> {
         let state = self.state.lock().unwrap();
-        let open = state.files.get(&arg.fh).ok_or(lx::Error::EBADF)?;
+        let open = state.files.get(&arg.fh).ok_or_else(stale)?;
         if open.read_only {
             return Err(lx::Error::EROFS);
         }
@@ -1154,19 +1210,19 @@ impl Fuse for AggregateFs {
         }
         let (vol_idx, rel_path, _) = self.get_inode(request.node_id())?;
         Ok(statfs_to_fuse(
-            &self.volumes[vol_idx].volume.stat_fs(&rel_path)?,
+            &self.volume(vol_idx)?.volume.stat_fs(&rel_path)?,
         ))
     }
 
     fn fsync(&self, _request: &Request, fh: u64, flags: u32) -> lx::Result<()> {
         let state = self.state.lock().unwrap();
-        let open = state.files.get(&fh).ok_or(lx::Error::EBADF)?;
+        let open = state.files.get(&fh).ok_or_else(stale)?;
         open.file()?.fsync(flags & FUSE_FSYNC_FDATASYNC != 0)
     }
 
     fn fsync_dir(&self, _request: &Request, fh: u64, flags: u32) -> lx::Result<()> {
         let state = self.state.lock().unwrap();
-        let open = state.files.get(&fh).ok_or(lx::Error::EBADF)?;
+        let open = state.files.get(&fh).ok_or_else(stale)?;
         open.file()?.fsync_dir(flags & FUSE_FSYNC_FDATASYNC != 0)
     }
 

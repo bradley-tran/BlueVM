@@ -2,10 +2,12 @@ use super::*;
 use crate::{
     ioapic::{Msi, TestSink},
     state::reload,
+    udp::tests::{answer, received},
     virtio::MSIX_CAP_OFF,
 };
 use std::{
-    net::TcpListener,
+    io::{ErrorKind, Read},
+    net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
     time::{Duration, Instant},
 };
 
@@ -42,24 +44,142 @@ fn local_forwards_are_exclusive_and_survive_reboot() -> Result<()> {
     assert!(error.to_string().contains(&conflict.to_string()));
     config.forwards.pop();
     let session = NetworkSession::bind(id, &config)?;
-    let (rule, socket) = &session.ports[0];
-    assert_eq!(socket.local_addr()?.as_socket(), Some(host));
+    assert_eq!(
+        lock(&session.live).ports[0].1.local_addr()?.as_socket(),
+        Some(host)
+    );
     let mac = session.mac.unwrap();
     assert_eq!(mac[0] & 3, 2);
     for _ in 0..2 {
         let net = session.adapter(noop_wake())?.unwrap();
         assert_eq!(mac, net.state.nic.mac);
-        let stream = std::net::TcpStream::connect_timeout(&host, Duration::from_secs(2))?;
-        let syn = receive(&net.state.nic)?;
-        assert_eq!(&syn[10..12], &1u16.to_le_bytes());
-        let tcp = HEADER + 14 + 20;
-        assert_eq!(&syn[tcp + 2..tcp + 4], &rule.guest.get().to_be_bytes());
-        assert_eq!(syn[tcp + 13] & 2, 2);
+        let (stream, guest) = dial(&net.state.nic, host)?;
+        assert_eq!(guest, rule.guest.get());
         drop(stream);
         drop(net);
         assert!(NetworkSession::bind(id, &config).is_err());
     }
     drop(session);
+    Ok(())
+}
+
+/// Connect to a forward. Returns the guest port that the guest gets to see.
+fn dial(nic: &Nic, host: SocketAddr) -> Result<(TcpStream, u16)> {
+    let stream = TcpStream::connect_timeout(&host, Duration::from_secs(2))?;
+    let port = stream.local_addr()?.port();
+    loop {
+        // The NAT repeats itself, because these guests never answer.
+        let packet = receive(nic)?;
+        assert_eq!(&packet[10..12], &1u16.to_le_bytes());
+        let tcp = &packet[HEADER + 14 + 20..];
+        assert_eq!(tcp[13] & 2, 2);
+        if tcp[..2] == port.to_be_bytes() {
+            return Ok((stream, u16::from_be_bytes([tcp[2], tcp[3]])));
+        }
+    }
+}
+
+/// Change the forwards as an edit does.
+fn change(session: &NetworkSession, rules: &[Forward]) -> Result<()> {
+    session.commit(session.prepare(rules)?)
+}
+
+#[test]
+fn forwards_change_while_the_guest_runs() -> Result<()> {
+    let (first, second) = (available()?, available()?);
+    let (a, b) = (first.local_addr()?, second.local_addr()?);
+    let busy = available()?;
+    drop((first, second));
+    let rule = |host: SocketAddr, guest: u16| -> Forward {
+        format!("{}:{guest}", host.port()).parse().unwrap()
+    };
+    let session = NetworkSession::bind(Uuid::new_v4(), &Network::default())?;
+    let net = session.adapter(noop_wake())?.unwrap();
+    let nic = &net.state.nic;
+
+    change(&session, &[rule(a, 22)])?;
+    let (mut open, guest) = dial(nic, a)?;
+    assert_eq!(guest, 22);
+
+    // A port that is in use changes nothing.
+    let conflict = rule(busy.local_addr()?, 80);
+    let error = change(&session, &[rule(b, 80), conflict]).unwrap_err();
+    assert!(error.to_string().contains(&conflict.to_string()));
+    assert!(dial(nic, b).is_err());
+
+    // Swap the guest ports of two forwards while a connection is open. Windows
+    // would not let go of the first host port now.
+    change(&session, &[rule(a, 22), rule(b, 80)])?;
+    change(&session, &[rule(b, 22), rule(a, 80)])?;
+    assert_eq!(dial(nic, a)?.1, 80);
+    assert_eq!(dial(nic, b)?.1, 22);
+
+    change(&session, &[rule(b, 22)])?;
+    assert!(dial(nic, a).is_err());
+    open.set_read_timeout(Some(Duration::from_millis(100)))?;
+    let error = open.read(&mut [0]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+
+    // A change without a guest counts for the next one.
+    drop(net);
+    change(&session, &[rule(b, 443)])?;
+    let net = session.adapter(noop_wake())?.unwrap();
+    let nic = &net.state.nic;
+    assert_eq!(dial(nic, b)?.1, 443);
+    change(&session, &[])?;
+    assert!(dial(nic, b).is_err());
+    assert!(lock(&session.live).ports.is_empty());
+
+    // Nothing is bound without a network.
+    let off = NetworkSession::bind(Uuid::new_v4(), &Network::offline())?;
+    change(&off, &[conflict])
+}
+
+#[test]
+fn udp_client_gets_its_answer() -> Result<()> {
+    let reserved = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let host = reserved.local_addr()?;
+    let rule: Forward = format!("{}:53/udp", host.port()).parse()?;
+    let network = Network {
+        forwards: vec![rule],
+        ..Default::default()
+    };
+    assert!(NetworkSession::bind(Uuid::new_v4(), &network).is_err());
+    drop(reserved);
+    let session = NetworkSession::bind(Uuid::new_v4(), &network)?;
+    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    client.connect(host)?;
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let port = client.local_addr()?.port();
+    let check = |nic: &Nic, guest| -> Result<()> {
+        client.send(b"question")?;
+        let question = receive(nic)?;
+        assert_eq!(
+            received(&question[HEADER..]),
+            (port, guest, b"question".to_vec())
+        );
+        let packet = Event::Packet(answer(guest, port, b"answer"));
+        nic.tx.send_blocking(packet).unwrap();
+        let mut buffer = [0; 16];
+        let len = client.recv(&mut buffer)?;
+        assert_eq!(&buffer[..len], b"answer");
+        Ok(())
+    };
+    let net = session.adapter(noop_wake())?.unwrap();
+    check(&net.state.nic, 53)?;
+    // TCP has its own port 53 and its own host ports.
+    let tcp: Forward = format!("{}:53", available()?.local_addr()?.port()).parse()?;
+    let moved = Forward {
+        guest: 54.try_into()?,
+        ..rule
+    };
+    change(&session, &[tcp, moved])?;
+    check(&net.state.nic, 54)?;
+    drop(net);
+    let net = session.adapter(noop_wake())?.unwrap();
+    check(&net.state.nic, 54)?;
+    change(&session, &[tcp])?;
+    UdpSocket::bind(host)?;
     Ok(())
 }
 

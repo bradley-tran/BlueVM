@@ -1,14 +1,16 @@
 //! Local runner protocol. Each connection carries a single request.
-use crate::{ERROR, InventoryError, Library, Uuid};
+use crate::{ERROR, Edit, InventoryError, Library, Uuid};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    io,
     os::windows::process::CommandExt,
     process::{Command, Stdio},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
+    net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions},
     time::{sleep, timeout},
 };
 use windows_sys::Win32::{
@@ -19,6 +21,13 @@ use windows_sys::Win32::{
 
 /// Bytes per second that a hard disk reads even when it is busy.
 const SLOWEST_LOAD: u64 = 20 << 20;
+
+const LIMIT: Duration = Duration::from_secs(3);
+/// A runner gives up on an edit well before this.
+const EDIT_LIMIT: Duration = Duration::from_secs(60);
+/// Comes after the bytes of the actions. A length and the edit as JSON follow.
+const EDIT: u8 = 9;
+const MAX_EDIT: usize = 64 << 10;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Action {
@@ -33,6 +42,22 @@ pub enum Action {
     Reclaim,
     /// Whether that is still going on, or the reason why it failed.
     ReclaimStatus,
+}
+
+pub enum Request {
+    Action(Action),
+    /// Answered with nothing if the guest already sees the change, or else with
+    /// a sentence that says when it will.
+    Edit(Edit),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Applied {
+    /// The VM is not running.
+    Stopped,
+    Live,
+    /// Saved, but the running guest does not see it yet.
+    Later(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,51 +153,109 @@ fn listen(id: Uuid, first: bool) -> Result<NamedPipeServer> {
         Ok(pipe?)
     }
 }
+impl Request {
+    async fn read(pipe: &mut NamedPipeServer) -> Result<Self> {
+        let byte = pipe.read_u8().await?;
+        if byte != EDIT {
+            return Ok(Self::Action(Action::decode(byte)?));
+        }
+        let len = pipe.read_u32_le().await? as usize;
+        ensure!(len <= MAX_EDIT, "the change is too large");
+        let mut body = vec![0; len];
+        pipe.read_exact(&mut body).await?;
+        let edit = serde_json::from_slice(&body).context("the VM does not know this change")?;
+        Ok(Self::Edit(edit))
+    }
+}
+
+async fn answer(
+    mut pipe: NamedPipeServer,
+    handler: Arc<impl Fn(Request) -> Result<Vec<u8>> + Send + Sync + 'static>,
+) -> Result<()> {
+    let result = match timeout(LIMIT, Request::read(&mut pipe)).await? {
+        // An edit can wait for the VM. Other requests go on meanwhile.
+        Ok(request) => tokio::task::spawn_blocking(move || handler(request)).await?,
+        Err(error) => Err(error),
+    };
+    let (status, body) = match result {
+        Ok(data) => (0, data),
+        Err(e) => (1, format!("{e:#}").into_bytes()),
+    };
+    timeout(LIMIT, async {
+        pipe.write_u8(status).await?;
+        pipe.write_u32_le(body.len() as u32).await?;
+        pipe.write_all(&body).await?;
+        let _ = pipe.read_u8().await;
+        Ok(())
+    })
+    .await?
+}
+
 pub async fn serve(
     id: Uuid,
-    handler: impl Fn(Action) -> Result<Vec<u8>> + Sync + Send + 'static,
+    handler: impl Fn(Request) -> Result<Vec<u8>> + Sync + Send + 'static,
 ) -> Result<()> {
-    let handler = std::sync::Arc::new(handler);
+    let handler = Arc::new(handler);
     let mut next = listen(id, true)?;
     loop {
         next.connect().await?;
-        let mut client = next;
+        let client = next;
         next = listen(id, false)?;
-        let handler = handler.clone();
-        tokio::spawn(async move {
-            let _ = timeout(Duration::from_secs(3), async {
-                let action = Action::decode(client.read_u8().await?)?;
-                let (status, body) = match handler(action) {
-                    Ok(data) => (0, data),
-                    Err(e) => (1, e.to_string().into_bytes()),
-                };
-                client.write_u8(status).await?;
-                client.write_u32_le(body.len() as u32).await?;
-                client.write_all(&body).await?;
-                let _ = client.read_u8().await;
-                Ok::<(), anyhow::Error>(())
-            })
-            .await;
-        });
+        tokio::spawn(answer(client, handler.clone()));
     }
 }
+
+async fn exchange(mut pipe: NamedPipeClient, message: &[u8]) -> Result<Vec<u8>> {
+    pipe.write_all(message).await?;
+    let status = pipe.read_u8().await?;
+    let len = pipe.read_u32_le().await? as usize;
+    ensure!(len <= 320 * 180 * 4, "invalid runner response");
+    let mut body = vec![0; len];
+    pipe.read_exact(&mut body).await?;
+    let _ = pipe.write_u8(0).await;
+    ensure!(status == 0, "{}", String::from_utf8_lossy(&body));
+    Ok(body)
+}
+
 pub async fn request(id: Uuid, action: Action) -> Result<Vec<u8>> {
-    timeout(Duration::from_secs(3), async {
-        let mut pipe = ClientOptions::new()
-            .open(name(id))
-            .context("VM not running or control pipe unavailable")?;
-        pipe.write_u8(action.byte()).await?;
-        let status = pipe.read_u8().await?;
-        let len = pipe.read_u32_le().await? as usize;
-        ensure!(len <= 320 * 180 * 4, "invalid runner response");
-        let mut body = vec![0; len];
-        pipe.read_exact(&mut body).await?;
-        let _ = pipe.write_u8(0).await;
-        ensure!(status == 0, "{}", String::from_utf8_lossy(&body));
-        Ok(body)
-    })
-    .await
-    .context("runner timed out")?
+    let pipe = ClientOptions::new()
+        .open(name(id))
+        .context("VM not running or control pipe unavailable")?;
+    timeout(LIMIT, exchange(pipe, &[action.byte()]))
+        .await
+        .context("runner timed out")?
+}
+
+/// Change a VM, whether it is stopped or running.
+pub async fn edit(lib: &Library, id: Uuid, edit: Edit) -> Result<Applied> {
+    let edit = edit.absolute()?;
+    match lib.apply(id, edit.clone()) {
+        Ok(_) => return Ok(Applied::Stopped),
+        Err(e) if matches!(e.downcast_ref(), Some(InventoryError::Busy)) => (),
+        Err(e) => return Err(e),
+    }
+    // Something other than a runner can hold the VM, such as a snapshot.
+    let pipe = ClientOptions::new()
+        .open(name(id))
+        .map_err(|_| InventoryError::Busy)?;
+    let body = serde_json::to_vec(&edit)?;
+    ensure!(body.len() <= MAX_EDIT, "the change is too large");
+    let mut message = vec![EDIT];
+    message.extend((body.len() as u32).to_le_bytes());
+    message.extend(body);
+    match timeout(EDIT_LIMIT, exchange(pipe, &message)).await {
+        Err(_) => bail!("the VM does not answer. Check its settings before you try again"),
+        Ok(Ok(later)) if later.is_empty() => Ok(Applied::Live),
+        Ok(Ok(later)) => Ok(Applied::Later(String::from_utf8_lossy(&later).into())),
+        // Runners before v0.18 close the pipe when they see an unknown request.
+        Ok(Err(e)) if e.is::<io::Error>() && request(id, Action::Status).await.is_ok() => {
+            bail!(
+                "the VM still runs with an older version of BlueVM. Shut it down and start it again first"
+            )
+        }
+        Ok(Err(e)) if e.is::<io::Error>() => Err(e.context("the VM stopped before it answered")),
+        Ok(Err(e)) => Err(e),
+    }
 }
 fn runner() -> Result<Command> {
     let system = std::env::var_os("SystemRoot").context("missing Windows system directory")?;
@@ -273,16 +356,147 @@ fn last_error(lib: &Library, id: Uuid) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Network, tests::sample};
+
     #[tokio::test]
     async fn local_control() -> Result<()> {
         let id = Uuid::new_v4();
         let task = tokio::spawn(serve(id, |a| {
-            ensure!(matches!(a, Action::Status), "denied");
+            ensure!(matches!(a, Request::Action(Action::Status)), "denied");
             Ok(vec![42])
         }));
         tokio::task::yield_now().await;
         assert_eq!(request(id, Action::Status).await?, vec![42]);
         assert!(request(id, Action::Force).await.is_err());
+        task.abort();
+        Ok(())
+    }
+
+    fn library() -> Result<(tempfile::TempDir, Library, Uuid)> {
+        let root = tempfile::tempdir()?;
+        let lib = Library::at(root.path().to_owned())?;
+        let vm = crate::Vm {
+            disk_gib: 16,
+            ..sample()
+        };
+        let id = lib.insert(vm)?.id;
+        Ok((root, lib, id))
+    }
+
+    fn forward(rule: &str) -> Edit {
+        Edit::AddForward(rule.parse().unwrap())
+    }
+
+    #[tokio::test]
+    async fn edits_go_to_the_owner_of_the_vm() -> Result<()> {
+        let (_root, lib, id) = library()?;
+        assert_eq!(edit(&lib, id, forward("1:1")).await?, Applied::Stopped);
+        assert_eq!(lib.get(id)?.network.forwards.len(), 1);
+
+        // Nobody answers for a VM that is busy in another way.
+        let lease = lib.acquire(id)?;
+        let error = edit(&lib, id, forward("2:2")).await.unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(InventoryError::Busy)));
+
+        let task = tokio::spawn(serve(id, |request| {
+            let Request::Edit(Edit::AddForward(rule)) = request else {
+                // Answered while the edit below is still waiting.
+                return Ok(vec![42]);
+            };
+            match rule.guest.get() {
+                2 => Ok(Vec::new()),
+                3 => Ok(b"The guest has to restart.".to_vec()),
+                4 => {
+                    std::thread::sleep(Duration::from_secs(4));
+                    Ok(Vec::new())
+                }
+                _ => Err(anyhow::anyhow!("inner").context("outer")),
+            }
+        }));
+        tokio::task::yield_now().await;
+        assert_eq!(edit(&lib, id, forward("2:2")).await?, Applied::Live);
+        assert_eq!(
+            edit(&lib, id, forward("3:3")).await?,
+            Applied::Later("The guest has to restart.".into())
+        );
+        let error = edit(&lib, id, forward("5:5")).await.unwrap_err();
+        assert_eq!(error.to_string(), "outer: inner");
+        let (slow, status) = tokio::join!(edit(&lib, id, forward("4:4")), async {
+            sleep(Duration::from_millis(200)).await;
+            let started = Instant::now();
+            let answer = request(id, Action::Status).await;
+            answer.map(|_| started.elapsed())
+        });
+        assert_eq!(slow?, Applied::Live);
+        assert!(status? < Duration::from_secs(1));
+        // Only the owner writes the configuration.
+        assert_eq!(lib.get(id)?.network.forwards.len(), 1);
+        task.abort();
+        drop(lease);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bad_edits_get_an_answer() -> Result<()> {
+        let id = Uuid::new_v4();
+        let task = tokio::spawn(serve(id, |_| Ok(Vec::new())));
+        tokio::task::yield_now().await;
+        let huge = (MAX_EDIT as u32 + 1).to_le_bytes();
+        for (message, expected) in [
+            (vec![200], "invalid action"),
+            ([&[EDIT][..], &huge].concat(), "too large"),
+            (
+                vec![EDIT, 2, 0, 0, 0, b'{', b'}'],
+                "does not know this change",
+            ),
+        ] {
+            let pipe = ClientOptions::new().open(name(id))?;
+            let error = exchange(pipe, &message).await.unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(request(id, Action::Status).await.is_ok());
+        task.abort();
+
+        let (_root, lib, id) = library()?;
+        let _lease = lib.acquire(id)?;
+        let task = tokio::spawn(serve(id, |_| Ok(Vec::new())));
+        tokio::task::yield_now().await;
+        let forwards = (1..=8000)
+            .map(|port| format!("{port}:{port}").parse())
+            .collect::<Result<_>>()?;
+        let mode = Network::default().mode;
+        let huge = Edit::Network {
+            mode,
+            forwards: Some(forwards),
+        };
+        let error = edit(&lib, id, huge).await.unwrap_err().to_string();
+        assert_eq!(error, "the change is too large");
+        task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn old_runner_is_named_as_the_reason() -> Result<()> {
+        let (_root, lib, id) = library()?;
+        let _lease = lib.acquire(id)?;
+        let task = tokio::spawn(async move {
+            let mut next = listen(id, true)?;
+            loop {
+                next.connect().await?;
+                let mut client = next;
+                next = listen(id, false)?;
+                // As in v0.17, which drops the pipe on an unknown byte.
+                if client.read_u8().await? == 0 {
+                    client.write_all(&[0, 0, 0, 0, 0]).await?;
+                    let _ = client.read_u8().await;
+                }
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), anyhow::Error>(())
+        });
+        tokio::task::yield_now().await;
+        let error = edit(&lib, id, forward("1:1")).await.unwrap_err();
+        assert!(error.to_string().contains("older version"), "{error}");
         task.abort();
         Ok(())
     }

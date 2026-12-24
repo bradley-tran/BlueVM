@@ -4,6 +4,7 @@ use super::*;
 use std::{
     path::PathBuf,
     sync::{
+        RwLock,
         atomic::AtomicU32,
         mpsc::{Sender, channel},
     },
@@ -399,7 +400,7 @@ pub(super) fn wait(what: &str, seconds: u64, mut done: impl FnMut() -> bool) -> 
 }
 
 /// Open a console in the live guest and run `go` from the shared folder.
-fn start_script(tx: &Sender<Input>, work: &Path) -> Result<()> {
+pub(super) fn start_script(tx: &Sender<Input>, work: &Path) -> Result<()> {
     let mut attempt = Instant::now();
     wait("the guest did not start the workload", 150, || {
         if attempt.elapsed() > Duration::from_secs(12) {
@@ -447,6 +448,26 @@ pub(super) fn drive_vm(
     lib: &bluevm_core::Library,
     id: bluevm_core::Uuid,
     drive: impl FnOnce(&Sender<Input>, &DisplayState, &AtomicU32) -> Result<()> + Send,
+    present: impl FnMut(u32, u32, Option<Rect>, &mut Vec<u8>),
+) -> Result<()> {
+    let drive = |tx: &_, display: &_, suspended: &_, _: &Change| drive(tx, display, suspended);
+    drive_and_change_vm(lib, id, drive, present)
+}
+
+/// Changes the VM while it runs, as the runner does for the manager.
+pub(super) type Change<'a> = dyn Fn(Edit) -> Result<Option<String>> + 'a;
+
+/// What `edit` needs of a running VM.
+struct Live {
+    lease: Mutex<Lease>,
+    network: NetworkSession,
+    shares: ShareSession,
+}
+
+pub(super) fn drive_and_change_vm(
+    lib: &bluevm_core::Library,
+    id: bluevm_core::Uuid,
+    drive: impl FnOnce(&Sender<Input>, &DisplayState, &AtomicU32, &Change) -> Result<()> + Send,
     mut present: impl FnMut(u32, u32, Option<Rect>, &mut Vec<u8>),
 ) -> Result<()> {
     let (tx, rx) = channel();
@@ -456,30 +477,50 @@ pub(super) fn drive_vm(
         dpi: TEST_DPI.into(),
         ..Default::default()
     };
+    let current = RwLock::new(None::<Live>);
+    let change = |change: Edit| {
+        wait("the VM did not start", 60, || {
+            current.read().unwrap().is_some()
+        })?;
+        let live = current.read().unwrap();
+        let live = live.as_ref().context("the VM has stopped")?;
+        edit(&live.lease, &live.network, &live.shares, change)
+    };
     std::thread::scope(|scope| {
         let driver = scope.spawn(|| {
-            let result = drive(&tx, &display, &suspended);
+            let result = drive(&tx, &display, &suspended, &change);
             let _ = tx.send(Input::Force);
             result
         });
         let exit = loop {
-            let mut lease = lib.acquire(id)?;
+            let lease = lib.acquire(id)?;
             let network = NetworkSession::new(&lease.vm)?;
             let audio = AudioSession::new(&lease.vm, Default::default());
             let shares = ShareSession::new(&lease.vm)?;
             let clipboard = ClipboardSession::new(&lease.vm, Default::default());
+            *current.write().unwrap() = Some(Live {
+                lease: Mutex::new(lease),
+                network,
+                shares,
+            });
+            let live = current.read().unwrap();
+            let sessions = live.as_ref().unwrap();
             let exit = run(
-                &mut lease,
-                &network,
+                &sessions.lease,
+                &sessions.network,
                 &audio,
-                &shares,
+                &sessions.shares,
                 &clipboard,
                 &rx,
                 &display,
                 &mut present,
                 |_| {},
                 || {},
-            )?;
+            );
+            // Lets go of the VM, as a runner does when it ends.
+            drop(live);
+            *current.write().unwrap() = None;
+            let exit = exit?;
             if exit != Exit::Suspended {
                 break exit;
             }
@@ -706,6 +747,70 @@ fn live_frames() -> Result<()> {
         assert!(frames.windows(2).all(|w| w[0].1 < w[1].1), "out of order");
         assert!(lost <= 12 && (59. ..61.).contains(&rate));
         assert!(at(99) <= Duration::from_millis(25));
+        Ok(())
+    })
+}
+
+/// Linux checks its timer in the first milliseconds. The check can fail if the
+/// host's CPUs have other work, and then the guest panics.
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_CUSTOM_ISO"]
+fn live_busy_host() -> Result<()> {
+    const STARTS: usize = 20;
+    supervised("tests::suspend::live_busy_host", [4], 900, |dir, cpus| {
+        let lib = bluevm_core::Library::at(dir.join("library"))?;
+        let iso = std::env::var_os("BLUEVM_TEST_CUSTOM_ISO").context("BLUEVM_TEST_CUSTOM_ISO")?;
+        let vm = lib.create(
+            "Busy".into(),
+            iso.into(),
+            true,
+            bluevm_core::Resources {
+                cpus,
+                memory_mib: None,
+                display: bluevm_core::DisplayMode::Gpu,
+                resolution: Default::default(),
+                audio: bluevm_core::AudioMode::On,
+                clipboard: bluevm_core::ClipboardMode::Bidirectional,
+            },
+            16,
+            bluevm_core::Network::default(),
+            vec![],
+        )?;
+        let log = lib.dir(vm.id).join(LOG);
+        let read = || std::fs::read_to_string(&log).unwrap_or_default();
+        let done = AtomicU32::new(0);
+        let mut failed = Vec::new();
+        std::thread::scope(|scope| -> Result<()> {
+            for _ in 0..std::thread::available_parallelism()?.get() {
+                scope.spawn(|| {
+                    while done.load(Ordering::Relaxed) == 0 {
+                        std::hint::spin_loop();
+                    }
+                });
+            }
+            let result = (0..STARTS).try_for_each(|_| {
+                let _ = std::fs::remove_file(&log);
+                drive_vm(
+                    &lib,
+                    vm.id,
+                    |_, _, _| {
+                        wait("the guest did not get far enough", 60, || {
+                            let output = read();
+                            output.contains("Run /init") || output.contains("Kernel panic")
+                        })
+                    },
+                    unseen,
+                )?;
+                let output = read();
+                let panic = output.lines().find(|line| line.contains("Kernel panic"));
+                failed.extend(panic.map(str::to_owned));
+                Ok(())
+            });
+            done.store(1, Ordering::Relaxed);
+            result
+        })?;
+        eprintln!("{} of {STARTS} starts failed", failed.len());
+        ensure!(failed.is_empty(), "{}", failed.join("\n"));
         Ok(())
     })
 }

@@ -162,7 +162,8 @@ impl Library {
 mod tests {
     use super::*;
     use crate::{
-        AudioMode, CloneOptions, Disk, NetworkMode, Resources, SharedFolder, Vm, tests::sample,
+        AudioMode, CloneOptions, Disk, Edit, NetworkMode, Resources, SharedFolder, Vm,
+        tests::sample,
     };
     use std::ops::ControlFlow;
 
@@ -194,6 +195,10 @@ mod tests {
             path: root.path().into(),
             read_only: true,
         };
+        let network_off = Edit::Network {
+            mode: NetworkMode::Off,
+            forwards: None,
+        };
         let resources = Resources {
             cpus: 1,
             memory_mib: 2048,
@@ -207,16 +212,15 @@ mod tests {
             ..Default::default()
         };
         let results = [
-            lib.configure_network(id, NetworkMode::Off, None).err(),
+            lib.apply(id, network_off).err(),
             lib.set_resources(id, Some(1), None, None, None, None, None, None)
                 .err(),
             lib.set_resources(id, None, None, None, None, None, None, Some(32))
                 .err(),
             lib.settings(id, resources, 32, None, vm.network.clone(), vec![])
                 .err(),
-            lib.add_share(id, share).err(),
-            lib.update_share(id, "x", None, Some(true)).err(),
-            lib.remove_share(id, "x").err(),
+            lib.apply(id, Edit::AddShare(share)).err(),
+            lib.apply(id, Edit::RemoveShare("x".into())).err(),
             lib.create_snapshot(id, "S".into()).err(),
             lib.restore_snapshot(id, Uuid::new_v4(), false).err(),
             lib.delete_snapshot(id, Uuid::new_v4()).err(),

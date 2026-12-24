@@ -23,15 +23,17 @@ mod state;
 mod suspend;
 mod tablet;
 mod topology;
+mod udp;
 mod vcpu;
 mod vdagent;
 mod virtio;
 pub use agent::Reclaim;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 pub use audio::AudioSession;
-use bluevm_core::{Desktop, Disk, DisplayMode, ERROR, LOG, Lease, Vm};
+use bluevm_core::{Desktop, Disk, DisplayMode, ERROR, Edit, InventoryError, LOG, Lease, Vm};
 pub use clipboard::ClipboardSession;
 use devices::Board;
+use fs::Fs;
 pub use gpu::Rect;
 use ioapic::WhpInterruptSink;
 use machine::Machine;
@@ -41,10 +43,11 @@ pub use share::ShareSession;
 use std::{
     fs::File,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, PoisonError, TryLockError,
         atomic::{AtomicBool, AtomicU32, Ordering},
-        mpsc::Receiver,
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
     },
+    time::{Duration, Instant},
 };
 use suspend::Origin;
 
@@ -140,21 +143,27 @@ impl Sessions<'_> {
         }
     }
 
+    /// Lets a device's thread interrupt the boot CPU, which handles it.
+    fn wake(machine: &Machine) -> Arc<dyn Fn() + Send + Sync> {
+        let weak_partition = Arc::downgrade(&machine.partition);
+        let boot_thread = std::thread::current();
+        Arc::new(move || {
+            if let Some(p) = weak_partition.upgrade() {
+                let _ = p.vp(0).cancel_run();
+            }
+            boot_thread.unpark();
+        })
+    }
+
     fn board(
         &self,
         lease: &Lease,
         machine: &Machine,
         disk: Disk,
         iso: Option<File>,
+        shares: Option<Fs>,
     ) -> Result<Board> {
-        let weak_partition = Arc::downgrade(&machine.partition);
-        let boot_thread = std::thread::current();
-        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if let Some(p) = weak_partition.upgrade() {
-                let _ = p.vp(0).cancel_run();
-            }
-            boot_thread.unpark();
-        });
+        let wake = Self::wake(machine);
         let sink = Arc::new(WhpInterruptSink(machine.partition.clone()));
         let gpu = (lease.vm.display == DisplayMode::Gpu).then(|| {
             let replug = lease.vm.desktop() == Some(Desktop::Kde);
@@ -165,7 +174,7 @@ impl Sessions<'_> {
             iso,
             self.network.adapter(wake.clone())?,
             self.audio.device()?,
-            self.shares.device(wake.clone())?,
+            shares,
             gpu,
             self.clipboard.device(wake.clone())?,
             machine.cpus,
@@ -227,14 +236,9 @@ fn boot(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, Origi
         iso: iso.is_some(),
     };
     let machine = Machine::new(lease.vm.memory_mib, lease.vm.cpus, lease.vm.resolution)?;
-    let board = sessions.board(lease, &machine, disk, iso)?;
-    boot::load(
-        &machine,
-        &boot,
-        lease.vm.display,
-        sessions.shares.is_active(),
-        sessions.dpi(&lease.vm),
-    )?;
+    let shares = sessions.shares.device(Sessions::wake(&machine))?;
+    let board = sessions.board(lease, &machine, disk, iso, Some(shares))?;
+    boot::load(&machine, &boot, lease.vm.display, sessions.dpi(&lease.vm))?;
     Ok((machine, board, origin))
 }
 
@@ -294,7 +298,14 @@ fn resume(
     // Opening a disk can already change its file, so this comes last.
     let disk = lease.disk()?;
     let result = (|| {
-        let mut board = sessions.board(lease, &machine, disk, iso)?;
+        // A running guest cannot get another device.
+        let shares = if saved.has_shares() {
+            Some(sessions.shares.device(Sessions::wake(&machine))?)
+        } else {
+            sessions.shares.no_device();
+            None
+        };
+        let mut board = sessions.board(lease, &machine, disk, iso, shares)?;
         let origin = suspend::restore(&machine, &mut board, lease, saved, blobs)?;
         Ok((board, origin))
     })();
@@ -310,9 +321,94 @@ fn resume(
     }
 }
 
+/// A panic in one request must not take the VM or its suspend with it.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How long a change waits for each part of the running VM.
+const EDIT_TIME: Duration = Duration::from_secs(10);
+
+/// Send a message to a device's thread and wait for its answer. Returns nothing
+/// if the thread has ended, because the guest stops or restarts.
+fn ask<T, R>(
+    worker: &async_channel::Sender<T>,
+    message: impl FnOnce(SyncSender<R>) -> T,
+) -> Result<Option<R>> {
+    let started = Instant::now();
+    let (reply, answer) = sync_channel(1);
+    let mut message = message(reply);
+    while let Err(error) = worker.try_send(message) {
+        message = match error {
+            async_channel::TrySendError::Closed(_) => return Ok(None),
+            async_channel::TrySendError::Full(message) => message,
+        };
+        ensure!(started.elapsed() < EDIT_TIME, "no answer in time");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    match answer.recv_timeout(EDIT_TIME.saturating_sub(started.elapsed())) {
+        Ok(answer) => Ok(Some(answer)),
+        Err(RecvTimeoutError::Disconnected) => Ok(None),
+        Err(RecvTimeoutError::Timeout) => bail!("no answer in time"),
+    }
+}
+
+/// Change the VM that `run` works on with the same sessions. Returns a sentence
+/// about what the guest does not see yet, if anything.
+pub fn edit(
+    lease: &Mutex<Lease>,
+    network: &NetworkSession,
+    shares: &ShareSession,
+    edit: Edit,
+) -> Result<Option<String>> {
+    let started = Instant::now();
+    let mut lease = loop {
+        match lease.try_lock() {
+            Ok(lease) => break lease,
+            Err(TryLockError::Poisoned(lease)) => break lease.into_inner(),
+            Err(TryLockError::WouldBlock) => (),
+        }
+        ensure!(
+            started.elapsed() < EDIT_TIME,
+            "the VM is still starting or being suspended. Try again later"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    if lease.vm.suspended.is_some() {
+        return Err(InventoryError::Suspended.into());
+    }
+    let vm = lease.vm.edited(edit, &lease.dir)?;
+    ensure!(
+        vm.network.mode == lease.vm.network.mode,
+        "shut down the VM before you switch its network between NAT and Off"
+    );
+    let ports = network.prepare(&vm.network.forwards)?;
+    let folders = shares.prepare(&vm.shares)?;
+    let old = std::mem::replace(&mut lease.vm, vm);
+    if let Err(error) = lease.save() {
+        lease.vm = old;
+        return Err(error);
+    }
+    // There is no way back from here, and the next boot gets everything.
+    let errors: Vec<_> = [network.commit(ports), shares.commit(folders)]
+        .into_iter()
+        .filter_map(Result::err)
+        .map(|error| {
+            tracing::warn!(?error, "the guest does not see a change yet");
+            format!("{error:#}")
+        })
+        .collect();
+    Ok((!errors.is_empty()).then(|| {
+        let reasons = errors.join(", and ");
+        format!("The change applies when the guest restarts, because {reasons}.")
+    }))
+}
+
+/// `lease` is only locked while the guest does not run, so that `edit` can
+/// change the VM.
 #[allow(clippy::too_many_arguments)]
 pub fn run(
-    lease: &mut Lease,
+    lease: &Mutex<Lease>,
     network: &NetworkSession,
     audio: &AudioSession,
     shares: &ShareSession,
@@ -331,13 +427,16 @@ pub fn run(
         display,
     };
     const REFUSED: &str = "cannot resume the VM, which stays suspended";
-    let saved = suspend::open(lease).context(REFUSED)?;
+    let mut guard = lock(lease);
+    let saved = suspend::open(&mut guard).context(REFUSED)?;
     let resumed = saved.is_some();
     let (mut machine, mut board, origin) = match saved {
-        Some(reader) => resume(lease, &sessions, reader).context(REFUSED)?,
-        None => boot(lease, &sessions)?,
+        Some(reader) => resume(&mut guard, &sessions, reader).context(REFUSED)?,
+        None => boot(&mut guard, &sessions)?,
     };
-    tracing::info!(id=%lease.vm.id,resumed,installed=lease.vm.installed,cpus=machine.cpus,display=?lease.vm.display,shares=shares.is_active(),clipboard=?lease.vm.clipboard,"starting VM");
+    let vm = &guard.vm;
+    tracing::info!(id=%vm.id,resumed,installed=vm.installed,cpus=machine.cpus,display=?vm.display,shares=vm.shares.len(),clipboard=?vm.clipboard,"starting VM");
+    drop(guard);
     // Let the console open with the picture and size that the guest left.
     if resumed && let Some(gpu) = board.pci.gpu.as_mut().filter(|g| g.activated()) {
         let mut frame = Vec::new();
@@ -360,9 +459,10 @@ pub fn run(
         if exit != Exit::Suspended {
             break exit;
         }
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         display.suspending.store(1, Ordering::Release);
-        let saved = suspend::save(&mut machine, &mut board, lease, &origin, &|done, total| {
+        let mut lease = lock(lease);
+        let saved = suspend::save(&mut machine, &mut board, &lease, &origin, &|done, total| {
             let percent = (done * 100 / total.max(1)) as u32;
             display.suspending.store(1 + percent, Ordering::Release);
         });

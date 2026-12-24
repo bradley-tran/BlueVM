@@ -3,7 +3,8 @@ use iced_test::Simulator;
 
 fn click(app: &mut App, button: &str) {
     let mut ui = Simulator::new(app.view());
-    if matches!(button, "Add TCP forward" | "Add shared folder" | "Remove") {
+    let scrolled = matches!(button, "Add port forward" | "Add shared folder" | "Remove");
+    if scrolled && app.page == Page::Edit {
         ui.point_at(iced::Point::new(480., 340.));
         ui.simulate([iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
             delta: iced::mouse::ScrollDelta::Lines { x: 0., y: -60. },
@@ -96,7 +97,7 @@ fn edit_and_preserve_disabled_forwards() {
     );
     assert_eq!(app.form.mode, NetworkMode::Off);
     drop(app.update(Msg::Network(NetworkMode::Nat)));
-    click(&mut app, "Add TCP forward");
+    click(&mut app, "Add port forward");
     assert!(app.form.network().is_err());
     drop(app.update(Msg::HostPort(0, "2222".into())));
     drop(app.update(Msg::GuestPort(0, "22".into())));
@@ -169,7 +170,6 @@ fn running_controls() {
     assert!(ui.find("Open console").is_ok());
     assert!(ui.find("Suspend").is_ok());
     assert!(ui.find("Delete VM").is_err());
-    assert!(ui.find("Settings").is_err());
     assert!(
         ui.find("32 GiB    ·    Sparse RAW    ·    12.7 GiB used")
             .is_ok()
@@ -185,6 +185,49 @@ fn running_controls() {
     click(&mut app, "Reclaim space");
     assert_eq!(app.notice.as_deref(), Some("Freeing unused disk space…"));
     assert!(Simulator::new(app.view()).find("Reclaim space").is_err());
+}
+
+#[test]
+fn running_vm_changes_only_forwards_and_folders() {
+    let mut app = library(true);
+    app.items[0].vm.network = Network {
+        mode: NetworkMode::Nat,
+        forwards: vec!["2222:22".parse().unwrap(), "5353:53/udp".parse().unwrap()],
+    };
+    click(&mut app, "Settings");
+    assert_eq!(app.page, Page::EditRunning);
+    assert_eq!(app.form.network().unwrap(), app.items[0].vm.network);
+    let mut ui = Simulator::new(app.view());
+    for label in ["Port forwards", "Shared folders", "Save settings"] {
+        assert!(ui.find(label).is_ok(), "{label}");
+    }
+    for label in ["Hardware", "Display", "Adapter", "Installation ISO"] {
+        assert!(ui.find(label).is_err(), "{label}");
+    }
+    drop(ui);
+
+    // The same ports can be used once for each protocol.
+    click(&mut app, "Add port forward");
+    drop(app.update(Msg::HostPort(2, "2222".into())));
+    drop(app.update(Msg::GuestPort(2, "22".into())));
+    assert!(app.form.network().is_err());
+    drop(app.update(Msg::ForwardProtocol(2, Protocol::Udp)));
+    assert_eq!(
+        app.form.network().unwrap().forwards[2],
+        "2222:22/udp".parse().unwrap()
+    );
+    click(&mut app, "Add shared folder");
+    assert!(app.form.shares().is_err());
+    drop(app.update(Msg::ShareName(0, "docs".into())));
+    drop(app.update(Msg::SharePath(0, r"C:\Docs".into())));
+
+    // Drop the Task before it can reach a runner.
+    click(&mut app, "Save settings");
+    assert!(app.pending);
+    assert_eq!(app.notice.as_deref(), Some("Applying the changes…"));
+    let id = app.selection.unwrap();
+    drop(app.update(Msg::Completed(Ok((id, "Settings saved.".into())))));
+    assert_eq!(app.page, Page::Home);
 }
 
 #[test]
@@ -417,6 +460,7 @@ fn render_views() {
         "running",
         "create",
         "settings",
+        "settings-running",
         "snapshots",
         "restore",
         "installed",
@@ -445,10 +489,11 @@ fn render_views() {
 }
 
 fn render_view(name: &str) {
-    let mut app = library(name == "running");
+    let running = matches!(name, "running" | "settings-running");
+    let mut app = library(running);
     app.items[0].vm.network = Network {
         mode: NetworkMode::Nat,
-        forwards: vec!["2222:22".parse().unwrap()],
+        forwards: vec!["2222:22".parse().unwrap(), "5353:53/udp".parse().unwrap()],
     };
     app.items[0].vm.shares = vec![SharedFolder {
         name: "docs".into(),
@@ -463,7 +508,7 @@ fn render_view(name: &str) {
         let mut second = app.items[0].clone();
         second.vm.name = "Development".into();
         second.vm.id = Uuid::new_v4();
-        second.state = if name != "running" {
+        second.state = if !running {
             State::Running
         } else {
             State::Stopped
@@ -496,7 +541,7 @@ fn render_view(name: &str) {
         });
         item.error = Some("The virtual disk has no Linux system that BlueVM can start. It contains Btrfs, which BlueVM cannot read. BlueVM started the installer again. Complete the installation with /boot on an ext4 partition, without encryption or LVM.".into());
     }
-    if name == "running" {
+    if running {
         app.items[0].vm.installed = true
     }
     if matches!(name, "suspended" | "discard") {
@@ -507,6 +552,7 @@ fn render_view(name: &str) {
         "discard" => Page::Discard,
         "create" | "unverified" | "refused" => Page::Create,
         "settings" => Page::Edit,
+        "settings-running" => Page::EditRunning,
         "snapshots" => {
             with_snapshots(&mut app);
             Page::Snapshots
@@ -555,7 +601,7 @@ fn render_view(name: &str) {
                 size,
                 app.view(),
             );
-            let path = format!("../../target/ui/v016-{name}-{mode}-{label}");
+            let path = format!("../../target/ui/v018-{name}-{mode}-{label}");
             assert!(
                 ui.snapshot(&theme).unwrap().matches_image(&path).unwrap(),
                 "Remove stale snapshot to review changes to {path}"

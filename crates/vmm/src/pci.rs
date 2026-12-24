@@ -45,7 +45,7 @@ pub struct SavedPci {
     net: Option<SavedNet>,
     tablet: SavedTablet,
     sound: Option<SavedSound>,
-    fs: Option<SavedFs>,
+    pub fs: Option<SavedFs>,
     gpu: Option<SavedGpu>,
     serial: SavedSerial,
     rng: SavedRng,
