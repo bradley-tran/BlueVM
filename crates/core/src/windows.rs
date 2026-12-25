@@ -47,7 +47,11 @@ pub const DEFAULT_CPUS: u32 = 4;
 pub const DEFAULT_MEMORY_MIB: u32 = 6144;
 pub const DEFAULT_DISK_GIB: u32 = 64;
 
-pub const LICENSE_NOTE: &str = "You need your own Windows license. BlueVM skips the check for a TPM and Secure Boot, and Microsoft does not support such installations. BlueVM 0.21 and older stop listing this library once it has a VM with Windows.";
+pub(crate) const LICENSE_NOTE: &str = "You need your own Windows license.";
+pub(crate) const UNSUPPORTED_NOTE: &str = "Without a TPM and Secure Boot, BlueVM skips Setup's check for them, and Microsoft does not support such installations.";
+pub(crate) const ENCRYPTION_NOTE: &str = "Windows can encrypt its disk by itself, for example once someone signs in with a Microsoft account. Keep the recovery key (https://aka.ms/myrecoverykey).";
+pub(crate) const VERSION_WARNING: &str =
+    "BlueVM 0.21 and older stop listing this library once it has a VM with Windows.";
 pub const IMAGE_WARNING: &str = "BlueVM cannot verify this image. Compare its SHA-256 with the one on Microsoft's download page before you install.";
 pub const UNTESTED: &str = "BlueVM is only tested with Windows 11.";
 pub const NEEDS_UEFI: &str = "Windows needs UEFI firmware.";

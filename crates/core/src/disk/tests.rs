@@ -149,7 +149,7 @@ fn clone_error_does_not_publish_a_partial_disk() -> Result<()> {
             .kind(),
         io::ErrorKind::StorageFull
     );
-    assert_eq!(lib.list()?.len(), 1);
+    assert_eq!(lib.list()?.vms.len(), 1);
     assert_eq!(fs::read_dir(temp.path())?.count(), 2);
     assert!(!lib.busy(id));
     Ok(())

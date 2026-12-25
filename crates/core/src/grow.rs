@@ -92,7 +92,7 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CloneOptions, DISK, tests::sample};
+    use crate::{Changes, CloneOptions, DISK, tests::sample};
     use std::{fs::OpenOptions, ops::ControlFlow};
 
     const GIB: u64 = 1 << 30;
@@ -107,7 +107,14 @@ mod tests {
     }
 
     fn resize(lib: &Library, id: Uuid, gib: u32) -> Result<Vm> {
-        lib.set_resources(id, None, None, None, None, None, None, Some(gib))
+        let disk_gib = Some(gib);
+        lib.set_resources(
+            id,
+            Changes {
+                disk_gib,
+                ..Default::default()
+            },
+        )
     }
 
     fn write(lib: &Library, id: Uuid, at: u64, value: u8) -> Result<()> {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    AudioMode, ClipboardMode, CloneOptions, CloneProgress, CustomIso, DISK, DisplayMode,
-    InstallerId, InventoryError, Network, NetworkMode, Resolution, SharedFolder, Windows,
+    AudioMode, Changes, ClipboardMode, CloneOptions, CloneProgress, CustomIso, DISK, DisplayMode,
+    InstallerId, InventoryError, Network, NetworkMode, Resolution, Security, SharedFolder, Windows,
     control::{self, State},
 };
 use std::ops::ControlFlow::{self, Break, Continue};
@@ -188,7 +188,7 @@ fn clone_holds_source_lease_and_publishes_only_after_last_callback() -> Result<(
                 if p.processed != 0 && (!at_end || p.processed == p.total) {
                     assert!(lib.busy(id));
                     assert!(lib.delete(id).is_err());
-                    assert_eq!(lib.list().unwrap().len(), 1);
+                    assert_eq!(lib.list().unwrap().vms.len(), 1);
                     return Break(());
                 }
                 Continue(())
@@ -237,7 +237,7 @@ fn clone_rejects_invalid_sources_and_options_before_copying() -> Result<()> {
     lease.save()?;
     drop(lease);
     reject(options("Copy", None));
-    assert_eq!(lib.list()?.len(), 1);
+    assert_eq!(lib.list()?.vms.len(), 1);
     Ok(())
 }
 
@@ -252,16 +252,15 @@ fn rollback_preserves_branches_and_settings() -> Result<()> {
     write(&lib, id, 2)?;
     let b = lib.create_snapshot(id, "B".into())?;
     write(&lib, id, 3)?;
-    lib.set_resources(
-        id,
-        Some(3),
-        None,
-        Some(DisplayMode::Gpu),
-        Some(Resolution::FullHd),
-        Some(AudioMode::On),
-        Some(ClipboardMode::Bidirectional),
-        None,
-    )?;
+    let changes = Changes {
+        cpus: Some(3),
+        display: Some(DisplayMode::Gpu),
+        resolution: Some(Resolution::FullHd),
+        audio: Some(AudioMode::On),
+        clipboard: Some(ClipboardMode::Bidirectional),
+        ..Default::default()
+    };
+    lib.set_resources(id, changes)?;
     let keep = lib.restore_snapshot(id, a.id, true)?.unwrap();
     check(&lib, id, 1)?;
     write(&lib, id, 4)?;
@@ -512,7 +511,11 @@ fn memory_brings_back_its_settings() -> Result<()> {
     });
     lease.save()?;
     drop(lease);
-    lib.set_resources(id, None, None, None, None, None, None, Some(32))?;
+    let larger = Changes {
+        disk_gib: Some(32),
+        ..Default::default()
+    };
+    lib.set_resources(id, larger)?;
     let vm = lib.get(id)?;
     assert_eq!(
         vm.restored_settings(&snapshot),
@@ -620,8 +623,8 @@ fn restored_memory_is_used_once_per_restore() -> Result<()> {
 /// Give the VM UEFI firmware with these variables.
 fn use_uefi(lib: &Library, id: Uuid, vars: &str) -> Result<()> {
     let mut lease = lib.acquire(id)?;
-    let uefi = Uefi::new();
-    fs::write(lease.dir.join(uefi.file()), vars)?;
+    let uefi = Uefi::new(Default::default());
+    fs::write(lease.dir.join(uefi.vars_file()), vars)?;
     lease.vm.uefi = Some(uefi);
     lease.vm.version = 3;
     lease.save()
@@ -719,6 +722,103 @@ fn failures_leave_no_uefi_variables_behind() -> Result<()> {
     lib.delete(id)
 }
 
+fn turn(lib: &Library, id: Uuid, tpm: Option<bool>, secure_boot: Option<bool>) -> Result<Vm> {
+    let changes = Changes {
+        tpm,
+        secure_boot,
+        ..Default::default()
+    };
+    lib.set_resources(id, changes)
+}
+/// Let the TPM of a VM remember this, and return what it remembered.
+fn use_tpm(lib: &Library, id: Uuid, value: u8) -> Result<Option<u8>> {
+    let path = lib.acquire(id)?.tpm().context("no TPM")?;
+    let (mut file, memory) = crate::TpmFile::open(&path)?;
+    file.write(&[value; crate::TPM_MEMORY])?;
+    Ok(memory.map(|memory| memory[0]))
+}
+
+#[test]
+fn a_tpm_goes_along_with_the_disk() -> Result<()> {
+    let (_temp, lib, id) = setup()?;
+    let error = turn(&lib, id, Some(true), None).unwrap_err().to_string();
+    assert_eq!(error, crate::SECURITY_NEEDS_UEFI);
+    use_uefi(&lib, id, "vars")?;
+    let none = lib.create_snapshot(id, "none".into())?;
+    let vm = turn(&lib, id, Some(true), None)?;
+    assert_eq!((vm.version, vm.security().tpm), (5, true));
+    assert_eq!(use_tpm(&lib, id, 1)?, None);
+    write(&lib, id, 1)?;
+    let one = lib.create_snapshot(id, "one".into())?;
+    assert_eq!(use_tpm(&lib, id, 2)?, Some(1));
+    check_files(&lib, id)?;
+    let copy = lib.clone_vm(id, options("Copy", None), proceed)?;
+    let old = lib.clone_vm(id, options("Old", Some(one.id)), proceed)?;
+    let direct = lib.clone_vm(id, options("None", Some(none.id)), proceed)?;
+    assert_eq!((copy.version, old.version, direct.version), (5, 5, 3));
+    assert_eq!(use_tpm(&lib, copy.id, 9)?, Some(2));
+    assert_eq!(use_tpm(&lib, old.id, 9)?, Some(1));
+    assert!(use_tpm(&lib, direct.id, 9).is_err());
+
+    // A restored snapshot also brings its TPM back, or none.
+    lib.restore_snapshot(id, one.id, false)?;
+    assert_eq!(use_tpm(&lib, id, 3)?, Some(1));
+    let vm = lib.get(id)?;
+    assert_eq!(vm.restored_settings(&one), [""; 0]);
+    assert_eq!(vm.restored_settings(&none), ["TPM: on → off"]);
+    lib.restore_snapshot(id, none.id, false)?;
+    let vm = lib.get(id)?;
+    assert_eq!((vm.version, vm.security().tpm), (5, false));
+    assert_eq!(vm.restored_settings(&one), ["TPM: off → on"]);
+    lib.restore_snapshot(id, one.id, false)?;
+    check_files(&lib, id)?;
+
+    // Off and on is a new TPM. The snapshot keeps its own.
+    turn(&lib, id, Some(false), Some(true))?;
+    check_files(&lib, id)?;
+    turn(&lib, id, Some(true), None)?;
+    assert_eq!(use_tpm(&lib, id, 4)?, None);
+    // The same setting again changes nothing.
+    turn(&lib, id, Some(true), Some(true))?;
+    assert_eq!(use_tpm(&lib, id, 5)?, Some(4));
+    lib.restore_snapshot(id, one.id, false)?;
+    assert_eq!(use_tpm(&lib, id, 5)?, Some(1));
+
+    // Older versions can read the VM again once nothing needs a newer one.
+    turn(&lib, id, Some(false), Some(false))?;
+    assert_eq!(lib.get(id)?.version, 5);
+    lib.delete_snapshot(id, one.id)?;
+    assert_eq!(lib.get(id)?.version, 3);
+    check_files(&lib, id)?;
+    for id in [id, copy.id, old.id, direct.id] {
+        lib.delete(id)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn failures_keep_the_tpm() -> Result<()> {
+    let (_temp, lib, id) = setup()?;
+    use_uefi(&lib, id, "vars")?;
+    let block = lib.dir(id).join("vm.tmp");
+    fs::create_dir(&block)?;
+    assert!(turn(&lib, id, Some(true), None).is_err());
+    fs::remove_dir(&block)?;
+    check_files(&lib, id)?;
+    turn(&lib, id, Some(true), None)?;
+    use_tpm(&lib, id, 1)?;
+    fs::create_dir(&block)?;
+    assert!(turn(&lib, id, Some(false), None).is_err());
+    fs::remove_dir(&block)?;
+    assert_eq!(use_tpm(&lib, id, 2)?, Some(1));
+    fs::remove_file(lib.acquire(id)?.tpm().unwrap())?;
+    let error = format!("{:#}", lib.create_snapshot(id, "s".into()).unwrap_err());
+    assert!(error.contains("TPM"), "{error}");
+    // There is a way out.
+    turn(&lib, id, Some(false), None)?;
+    lib.delete(id)
+}
+
 /// Version 0.20 and older must not start such a VM without its firmware.
 #[test]
 fn configuration_version_belongs_to_the_firmware() -> Result<()> {
@@ -727,7 +827,7 @@ fn configuration_version_belongs_to_the_firmware() -> Result<()> {
     let direct = lib.get(id)?;
     let uefi = |vm: &Vm| {
         let mut vm = vm.clone();
-        vm.uefi = Some(Uefi::new());
+        vm.uefi = Some(Uefi::new(Default::default()));
         vm
     };
     assert!(uefi(&direct).validate().is_err());
@@ -738,8 +838,22 @@ fn configuration_version_belongs_to_the_firmware() -> Result<()> {
     let own = mixed.uefi;
     snapshot(&mut mixed, own);
     assert!(mixed.validate().is_err());
-    snapshot(&mut mixed, Some(Uefi::new()));
+    snapshot(&mut mixed, Some(Uefi::new(Default::default())));
     mixed.validate()?;
+    // Each state has its own TPM.
+    let secure = Security {
+        tpm: true,
+        secure_boot: true,
+    };
+    let mut safe = mixed.clone();
+    safe.uefi = Some(Uefi::new(secure));
+    assert!(safe.validate().is_err());
+    safe.version = 5;
+    safe.validate()?;
+    let mut shared = Uefi::new(secure);
+    shared.tpm = safe.uefi.unwrap().tpm;
+    snapshot(&mut safe, Some(shared));
+    assert!(safe.validate().is_err());
     mixed.storage = None;
     mixed.validate()?;
     let json = serde_json::to_value(&mixed)?;
@@ -772,7 +886,7 @@ fn windows_has_its_own_configuration_version() -> Result<()> {
     });
     vm.version = 4;
     assert!(vm.validate().is_err());
-    vm.uefi = Some(Uefi::new());
+    vm.uefi = Some(Uefi::new(Default::default()));
     vm.validate()?;
     vm.version = 3;
     assert!(vm.validate().is_err());
@@ -782,7 +896,7 @@ fn windows_has_its_own_configuration_version() -> Result<()> {
         json["windows"],
         serde_json::json!({"drivers": "drivers.iso"})
     );
-    fs::write(lease.dir.join(vm.uefi.unwrap().file()), b"variables")?;
+    fs::write(lease.dir.join(vm.uefi.unwrap().vars_file()), b"variables")?;
     lease.commit(vm)?;
     drop(lease);
 

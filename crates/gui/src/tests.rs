@@ -61,7 +61,7 @@ fn library(running: bool) -> App {
         suspended: None,
         expand: false,
     };
-    drop(app.update(Msg::Loaded(Ok(vec![Item {
+    let item = Item {
         vm,
         state: if running {
             State::Running
@@ -70,7 +70,12 @@ fn library(running: bool) -> App {
         },
         error: None,
         used: Some(13_636_403_200),
-    }]))));
+        unencrypted: Vec::new(),
+    };
+    drop(app.update(Msg::Loaded(Ok(Inventory {
+        items: vec![item],
+        unreadable: Vec::new(),
+    }))));
     app
 }
 
@@ -328,9 +333,9 @@ fn search_resolution_and_invalid_fields() {
     let mut app = library(false);
     app.items[0].vm.resolution = Resolution::FullHd;
     drop(app.update(Msg::Search("BIA".into())));
-    assert_eq!(app.matching().count(), 1);
+    assert_eq!(app.matching().0.len(), 1);
     drop(app.update(Msg::Search("missing".into())));
-    assert_eq!(app.matching().count(), 0);
+    assert_eq!(app.matching().0.len(), 0);
     assert!(Simulator::new(app.view()).find("No matching VMs").is_ok());
     drop(app.update(Msg::Search(String::new())));
     click(&mut app, "Settings");
@@ -590,6 +595,8 @@ fn render_views() {
         "windows",
         "windows-installed",
         "windows-create",
+        "windows-settings",
+        "unreadable",
     ];
     // Drawing in software is slow, and the views do not depend on each other.
     // Drawing on the GPU from several threads can abort the process.
@@ -657,9 +664,9 @@ fn render_view(name: &str) {
             size_bytes: 3_322_363_904,
             sha256: "0123456789abcdef".repeat(4),
         });
-        item.error = Some("The virtual disk has no Linux system that BlueVM can start. It contains a Btrfs volume without a boot menu. BlueVM started the installer again. Complete the installation without encryption.".into());
+        item.error = Some("The virtual disk has no Linux system that BlueVM can start. It contains a Btrfs volume without a boot menu. BlueVM started the installer again. Complete the installation. If you encrypt the disk, /boot has to stay unencrypted.".into());
     }
-    if matches!(name, "windows" | "windows-installed") {
+    if matches!(name, "windows" | "windows-installed" | "windows-settings") {
         let vm = &mut app.items[0].vm;
         vm.name = "Windows".into();
         vm.installer_id = InstallerId::Other;
@@ -670,10 +677,13 @@ fn render_view(name: &str) {
             sha256: "0123456789abcdef".repeat(4),
         });
         vm.windows = Some(windows::Windows::new(windows::DRIVERS.filename.into()));
-        let vars = serde_json::json!({ "vars": Uuid::new_v4() });
-        vm.uefi = Some(serde_json::from_value(vars).unwrap());
         (vm.cpus, vm.memory_mib, vm.disk_gib) = (4, 6144, 64);
         vm.installed = name != "windows";
+        with_uefi(&mut app, Security::suggested(true));
+    }
+    if name == "unreadable" {
+        app.unreadable = vec![unreadable()];
+        app.selection = Some(app.unreadable[0].id);
     }
     if running {
         app.items[0].vm.installed = true
@@ -685,7 +695,7 @@ fn render_view(name: &str) {
     let page = match name {
         "discard" => Page::Discard,
         "create" | "unverified" | "uefi" | "refused" | "windows-create" => Page::Create,
-        "settings" => Page::Edit,
+        "settings" | "windows-settings" => Page::Edit,
         "settings-running" => Page::EditRunning,
         "snapshots" | "snapshots-running" => {
             with_snapshots(&mut app);
@@ -722,6 +732,9 @@ fn render_view(name: &str) {
         let drivers = PathBuf::from(r"D:\ISO").join(windows::DRIVERS.filename);
         drop(app.update(Msg::PickedDrivers(Some(drivers))));
     }
+    if name == "windows-settings" {
+        drop(app.update(Msg::Security(Security::default())));
+    }
     if name == "progress" {
         drop(app.update(Msg::Submit));
         app.clone_job
@@ -743,13 +756,85 @@ fn render_view(name: &str) {
                 size,
                 app.view(),
             );
-            let path = format!("../../target/ui/v022-{name}-{mode}-{label}");
+            let path = format!("../../target/ui/v023-{name}-{mode}-{label}");
             assert!(
                 ui.snapshot(&theme).unwrap().matches_image(&path).unwrap(),
                 "Remove stale snapshot to review changes to {path}"
             );
         }
     }
+}
+
+fn with_uefi(app: &mut App, security: Security) {
+    let vm = &mut app.items[0].vm;
+    let mut uefi = serde_json::json!({ "vars": Uuid::new_v4() });
+    uefi["secure_boot"] = security.secure_boot.into();
+    if security.tpm {
+        uefi["tpm"] = serde_json::json!(Uuid::new_v4());
+    }
+    vm.uefi = Some(serde_json::from_value(uefi).unwrap());
+    assert_eq!(vm.security(), security);
+}
+
+#[test]
+fn a_tpm_is_not_removed_without_a_warning() {
+    let mut app = library(false);
+    let shows = |app: &App, text: &str| Simulator::new(app.view()).find(text).is_ok();
+    drop(app.update(Msg::Navigate(Page::Edit)));
+    assert!(!shows(&app, "TPM"));
+    with_uefi(&mut app, Security::suggested(false));
+    drop(app.update(Msg::Navigate(Page::Edit)));
+    click(&mut app, "TPM");
+    click(&mut app, "Secure Boot");
+    assert!(app.form.security.is_complete());
+    assert!(!shows(&app, bluevm_core::TPM_OFF_WARNING));
+
+    with_uefi(&mut app, Security::suggested(true));
+    drop(app.update(Msg::Navigate(Page::Edit)));
+    assert!(!shows(&app, bluevm_core::TPM_OFF_WARNING));
+    click(&mut app, "TPM");
+    assert!(shows(&app, bluevm_core::TPM_OFF_WARNING));
+    click(&mut app, "TPM");
+    assert!(!shows(&app, bluevm_core::TPM_OFF_WARNING));
+}
+
+fn unreadable() -> Unreadable {
+    Unreadable {
+        id: Uuid::new_v4(),
+        name: Some("Future".into()),
+        reason: "A newer version of BlueVM has changed this VM. Use that version for it.".into(),
+    }
+}
+
+#[test]
+fn unreadable_vms_are_listed_but_cannot_be_used() {
+    let mut app = library(false);
+    let vm = unreadable();
+    let found = |items: &[Item]| Inventory {
+        items: items.to_vec(),
+        unreadable: vec![vm.clone()],
+    };
+    let items = app.items.clone();
+    drop(app.update(Msg::Loaded(Ok(found(&items)))));
+    assert_eq!(app.selected().unwrap().vm.name, "Debian");
+    click(&mut app, "Future");
+    assert!(app.selected().is_none());
+    let shows = |app: &App, text: &str| Simulator::new(app.view()).find(text).is_ok();
+    assert!(shows(&app, &vm.reason) && !shows(&app, "Start VM") && !shows(&app, "Delete VM"));
+    // It stays selected, and nothing can happen to it.
+    drop(app.update(Msg::Loaded(Ok(found(&items)))));
+    assert!(shows(&app, &vm.reason));
+    // Its name stays taken.
+    drop(app.update(Msg::Navigate(Page::Create)));
+    drop(app.update(Msg::Name("future".into())));
+    assert!(app.name_error().unwrap().contains("already exists"));
+    assert_eq!(app.clone_name("Future"), "Future copy");
+    // Without other VMs, it is still there.
+    let (mut app, _) = App::new();
+    drop(app.update(Msg::Loaded(Ok(found(&[])))));
+    assert!(shows(&app, &vm.reason));
+    drop(app.update(Msg::Search("deb".into())));
+    assert!(shows(&app, "No matching VMs"));
 }
 
 #[test]
@@ -851,13 +936,15 @@ fn firmware_follows_the_image_until_chosen() {
     };
     choose(&mut app, "mint.iso", custom("Linux Mint", true));
     assert_eq!(app.form.firmware, Firmware::Direct);
-    assert!(can_submit(&app) && !shows(&app, bluevm_core::UEFI_WARNING));
+    let notes = Firmware::Uefi.notes(Security::default(), false);
+    assert!(can_submit(&app) && !shows(&app, notes[0]) && !shows(&app, "Secure Boot"));
 
     // The suggestion for one image does not stay for the next.
     choose(&mut app, "odd.iso", custom("Odd Linux", false));
     assert_eq!(app.form.firmware, Firmware::Uefi);
     assert!(can_submit(&app));
-    assert!(shows(&app, bluevm_core::NEEDS_UEFI) && shows(&app, bluevm_core::UEFI_WARNING));
+    assert!(shows(&app, bluevm_core::NEEDS_UEFI) && notes.iter().all(|note| shows(&app, note)));
+    assert_eq!(app.form.security, Security::default());
     choose(&mut app, "mint.iso", custom("Linux Mint", true));
     assert_eq!(app.form.firmware, Firmware::Direct);
 
@@ -897,6 +984,18 @@ fn windows_needs_drivers_and_gets_its_own_defaults() {
     let expected = (Firmware::Uefi, 4, "6144".to_string(), "64".to_string());
     assert_eq!(values(&app), expected);
     assert_eq!(app.form.resource_warning(), None);
+    assert!(app.form.security.is_complete());
+    // The choice stays with another image.
+    click(&mut app, "Secure Boot");
+    let off = Security {
+        tpm: true,
+        secure_boot: false,
+    };
+    detected(&mut app, windows_iso(true));
+    assert_eq!(app.form.security, off);
+    for note in Firmware::Uefi.notes(off, true) {
+        assert!(Simulator::new(app.view()).find(note).is_ok(), "{note}");
+    }
     drop(app.update(Msg::AllowUnverified(true)));
     let creates = |app: &App| {
         let mut ui = Simulator::new(app.view());

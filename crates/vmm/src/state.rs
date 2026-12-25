@@ -1,31 +1,37 @@
 //! The saved state file. A preamble page is followed by packed non-zero guest
 //! pages, device blobs and a JSON header. Disk I/O bypasses the Windows cache
 //! so that saving a large VM does not push other programs out of memory.
+//!
+//! Memory contains secrets, such as the keys of encrypted disks. Since v0.23
+//! everything but the preamble is encrypted.
+use crate::lock;
 use anyhow::{Context, Result, ensure};
+use bluevm_core::{
+    ENCRYPTED_STATE,
+    secret::{Key, Nonce, Tag},
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs::{File, OpenOptions},
     os::windows::fs::{FileExt, OpenOptionsExt},
     path::Path,
-    sync::mpsc::sync_channel,
+    sync::Mutex,
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
 
-/// Change this whenever a saved device or the file layout changes. Guest
-/// memory is only valid together with exactly these devices.
-const NEWEST_FORMAT: u32 = 5;
-/// v0.16 and v0.17. Everything that their states lack has a default.
+// Guest memory is only valid together with exactly the saved devices. A new
+// number is needed whenever they or the file layout change.
+//
+// 2: v0.16 and v0.17. Everything that their states lack has a default.
+// 3: v0.18 to v0.22 without firmware
+// 4: v0.21 and v0.22 with UEFI firmware
+// 5: v0.22 with a Windows guest
+// 6: `ENCRYPTED_STATE`, v0.23 for all VMs
 const OLDEST_FORMAT: u32 = 2;
-/// What v0.18 and newer write for a VM without firmware.
-pub const DIRECT: u32 = 3;
-/// v0.21 with the devices of UEFI firmware.
-pub const UEFI: u32 = 4;
-/// v0.22 with a Windows guest: Hyper-V features and SATA drives.
-pub const WINDOWS: u32 = 5;
 const MAGIC: [u8; 8] = *b"BLUEVMST";
 const PAGE: usize = 4096;
 const CHUNK_PAGES: usize = 1024;
-const BUFFERS: usize = 3;
+const WORKERS: usize = 3;
 const MAX_HEADER: u64 = 1 << 30;
 
 #[derive(Clone)]
@@ -54,7 +60,11 @@ struct Header<T> {
     memory: u64,
     runs: Vec<Run>,
     blobs: Vec<u64>,
+    /// CRC32C of each chunk, if the file is not encrypted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     chunks: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<Tag>,
     state: T,
 }
 
@@ -117,11 +127,86 @@ fn read_all(file: &File, mut at: u64, mut data: &mut [u8]) -> std::io::Result<()
     Ok(())
 }
 
-/// Write a complete, flushed file. The caller renames it into place, and
-/// removes it after an error. `progress` receives pages written and in total.
+/// Split pages in file order into chunks for the threads: number of the chunk,
+/// and its pages.
+struct Chunks<I> {
+    pages: I,
+    next: usize,
+    total: usize,
+}
+impl<I: Iterator> Chunks<I> {
+    fn new(pages: I, total: usize) -> Mutex<Self> {
+        let next = 0;
+        Mutex::new(Self { pages, next, total })
+    }
+}
+impl<I: Iterator> Iterator for Chunks<I> {
+    type Item = (usize, Vec<I::Item>);
+    fn next(&mut self) -> Option<Self::Item> {
+        let left = self.total.checked_sub(self.next * CHUNK_PAGES)?;
+        let pages: Vec<_> = self.pages.by_ref().take(left.min(CHUNK_PAGES)).collect();
+        self.next += 1;
+        (!pages.is_empty()).then(|| (self.next - 1, pages))
+    }
+}
+
+/// Handle all chunks on several threads, and return the results in order.
+/// Encryption then does not hold up the drive.
+fn for_each_chunk<I: Iterator + Send, W: Send, R: Send>(
+    chunks: &Mutex<Chunks<I>>,
+    workers: Vec<W>,
+    work: impl Fn(&mut W, usize, Vec<I::Item>) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    let run = |mut worker: W| {
+        let mut results = Vec::new();
+        loop {
+            let chunk = lock(chunks).next();
+            let Some((index, pages)) = chunk else {
+                return Ok(results);
+            };
+            match work(&mut worker, index, pages) {
+                Ok(result) => results.push((index, result)),
+                Err(error) => {
+                    // The others need not go on.
+                    lock(chunks).total = 0;
+                    return Err(error);
+                }
+            }
+        }
+    };
+    let mut results = std::thread::scope(|scope| {
+        let threads: Vec<_> = workers
+            .into_iter()
+            .map(|worker| scope.spawn(|| run(worker)))
+            .collect();
+        let mut all = Vec::new();
+        for thread in threads {
+            all.extend(
+                thread
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("a thread for the saved state panicked"))??,
+            );
+        }
+        anyhow::Ok(all)
+    })?;
+    results.sort_by_key(|(index, _)| *index);
+    Ok(results.into_iter().map(|(_, result)| result).collect())
+}
+
+/// The key belongs to one file, so the number of a chunk is only used once.
+fn nonce(chunk: u64) -> Nonce {
+    let mut nonce = Nonce::default();
+    nonce[..8].copy_from_slice(&chunk.to_le_bytes());
+    nonce
+}
+const HEADER: u64 = u64::MAX;
+
+/// Write a complete, flushed file, encrypted with a key that no other file has.
+/// The caller renames it into place, and removes it after an error. `progress`
+/// receives pages written and in total.
 pub fn write<T: Serialize>(
     path: &Path,
-    format: u32,
+    key: &Key,
     memory: &[u8],
     blobs: &[&[u8]],
     state: T,
@@ -137,75 +222,63 @@ pub fn write<T: Serialize>(
         .context("reserve disk space for the saved state")?;
 
     // Every source page in file order. Only a blob's last page can be short.
-    let mut source = runs
+    let source = runs
         .iter()
         .flat_map(|r| memory[r.0 as usize * PAGE..][..r.1 as usize * PAGE].chunks(PAGE))
         .chain(blobs.iter().flat_map(|b| b.chunks(PAGE)));
-    let mut chunks = Vec::with_capacity(pages.div_ceil(CHUNK_PAGES));
-    // Gather and checksum pages here while a second thread writes them.
-    std::thread::scope(|scope| -> Result<()> {
-        let (full_tx, full_rx) = sync_channel::<(Buffer, usize)>(BUFFERS);
-        let (free_tx, free_rx) = sync_channel::<Buffer>(BUFFERS);
-        for _ in 0..BUFFERS {
-            let _ = free_tx.send(Buffer::new(CHUNK_PAGES));
-        }
-        let file = &file;
-        let writer = scope.spawn(move || -> std::io::Result<()> {
-            let mut done = 0;
-            for (mut buffer, count) in full_rx {
-                write_all(file, ((done + 1) * PAGE) as u64, buffer.bytes(count))?;
-                done += count;
-                progress(done as u64, pages as u64);
-                let _ = free_tx.send(buffer);
-            }
-            Ok(())
-        });
-        let mut left = pages;
-        while left != 0 {
-            let count = left.min(CHUNK_PAGES);
-            // The writer drops its end after an error, which join reports.
-            let Ok(mut buffer) = free_rx.recv() else {
-                break;
-            };
-            let data = buffer.bytes(count);
-            for (dst, src) in data.as_chunks_mut::<PAGE>().0.iter_mut().zip(&mut source) {
+    let workers = (0..WORKERS)
+        .map(|_| Ok((key.duplicate()?, Buffer::new(CHUNK_PAGES))))
+        .collect::<Result<_>>()?;
+    let done = Mutex::new(0);
+    let tags = for_each_chunk(
+        &Chunks::new(source, pages),
+        workers,
+        |(key, buffer), index, source| {
+            let data = buffer.bytes(source.len());
+            for (dst, src) in data.as_chunks_mut::<PAGE>().0.iter_mut().zip(&source) {
                 dst[..src.len()].copy_from_slice(src);
                 dst[src.len()..].fill(0);
             }
-            chunks.push(crc32c::crc32c(data));
-            if full_tx.send((buffer, count)).is_err() {
-                break;
-            }
-            left -= count;
-        }
-        drop(full_tx);
-        writer
-            .join()
-            .map_err(|_| anyhow::anyhow!("saved state writer panicked"))?
-            .context("write the saved state")
-    })?;
+            let tag = key.encrypt(nonce(index as u64), &[], data)?;
+            let at = (index * CHUNK_PAGES + 1) * PAGE;
+            write_all(&file, at as u64, data).context("write the saved state")?;
+            let mut done = lock(&done);
+            *done += source.len() as u64;
+            progress(*done, pages as u64);
+            Ok(tag)
+        },
+    )?;
 
     let header = serde_json::to_vec(&Header {
         memory: memory.len() as u64,
         runs,
         blobs: blobs.iter().map(|b| b.len() as u64).collect(),
-        chunks,
+        chunks: Vec::new(),
+        tags,
         state,
     })?;
     let mut buffer = Buffer::new(header.len().div_ceil(PAGE).max(1));
     let count = buffer.0.len();
     let at = ((pages + 1) * PAGE) as u64;
-    buffer.bytes(count)[..header.len()].copy_from_slice(&header);
-    write_all(&file, at, buffer.bytes(count)).context("write the saved state")?;
-    // Without this page the file is not recognized, so it goes last.
     let mut first = Buffer::new(1);
     let page = first.bytes(1);
     page[..8].copy_from_slice(&MAGIC);
-    page[8..12].copy_from_slice(&format.to_le_bytes());
-    page[12..16].copy_from_slice(&crc32c::crc32c(&header).to_le_bytes());
+    page[8..12].copy_from_slice(&ENCRYPTED_STATE.to_le_bytes());
     page[16..24].copy_from_slice(&at.to_le_bytes());
     page[24..32].copy_from_slice(&(header.len() as u64).to_le_bytes());
+    let data = &mut buffer.bytes(count)[..header.len()];
+    data.copy_from_slice(&header);
+    let tag = key.encrypt(nonce(HEADER), &page[..32], data)?;
+    page[32..48].copy_from_slice(&tag);
+    let stored = key.stored();
+    page[48..52].copy_from_slice(&(stored.len() as u32).to_le_bytes());
+    page[52..]
+        .get_mut(..stored.len())
+        .context("the key is too long")?
+        .copy_from_slice(stored);
+    write_all(&file, at, buffer.bytes(count)).context("write the saved state")?;
     file.sync_all().context("flush the saved state")?;
+    // Without this page the file is not recognized, so it goes last.
     write_all(&file, 0, first.bytes(1)).context("write the saved state")?;
     file.sync_all().context("flush the saved state")?;
     Ok(at + (count * PAGE) as u64)
@@ -214,6 +287,8 @@ pub fn write<T: Serialize>(
 pub struct Reader<T> {
     file: File,
     header: Header<T>,
+    /// For encrypted files.
+    key: Option<Key>,
 }
 
 const DAMAGED: &str = "the saved state is damaged";
@@ -230,7 +305,7 @@ impl<T: DeserializeOwned> Reader<T> {
         let long = |at: usize| u64::from_le_bytes(page[at..at + 8].try_into().unwrap());
         ensure!(page[..8] == MAGIC, DAMAGED);
         ensure!(
-            (OLDEST_FORMAT..=NEWEST_FORMAT).contains(&word(8)),
+            (OLDEST_FORMAT..=ENCRYPTED_STATE).contains(&word(8)),
             "another version of BlueVM saved this state. Resume it with that version"
         );
         let (crc, at, size) = (word(12), long(16), long(24));
@@ -243,15 +318,29 @@ impl<T: DeserializeOwned> Reader<T> {
         );
         let mut buffer = Buffer::new(pages as usize);
         read_all(&file, at, buffer.bytes(pages as usize)).context("read the saved state")?;
-        let bytes = &buffer.bytes(pages as usize)[..size as usize];
-        ensure!(crc32c::crc32c(bytes) == crc, DAMAGED);
+        let bytes = &mut buffer.bytes(pages as usize)[..size as usize];
+        let key = if word(8) == ENCRYPTED_STATE {
+            let stored = page[52..].get(..word(48) as usize).context(DAMAGED)?;
+            let key = Key::open(stored).context("the saved state is encrypted")?;
+            let tag = page[32..48].try_into().unwrap();
+            key.decrypt(nonce(HEADER), &page[..32], bytes, &tag)
+                .context(DAMAGED)?;
+            Some(key)
+        } else {
+            ensure!(crc32c::crc32c(bytes) == crc, DAMAGED);
+            None
+        };
         let header: Header<T> = serde_json::from_slice(bytes).context(DAMAGED)?;
+        let checks = match key {
+            Some(_) => header.tags.len(),
+            None => header.chunks.len(),
+        };
         ensure!(
             at == (header.pages() + 1) * PAGE as u64
-                && header.chunks.len() as u64 == header.pages().div_ceil(CHUNK_PAGES as u64),
+                && checks as u64 == header.pages().div_ceil(CHUNK_PAGES as u64),
             DAMAGED
         );
-        Ok(Self { file, header })
+        Ok(Self { file, header, key })
     }
 
     pub fn state(&self) -> &T {
@@ -286,53 +375,33 @@ impl<T: DeserializeOwned> Reader<T> {
             (rest, position) = (after, start + len);
         }
         targets.extend(blobs.iter_mut().map(Vec::as_mut_slice));
-        let mut target = targets.into_iter().flat_map(|t| t.chunks_mut(PAGE));
-        let total = header.pages();
-        std::thread::scope(|scope| -> Result<()> {
-            let (full_tx, full_rx) = sync_channel::<(Buffer, usize)>(BUFFERS);
-            let (free_tx, free_rx) = sync_channel::<Buffer>(BUFFERS);
-            for _ in 0..BUFFERS {
-                let _ = free_tx.send(Buffer::new(CHUNK_PAGES));
-            }
-            let reader = scope.spawn(move || -> std::io::Result<()> {
-                let mut done = 0;
-                while done != total {
-                    let count = (total - done).min(CHUNK_PAGES as u64);
-                    let Ok(mut buffer) = free_rx.recv() else {
-                        break;
-                    };
-                    let bytes = buffer.bytes(count as usize);
-                    read_all(file, (done + 1) * PAGE as u64, bytes)?;
-                    done += count;
-                    if full_tx.send((buffer, count as usize)).is_err() {
-                        break;
-                    }
+        let target = targets.into_iter().flat_map(|t| t.chunks_mut(PAGE));
+        let (tags, sums) = (&header.tags, &header.chunks);
+        let workers = (0..WORKERS)
+            .map(|_| {
+                let key = self.key.as_ref().map(Key::duplicate).transpose()?;
+                Ok((key, Buffer::new(CHUNK_PAGES)))
+            })
+            .collect::<Result<_>>()?;
+        for_each_chunk(
+            &Chunks::new(target, header.pages() as usize),
+            workers,
+            |(key, buffer), index, target| {
+                let data = buffer.bytes(target.len());
+                let at = (index * CHUNK_PAGES + 1) * PAGE;
+                read_all(file, at as u64, data).context("read the saved state")?;
+                match key {
+                    Some(key) => key
+                        .decrypt(nonce(index as u64), &[], data, &tags[index])
+                        .context(DAMAGED)?,
+                    None => ensure!(crc32c::crc32c(data) == sums[index], DAMAGED),
                 }
-                Ok(())
-            });
-            let mut done = 0;
-            let mut damaged = false;
-            for (&crc, (mut buffer, count)) in header.chunks.iter().zip(&full_rx) {
-                let data = buffer.bytes(count);
-                if crc32c::crc32c(data) != crc {
-                    damaged = true;
-                    break;
-                }
-                for (src, dst) in data.as_chunks::<PAGE>().0.iter().zip(&mut target) {
+                for (src, dst) in data.as_chunks::<PAGE>().0.iter().zip(target) {
                     dst.copy_from_slice(&src[..dst.len()]);
                 }
-                done += count as u64;
-                let _ = free_tx.send(buffer);
-            }
-            // Unblock the reader before waiting for it.
-            drop((full_rx, free_tx));
-            reader
-                .join()
-                .map_err(|_| anyhow::anyhow!("saved state reader panicked"))?
-                .context("read the saved state")?;
-            ensure!(!damaged && done == total, DAMAGED);
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         Ok((self.header.state, blobs))
     }
 }
@@ -404,44 +473,99 @@ mod tests {
         memory
     }
 
+    /// What v0.16 to v0.22 wrote.
+    fn write_old<T: Serialize>(
+        path: &Path,
+        format: u32,
+        memory: &[u8],
+        blobs: &[&[u8]],
+        state: T,
+    ) -> Result<()> {
+        let runs = scan(memory);
+        let mut data = Vec::new();
+        for run in &runs {
+            data.extend(&memory[run.0 as usize * PAGE..][..run.1 as usize * PAGE]);
+        }
+        for blob in blobs {
+            data.extend(*blob);
+            data.resize(data.len().next_multiple_of(PAGE), 0);
+        }
+        #[derive(Serialize)]
+        struct Old<T> {
+            memory: u64,
+            runs: Vec<Run>,
+            blobs: Vec<u64>,
+            chunks: Vec<u32>,
+            state: T,
+        }
+        let header = serde_json::to_vec(&Old {
+            memory: memory.len() as u64,
+            runs,
+            blobs: blobs.iter().map(|b| b.len() as u64).collect(),
+            chunks: data
+                .chunks(CHUNK_PAGES * PAGE)
+                .map(crc32c::crc32c)
+                .collect(),
+            state,
+        })?;
+        let mut file = vec![0; PAGE];
+        file[..8].copy_from_slice(&MAGIC);
+        file[8..12].copy_from_slice(&format.to_le_bytes());
+        file[12..16].copy_from_slice(&crc32c::crc32c(&header).to_le_bytes());
+        file[16..24].copy_from_slice(&((PAGE + data.len()) as u64).to_le_bytes());
+        file[24..32].copy_from_slice(&(header.len() as u64).to_le_bytes());
+        file.extend(data);
+        file.extend(header);
+        file.resize(file.len().next_multiple_of(PAGE), 0);
+        Ok(std::fs::write(path, file)?)
+    }
+
     #[test]
-    fn round_trip() {
-        let dir = tempfile::tempdir().unwrap();
+    fn round_trip() -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let path = dir.path().join("state");
         let memory = image();
         let blobs = [vec![7u8; 10_000], vec![], vec![9; PAGE]];
         let slices: Vec<&[u8]> = blobs.iter().map(Vec::as_slice).collect();
         let seen = AtomicU64::new(0);
-        let size = write(
-            &path,
-            DIRECT,
-            &memory,
-            &slices,
-            "devices".to_string(),
-            &|n, _| seen.store(n, Ordering::Relaxed),
-        )
-        .unwrap();
-        assert_eq!(size, std::fs::metadata(&path).unwrap().len());
+        let state = "devices".to_string();
+        let key = Key::create()?;
+        let size = write(&path, &key, &memory, &slices, state.clone(), &|n, _| {
+            seen.fetch_max(n, Ordering::Relaxed);
+        })?;
+        assert_eq!(size, std::fs::metadata(&path)?.len());
         assert_eq!(seen.load(Ordering::Relaxed), 200 + 1300 + 1 + 3 + 1);
         // Zero pages cost nothing.
         assert!(size < 1600 * PAGE as u64);
-        let reader = Reader::<String>::open(&path).unwrap();
-        assert_eq!(reader.state(), "devices");
-        let mut loaded = vec![0; memory.len()];
-        let (state, loaded_blobs) = reader.load(&mut loaded).unwrap();
-        assert_eq!((state.as_str(), &loaded_blobs[..]), ("devices", &blobs[..]));
-        assert!(loaded == memory);
-        let reader = Reader::<String>::open(&path).unwrap();
+        let check = |path: &Path| -> Result<()> {
+            let reader = Reader::<String>::open(path)?;
+            assert_eq!(reader.state(), "devices");
+            let mut loaded = vec![0; memory.len()];
+            let (state, loaded_blobs) = reader.load(&mut loaded)?;
+            assert_eq!((state.as_str(), &loaded_blobs[..]), ("devices", &blobs[..]));
+            assert!(loaded == memory);
+            Ok(())
+        };
+        check(&path)?;
+        let reader = Reader::<String>::open(&path)?;
         assert!(reader.load(&mut vec![0; PAGE]).is_err());
         // An existing file is never replaced.
-        assert!(write(&path, DIRECT, &memory, &[], (), &|_, _| ()).is_err());
+        assert!(write(&path, &key, &memory, &[], (), &|_, _| ()).is_err());
+
+        for format in 2..=5 {
+            let path = dir.path().join(format!("old-{format}"));
+            write_old(&path, format, &memory, &slices, state.clone())?;
+            check(&path).with_context(|| format!("format {format}"))?;
+        }
+        Ok(())
     }
 
     #[test]
     fn empty_memory() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state");
-        write(&path, DIRECT, &[0; 4 * PAGE], &[], 5u32, &|_, _| ()).unwrap();
+        let key = Key::create().unwrap();
+        write(&path, &key, &[0; 4 * PAGE], &[], 5u32, &|_, _| ()).unwrap();
         let reader = Reader::<u32>::open(&path).unwrap();
         let mut loaded = vec![0; 4 * PAGE];
         assert_eq!(reader.load(&mut loaded).unwrap(), (5, vec![]));
@@ -454,38 +578,97 @@ mod tests {
     }
 
     #[test]
+    fn secrets_are_not_in_the_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state");
+        let mut memory = vec![0; 3 * PAGE];
+        memory[PAGE + 100..][..16].copy_from_slice(b"secret in memory");
+        let blob: &[u8] = b"secret in a blob";
+        let state = "secret in a device".to_string();
+        write(&path, &Key::create()?, &memory, &[blob], state, &|_, _| ())?;
+        let file = std::fs::read(&path)?;
+        assert!(!file.windows(9).any(|w| w == b"secret in"));
+        Ok(())
+    }
+
+    #[test]
     fn damage_is_detected() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state");
         let memory = image();
-        write(&path, DIRECT, &memory, &[], (), &|_, _| ()).unwrap();
-        let good = std::fs::read(&path).unwrap();
         let load = |bytes: &[u8]| -> Result<()> {
             std::fs::write(&path, bytes)?;
             Reader::<()>::open(&path)?.load(&mut vec![0; memory.len()])?;
             Ok(())
         };
-        load(&good).unwrap();
-        // First data page, second chunk, and the header.
-        for at in [PAGE + 9, 1200 * PAGE, good.len() - 2 * PAGE] {
-            let mut bad = good.clone();
-            bad[at] ^= 1;
-            assert!(load(&bad).is_err(), "{at}");
+        for encrypted in [false, true] {
+            if encrypted {
+                std::fs::remove_file(&path).unwrap();
+                let key = Key::create().unwrap();
+                write(&path, &key, &memory, &[], (), &|_, _| ()).unwrap();
+            } else {
+                write_old(&path, 3, &memory, &[], ()).unwrap();
+            }
+            let good = std::fs::read(&path).unwrap();
+            load(&good).unwrap();
+            let damaged = |bytes: &[u8], what: &dyn std::fmt::Display| {
+                let error = format!("{:#}", load(bytes).expect_err(&what.to_string()));
+                assert!(error.contains("damaged"), "{what}: {error}");
+            };
+            // First data page, second chunk, and the header.
+            for at in [PAGE + 9, 1200 * PAGE, good.len() - PAGE] {
+                let mut bad = good.clone();
+                bad[at] ^= 1;
+                damaged(&bad, &at);
+            }
+            for len in [0, 100, PAGE, good.len() - PAGE] {
+                damaged(&good[..len], &len);
+            }
+            // One page of the first chunk in the second one, and vice versa.
+            let mut swapped = good.clone();
+            let (first, second) = swapped.split_at_mut((1 + CHUNK_PAGES) * PAGE);
+            first[PAGE..2 * PAGE].swap_with_slice(&mut second[..PAGE]);
+            damaged(&swapped, &"swapped");
+            let mut unfinished = good.clone();
+            unfinished[..PAGE].fill(0);
+            damaged(&unfinished, &"unfinished");
+            for format in [OLDEST_FORMAT as u8 - 1, ENCRYPTED_STATE as u8 + 1] {
+                let mut other = good.clone();
+                other[8] = format;
+                let error = load(&other).unwrap_err().to_string();
+                assert!(error.contains("another version"), "{error}");
+            }
+            if encrypted {
+                // No unencrypted file can take the place of an encrypted one.
+                let mut older = good.clone();
+                older[8] = 5;
+                damaged(&older, &"older");
+                // Another user cannot get the key.
+                let mut foreign = good;
+                foreign[52 + 60] ^= 1;
+                let error = format!("{:#}", load(&foreign).unwrap_err());
+                assert!(error.contains("on the same PC"), "{error}");
+            }
         }
-        for len in [0, 100, PAGE, good.len() - PAGE] {
-            assert!(load(&good[..len]).is_err(), "{len}");
-        }
-        let mut unfinished = good.clone();
-        unfinished[..PAGE].fill(0);
-        assert!(load(&unfinished).is_err());
-        for format in [OLDEST_FORMAT as u8 - 1, NEWEST_FORMAT as u8 + 1] {
-            let mut other = good.clone();
-            other[8] = format;
-            let error = load(&other).unwrap_err().to_string();
-            assert!(error.contains("another version"), "{error}");
-        }
-        let mut older = good;
-        older[8] = OLDEST_FORMAT as u8;
-        load(&older).unwrap();
+    }
+
+    /// Whole chunks at each other's place are valid by themselves.
+    #[test]
+    fn chunks_have_an_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("state");
+        let memory: Vec<u8> = (0..2 * CHUNK_PAGES * PAGE)
+            .map(|i| (i / 1000) as u8 | 1)
+            .collect();
+        write(&path, &Key::create()?, &memory, &[], (), &|_, _| ())?;
+        let mut file = std::fs::read(&path)?;
+        let size = CHUNK_PAGES * PAGE;
+        let (first, second) = file[PAGE..][..2 * size].split_at_mut(size);
+        first.swap_with_slice(second);
+        std::fs::write(&path, file)?;
+        let reader = Reader::<()>::open(&path)?;
+        let error = reader.load(&mut vec![0; memory.len()]).unwrap_err();
+        assert_eq!(error.to_string(), DAMAGED);
+        Ok(())
     }
 }

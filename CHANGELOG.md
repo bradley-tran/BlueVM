@@ -1,5 +1,19 @@
 # Revision history of BlueVM
 
+## 0.23.0 -- 2026-12-26
+
+- **VMs with UEFI firmware can have a TPM 2.0 and Secure Boot.** Both are on for new Windows VMs, so Windows 11 installs without skipping Setup's check. For Linux, turn them on in **New VM** or with `--tpm on` and `--secure-boot on`. See [TPM and Secure Boot](README.md#tpm-and-secure-boot).
+- Turn both on or off later for a stopped VM, in **Settings** or with `bluevm set`. This includes VMs from v0.21 and v0.22. **Turning the TPM off deletes the keys in it**, so the CLI asks first.
+- **Use disk encryption in the guest:** BitLocker in Windows, and the encryption that the installers of Ubuntu, Fedora, Debian and Pop!_OS offer. **Windows can turn it on by itself**, so keep the recovery key outside the VM. See [Disk encryption](README.md#disk-encryption).
+- Show the question for the disk password in the console if the guest cannot do so yet. Ubuntu 26.04, Pop!_OS and Debian from the network installer only load their driver for **Virtio GPU** from the encrypted disk, so the window stayed black.
+- **Encrypt saved memory.** This applies to suspended VMs and to snapshots with memory, for all VMs and without a setting. Only your Windows account on the same PC can open it. Memory from older versions stays readable and unencrypted until you delete it, and `bluevm snapshot list` and the manager show it.
+- **One VM that BlueVM cannot read no longer hides all others.** The manager and `bluevm list` show it with its name and the reason, for example a newer version of BlueVM or a damaged `vm.json`. With `--json`, its `state` is `Unreadable`.
+- An administrator of the guest can change the Secure Boot keys, because Windows Hypervisor Platform lacks the protected mode that prevents it. The TPM has no certificate of a manufacturer.
+- **v0.22 and older stop listing the whole library once it contains a VM with a TPM or Secure Boot.** Without such a VM, you can still go back to v0.22.
+- Pop!_OS 26.04 is now tested. Like the other distributions outside of the verified images, it stays an unverified image that you have to allow.
+- Building BlueVM now needs [Strawberry Perl](https://strawberryperl.com), and the first build takes about ten minutes longer.
+- VMs that you suspended with v0.16 or newer resume in v0.23. Existing VMs need no changes.
+
 ## 0.22.0 -- 2026-12-25
 
 - **Install and run Windows 11.** Choose its ISO in **New VM**, together with the ISO that has the drivers for BlueVM's devices. BlueVM recognizes Windows, suggests suitable settings, and installs the drivers and guest tools during the installation. See [Windows 11 guests](README.md#windows-11-guests).

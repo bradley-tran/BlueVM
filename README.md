@@ -16,7 +16,7 @@ BlueVM is an experimental virtual machine manager for Windows. Its Rust engine r
 
 4. Open **bluevm-gui.exe**, choose **New VM**, name the VM and browse to the ISO or drop it onto the window. All guests default to 2 vCPUs, a 32 GiB sparse RAW disk on NTFS, a 1280×720 desktop, audio playback, bidirectional shared clipboard and IPv4 NAT. A manual memory choice takes precedence. For Ubuntu, BlueVM warns if you choose fewer than 2 vCPUs, less than 6144 MiB RAM or a disk under 25 GiB. You can still save the configuration. Leave enough free host space for the disk to grow.
 5. Choose **Create VM**, then **Start VM**. Click the console to focus the guest keyboard. Press **Right Ctrl** to release input.
-6. Install to the new virtual system disk `/dev/vda`. The read-only installer is `/dev/vdb`. Leave encryption off.
+6. Install to the new virtual system disk `/dev/vda`. The read-only installer is `/dev/vdb`. To encrypt the disk, see [Disk encryption](#disk-encryption).
    - **Debian:** open **Install Debian** and choose **Erase disk**.
    - **Ubuntu:** select **Install Ubuntu**, **Interactive installation**, then **Erase disk and install Ubuntu**. LVM under **Advanced features** works too, but BlueVM cannot [enlarge the root](#give-a-vm-a-larger-disk) later.
    - **Fedora:** select **Install Fedora Linux** and keep **Use entire disk**. The default layout works: an ext4 `/boot` partition and a Btrfs root.
@@ -43,7 +43,7 @@ With direct start, BlueVM starts the first entry in the ISO's own menu that has 
 
 - **File systems:** ext4, XFS, Btrfs with its subvolumes and snapshots, and FAT for a separate `/boot`. They can be on LVM volumes.
 - **Boot menus:** GRUB, Limine, Syslinux and Boot Loader Specification entries.
-- **No disk encryption.** BlueVM cannot unlock the kernel, and a [suspended VM](#suspend-and-resume) or snapshot would keep the disk's key in its saved memory.
+- **[Encrypted disks](#disk-encryption)** need a separate `/boot` without encryption, because BlueVM cannot unlock the kernel.
 
 If BlueVM cannot start the installed system, it starts the installer again and explains what it found on the disk in the manager and in `last-error.txt`.
 
@@ -56,6 +56,7 @@ If BlueVM cannot start the installed system, it starts the installer again and e
 | CachyOS 261123 | Tested with the default installation: Btrfs and Limine. |
 | MX Linux 25.4 Fluxbox | Tested with a regular installation on the entire disk. The live session does not mount shared folders by itself. |
 | Debian 13.8 network installer | Tested with the default installation. |
+| Pop!_OS 26.04 | Tested with the default installation, with and without encryption. Its COSMIC desktop does not follow the [display scaling](#display-scaling) or the size of the window. |
 | Other distributions | Not tested. Without systemd, [mount shared folders](#shared-folders) yourself. |
 | BSD | Not supported. |
 
@@ -84,11 +85,49 @@ If an ISO has no menu entry that BlueVM can start directly, **New VM** selects U
 - **Larger disk:** BlueVM extends the root partition only if it can read the guest's boot menu, and the guest extends the file system only with systemd 256 or newer. Otherwise the manager says what to run in the guest.
 - **`serial.log`** contains the messages of the firmware and boot loader, but usually none of the kernel. To see them, start the guest's kernel with `console=ttyS0`.
 - **The guest sees KVM.** `systemd-detect-virt` prints `kvm`, because the firmware and Linux only trust the clocks of hypervisors that they know. None of KVM's features are available.
-- **Not available:** Secure Boot, a TPM, network boot, legacy BIOS and systems other than Linux and [Windows](#windows-11-guests). Do not use disk encryption, because saved memory would contain the key. The [faster Ubuntu installation](#ubuntu-installation-speed) needs direct start.
+- **Not available:** network boot, legacy BIOS and systems other than Linux and [Windows](#windows-11-guests). The [faster Ubuntu installation](#ubuntu-installation-speed) needs direct start.
 
 **v0.20 and older stop listing the whole library once it contains a VM with UEFI firmware.** Existing VMs do not change.
 
-BlueVM contains the firmware OVMF from the [TianoCore EDK II](https://github.com/tianocore/edk2) project, built from unmodified sources by [build-firmware.sh](scripts/build-firmware.sh). Its [license](crates/vmm/firmware/LICENSE.txt) is BSD-2-Clause-Patent.
+BlueVM contains the firmware OVMF from the [TianoCore EDK II](https://github.com/tianocore/edk2) project, built by [build-firmware.sh](scripts/build-firmware.sh) with one [small change](scripts/build-firmware.patch). Its [license](crates/vmm/firmware/LICENSE.txt) is BSD-2-Clause-Patent, and it includes OpenSSL under Apache-2.0.
+
+## TPM and Secure Boot
+
+VMs with UEFI firmware can have both, like a PC. They are on for new Windows VMs and off for new Linux VMs. Choose them under **Firmware** in **New VM**, or later in **Settings** while the VM is stopped. Or use the CLI:
+
+```powershell
+.\bluevm.exe create Fedora --iso .\Fedora-Workstation-Live-45-1.4.x86_64.iso --firmware uefi --tpm on --secure-boot on
+.\bluevm.exe set Win11 --tpm on --secure-boot on
+```
+
+- **TPM 2.0:** keeps keys for the guest, for example the one that unlocks an encrypted disk without a password. It has its own file beside the disk, which only your Windows account on this PC can open. Snapshots and clones have their own copy.
+- **Secure Boot:** the firmware only starts what Microsoft has signed. Debian, Ubuntu, Fedora and Windows are signed. Arch Linux, CachyOS and Pop!_OS are not, and stop with **Access Denied**. The firmware's own menu can change the setting too. BlueVM shows what is true after the VM has stopped.
+- **Turning the TPM off deletes its keys.** The CLI asks first, and `--yes` skips the question. A guest that unlocks its disk with the TPM then needs its recovery key or password.
+- **If BlueVM cannot open the TPM**, for example after you have moved the VM to another PC, the VM does not start and says why. Turn the TPM off and on again to give it an empty one.
+
+What they do not protect against:
+
+- **An administrator of the guest can change the Secure Boot keys.** On a PC, a protected mode of the processor prevents that. Windows Hypervisor Platform does not have it.
+- **Nobody can check from outside that the TPM is real.** It has no certificate of a manufacturer, so remote attestation fails.
+- **Restoring a snapshot also takes the TPM back**, including its counters against guessed passwords.
+- **Programs under your Windows account** can open the files of your VMs and read the memory of a running one.
+
+**v0.22 and older stop listing the whole library once it contains a VM with a TPM or Secure Boot.** From v0.23 on, BlueVM lists a VM that it cannot read with a note instead, and the others keep working.
+
+## Disk encryption
+
+The guest can encrypt its own disk. Saved memory then contains the key, so BlueVM [encrypts that as well](#suspend-and-resume).
+
+| Guest | How to encrypt |
+| --- | --- |
+| Ubuntu, Fedora, Pop!_OS | Choose encryption in the installer. Works with both kinds of firmware. |
+| Debian | With direct start, use the network installer and its guided partitioning with encrypted LVM. It then fills the disk with random data, which takes its whole capacity on Windows. **Cancel** skips that. The installer on the live desktop also encrypts `/boot`, so it needs UEFI firmware. Its boot loader then takes about 25 seconds to check the password. |
+| Windows 11 | See [BitLocker](#bitlocker). |
+
+- **The password:** type it in the console at each start. Some systems, such as Ubuntu 26.04, Debian and Pop!_OS, ask before they can use the **Virtio GPU** display. The console then shows the question itself, or a hint if it does not know the question. The guest cannot show what you type.
+- **Without a password:** in a VM with a TPM and UEFI firmware, Linux can unlock its disk by itself, for example with `systemd-cryptenroll`.
+- **A larger disk:** BlueVM cannot enlarge an encrypted root. Use the tools of the guest.
+- **BlueVM does not encrypt the virtual disk itself.** Without encryption in the guest, `disk.raw` and the layers are readable like any other file.
 
 ## CLI
 
@@ -134,14 +173,14 @@ Suspend saves the memory of a running VM to disk and stops it. Resume continues 
 **BlueVM also suspends running VMs when you sign out, shut down or restart Windows.** Windows shows **Suspending `<VM name>`** until the VM is saved. If you choose to continue anyway, or Windows forces the shutdown, the guest loses power. Suspended VMs do not resume by themselves after you sign in again.
 
 - **Disk space:** the saved memory is stored beside the virtual disk and needs up to the size of the VM's RAM. Memory that the guest never used takes no space. If there is not enough space, the VM continues to run, and the manager and `last-error.txt` give the reason.
-- **Privacy:** the file `saved.state` holds the guest's memory without encryption, which can include passwords and keys. BlueVM deletes it when the VM resumes.
+- **Privacy:** the file `saved.state` holds the guest's memory, which can include passwords and keys. BlueVM encrypts it with a new key each time, and only your Windows account on this PC can open it. BlueVM deletes the file when the VM resumes. The memory of a running VM is not encrypted, and Windows can move parts of it to its page file.
 - **Settings and clones** need a VM that is shut down, not suspended. Resume it and shut it down first, or discard its saved state. [Snapshots](#snapshots) also work while it is suspended.
 - **Network:** open connections end. The guest keeps its address, and port forwards work again after the resume.
 - **Shared folders:** files that the guest had open are opened again. If Windows has deleted, renamed or replaced such a file in the meantime, the guest gets an I/O error for it.
-- **Clock:** BlueVM sets the guest's clock after a resume if the guest runs the QEMU guest agent. Fedora Workstation includes it. On Debian and Ubuntu, run `sudo apt install qemu-guest-agent` once. Without the agent, the clock is behind until the guest synchronizes it.
+- **Clock:** BlueVM sets the guest's clock after a resume if the guest runs the QEMU guest agent. Fedora Workstation includes it. On Debian, Ubuntu and Pop!_OS, run `sudo apt install qemu-guest-agent` once. Without the agent, the clock is behind until the guest synchronizes it.
 - **Same PC:** a saved state only resumes on the same processor, with the disk exactly as it was. BlueVM refuses anything else and keeps the saved state.
 
-**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it. v0.16 and newer refuse a state from v0.15 and keep it, so you can still resume it with v0.15. v0.22 resumes VMs that were suspended with v0.16 or newer. Do not resume a VM with an older version than the one that suspended it.
+**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it. v0.16 and newer refuse a state from v0.15 and keep it, so you can still resume it with v0.15. v0.23 resumes VMs that were suspended with v0.16 or newer. Do not resume a VM with an older version than the one that suspended it.
 
 ## Windows 11 guests
 
@@ -152,9 +191,9 @@ BlueVM can install and run Windows 11 for x64 processors. You need two files:
 
 Before you install:
 
-- **BlueVM has no TPM and no Secure Boot, and skips Setup's check for them.** Microsoft [does not support such installations](https://support.microsoft.com/windows/ways-to-install-windows-11-e0edbbfb-cfc5-4011-868b-2ce77ac7c70e) and does not promise updates for them. Monthly updates installed in our test. The yearly version upgrade checks again, and BlueVM does not help with it.
 - **You need your own Windows license.**
-- **v0.21 and older stop listing the whole library once it contains a VM with Windows.** Existing VMs do not change.
+- **The VM gets a [TPM and Secure Boot](#tpm-and-secure-boot)**, which Windows 11 asks for. If you turn one of them off, BlueVM skips Setup's check, and Microsoft [does not support such installations](https://support.microsoft.com/windows/ways-to-install-windows-11-e0edbbfb-cfc5-4011-868b-2ce77ac7c70e).
+- **v0.22 and older stop listing the whole library once it contains such a VM.** Existing VMs do not change. A Windows VM from v0.22 starts as before, and you can turn both on for it.
 
 ### Install Windows
 
@@ -178,10 +217,19 @@ The VM has two more DVD drives for this, one with the drivers and one with the a
 - **Larger disk:** BlueVM does not change the partitions of Windows. Extend the volume in the guest's **Disk Management** after the next start. Setup puts a recovery partition behind it, which you have to remove first.
 - **Snapshots grow once a month.** Windows then optimizes its drive and moves many files, which a VM with snapshots stores a second time. In our test, this added more than 15 GB. If you keep snapshots, turn off the schedule in the guest's **Defragment and Optimize Drives**. Deleted files free their space on the host without it.
 - **Display scaling** does not follow the host. Choose it in the guest's display settings.
-- **Leave BitLocker and device encryption off.** Saved memory would contain the key.
 - **A clone is the same Windows installation**, with the same computer name, accounts and license. Change the name before you connect both to a network.
+- **Upgrades with a Windows ISO** run Setup's check again. It passes if the VM has a TPM and Secure Boot.
 - **Speed:** there is no 3D acceleration, so the guest's processors draw everything.
 - **Not tested:** Windows 10 and Windows Server. Their ISOs take the same path, and BlueVM says so. Windows for ARM is refused.
+
+### BitLocker
+
+**Windows 11 encrypts its disk by itself** if the VM has a TPM and Secure Boot: during the installation, or as soon as you have turned both on for an existing VM. This rewrites all data, so a VM with snapshots stores it a second time. With a local account, the key stays on the disk in the clear, so nothing is protected yet and Windows never asks for a recovery key. Once someone signs in with a Microsoft account, Windows protects the key with the TPM and keeps the recovery key in [that account](https://aka.ms/myrecoverykey). In Windows Pro, you can also turn on BitLocker yourself. BlueVM was tested that way, but not with a Microsoft account. **Keep the recovery key outside the VM.** Windows asks for it:
+
+- after you have turned the TPM off or moved the VM to another PC,
+- after you have turned Secure Boot off or on, or changed the firmware settings.
+
+Suspending, snapshots, restores and clones on the same PC need no recovery key.
 
 If the PC's processor or its Windows version lacks what Windows guests need, `bluevm doctor` says so. They use the clock and timers of Hyper-V, which Windows Hypervisor Platform passes on.
 
@@ -237,7 +285,7 @@ When a guest deletes files, their space stays allocated on Windows until the gue
 .\bluevm.exe reclaim Debian
 ```
 
-BlueVM then reports how much space Windows got back. This needs the QEMU guest agent. Fedora Workstation includes it. On Debian and Ubuntu, run `sudo apt install qemu-guest-agent` once. Without the agent, run `sudo fstrim -av` in the guest.
+BlueVM then reports how much space Windows got back. This needs the QEMU guest agent. Fedora Workstation includes it. On Debian, Ubuntu and Pop!_OS, run `sudo apt install qemu-guest-agent` once. Without the agent, run `sudo fstrim -av` in the guest.
 
 Space that a snapshot needs stays allocated until you delete that snapshot. VMs from older versions work without changes. The first time can free several GiB.
 
@@ -308,9 +356,9 @@ BlueVM freezes `disk.raw` as the base and stores changes in copy-on-write layers
 
 At eight active layers, choose **Consolidate** or run `bluevm snapshot compact Debian` before saving another snapshot. This combines the active changes into one layer and keeps all snapshots. Allow up to the virtual disk capacity plus metadata in free space for the new layer. The VM has to be stopped or suspended until it finishes.
 
-**Snapshots with memory** also have a file `memory-*.state`, which takes up to the size of the VM's RAM. It holds the guest's memory **without encryption**, which can include passwords and keys, and stays until you delete the snapshot.
+**Snapshots with memory** also have a file `memory-*.state`, which takes up to the size of the VM's RAM. It holds the guest's memory, which can include passwords and keys, and stays until you delete the snapshot. BlueVM encrypts it, and only your Windows account on this PC can open it. **Files from v0.19 to v0.22 are not encrypted** and stay so until you delete them. The manager and `snapshot list` show which ones they are, and `--json` has them in `memory_encrypted`.
 
-**Back up the entire stopped VM directory** reported by `info`. Keep `vm.json`, `disk.raw` and every `layer-*.vhdx`, `memory-*.state` and `vars-*.fd` file together. A suspended VM can also have a `saved.state`, and a VM that was restored a `resumed.txt`. The layers depend on their parents and BlueVM metadata. Never mount, rename or edit them separately. A local snapshot cannot protect against loss of the host drive.
+**Back up the entire stopped VM directory** reported by `info`. Keep `vm.json`, `disk.raw` and every `layer-*.vhdx`, `memory-*.state`, `vars-*.fd` and `tpm-*.bin` file together. On another PC or after a new installation of Windows, BlueVM can open neither saved memory nor the TPM. A suspended VM can also have a `saved.state`, and a VM that was restored a `resumed.txt`. The layers depend on their parents and BlueVM metadata. Never mount, rename or edit them separately. A local snapshot cannot protect against loss of the host drive.
 
 If an operation is interrupted, reopen the library and check `snapshot list`. BlueVM uses the last published configuration. If a layer is missing or invalid, preserve the directory and recover a matching complete backup. BlueVM refuses to boot an incomplete active chain. An interrupted operation can leave an extra file. BlueVM refuses VM deletion if it finds unexpected files.
 
@@ -361,6 +409,7 @@ With **Virtio GPU**, a guest pixel is as small as a pixel in Windows, so at 125%
 | **KDE Plasma** | At once | Always keeps room for 800 pixels in each direction. It stays at 100% below 940 pixels in height, and 1920×1080 gets at most 135%. |
 | **Xfce** | At the next start | Below 200%, enlarges text and what grows with it, but not icons, title bars and the panel. From 200%, doubles whole windows. |
 | **Cinnamon** | No | Choose a scale in the guest's display settings. |
+| **COSMIC** | No | Choose a scale and a resolution in **COSMIC Settings → Displays**. COSMIC does not follow the size of the console window either, so the console scales its picture. |
 
 You can always choose another scale in the guest:
 
@@ -481,7 +530,7 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 ## Limits and troubleshooting
 
 - BlueVM boots Linux, directly or with [UEFI firmware](#uefi-firmware), and [Windows 11](#windows-11-guests), with a `virtio-gpu` 2D display (or optional fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices.
-- Disk encryption, guests other than Linux and Windows, Secure Boot, a TPM, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), microphone/audio capture, per-endpoint host audio selection, rich-text/HTML or file drag-and-drop clipboard transfers and USB are outside v0.22.
+- Guests other than Linux and Windows, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), microphone/audio capture, per-endpoint host audio selection, rich-text/HTML or file drag-and-drop clipboard transfers and USB are outside v0.23.
 - All 1–8 vCPU guests require WHP Local APIC (`xAPIC`) emulation. BlueVM provides a 24-pin Intel `82093AA` I/O APIC (`0xfec0_0000`), ACPI `DSDT` `_PRT` INTx routing (GSIs 16–23), and per-device MSI-X vectors across all vCPUs. All Virtio devices use the modern Virtio 1.0 PCI transport, including multi-queue `virtio-blk` (`1af4:1042`, one queue and vector per vCPU on `/dev/vda`), `virtio-net` (`1af4:1041`, split RX/TX vectors), and `virtio-rng` (`1af4:1044`, host entropy via Windows `BCryptGenRandom`). CPU hotplug and affinity controls are unavailable.
 - Networking supports IPv4 NAT and local TCP and UDP forwards. IPv6 forwarding, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.

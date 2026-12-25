@@ -1,7 +1,7 @@
 
 # Development
 
-Use stable Rust 1.97 or later with the x64 MSVC toolchain, Visual Studio C++ Build Tools and the Windows SDK. The first build fetches the pinned [OpenVMM WHP bindings](https://github.com/microsoft/openvmm/tree/79aaf2c142d1b933bbdb91af0512593919ce897e/vm/whp) and Cargo dependencies.
+Use stable Rust 1.97 or later with the x64 MSVC toolchain, Visual Studio C++ Build Tools, the Windows SDK and [Strawberry Perl](https://strawberryperl.com). The TPM needs OpenSSL, which the first build of each profile compiles with that Perl. This takes about ten minutes, and later builds use the result. The Perl of Git cannot do it. If it comes first in your `PATH`, set `OPENSSL_SRC_PERL` to the `perl.exe` of Strawberry Perl. The portable version works too. The first build also fetches the pinned [OpenVMM WHP bindings](https://github.com/microsoft/openvmm/tree/79aaf2c142d1b933bbdb91af0512593919ce897e/vm/whp) and Cargo dependencies.
 
 ```powershell
 cargo build --workspace --locked
@@ -15,21 +15,21 @@ cargo test --workspace --locked
 
 The GUI and CLI start the `bluevm-runner.exe` beside them. After changing VM code, run `cargo build --workspace --locked` and start the VM again. Running `cargo run -p bluevm-gui` alone can leave an older runner in place. The debug profile optimizes the virtual machine monitor while keeping debug assertions enabled.
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.22.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.23.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
 ## UEFI firmware
 
-`crates/vmm/firmware` contains OVMF from EDK II `edk2-stable202611` (commit `556dcfb466e9f05affeaff881d738807f8156d3c`), built from unmodified sources. `code.fd` is the read-only firmware, and `vars.fd` the template for the variables of a new VM. To build it again, run the script on Ubuntu or in WSL with `git`, `make`, `g++`, `python3` and `uuid-dev`. It takes a few minutes, unpacks NASM and ACPICA into its work folder and changes nothing else:
+`crates/vmm/firmware` contains OVMF from EDK II `edk2-stable202611` (commit `556dcfb466e9f05affeaff881d738807f8156d3c`), built with one [small change](../scripts/build-firmware.patch). OVMF refuses to run Secure Boot without system management mode, which WHP does not have, because an administrator of the guest can then change the keys. The patch removes this check, and the README states the limit. `code.fd` is the read-only firmware, and `vars.fd` the template for the variables of a new VM. To build it again, run the script on Ubuntu or in WSL with `git`, `make`, `g++`, `python3` and `uuid-dev`. It takes a few minutes, unpacks NASM and ACPICA into its work folder and changes nothing else:
 
 ```bash
 bash scripts/build-firmware.sh
 ```
 
-The script leaves out Secure Boot, TPM support, network boot, the UEFI shell and the drivers of devices that BlueVM does not have. Another build with the same compiler gives the same files:
+The firmware supports Secure Boot and a TPM 2.0, and contains OpenSSL for them. The script leaves out network boot, the UEFI shell and the drivers of devices that BlueVM does not have. Another build with the same compiler gives the same files:
 
 | File | SHA-256 |
 | --- | --- |
-| `code.fd` | `08899daa94e65dfa795e6b552cf291516720959623bf79a3c7a5dc7bc3a43484` |
+| `code.fd` | `460099e24310c0fd78462fb4d24aec792d18dd4bf6ade1369009a7a039749d90` |
 | `vars.fd` | `5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e` |
 
 Without firmware, BlueVM passes kernel arguments. UEFI guests get the same information in other ways:
@@ -43,6 +43,20 @@ Without firmware, BlueVM passes kernel arguments. UEFI guests get the same infor
 | `systemd.mount-extra`, `tmpfiles.extra`, `systemd-growfs-root.service` | systemd credentials in SMBIOS strings of type 11 |
 
 The chipset looks like Intel's Q35 to the firmware, but only has what OVMF needs: the flash chip, `fw_cfg`, PCI configuration in memory and the power management registers. The **Software framebuffer** is QEMU's `bochs-display` in these VMs.
+
+## TPM, Secure Boot and encryption
+
+**TPM:** `tpm.rs` contains [Microsoft's reference implementation](https://github.com/microsoft/ms-tpm-20-ref-rs), which OpenVMM uses as well, behind the standard command response buffer at `0xFED40000`. The `TPM2` table and the device `MSFT0101` announce it, only in VMs that have one. Commands run on their own thread, because creating a key can take seconds. The library keeps its state in global variables, so a process can only have one TPM. It has an `assert` where it reports an internal failure, for example a drive that takes no more writes. [`.cargo/config.toml`](../.cargo/config.toml) turns that off, because it would end the whole VM.
+
+The permanent memory of the TPM is in `tpm-<uuid>.bin`, in two encrypted copies. Each change replaces the older one before the guest gets its answer, so a power cut leaves one of them intact. The rest of the TPM's state is in the saved state of the VM, together with the tag of the file that belongs to it.
+
+**Secure Boot:** `keys.rs` writes Microsoft's keys into the file with the UEFI variables before a start, if the setting of the VM differs from the variables. They are the templates of Hyper-V, which OpenVMM includes: one for Windows, and one with the key for the boot loaders of Linux distributions. Existing variables stay as they are. After each run, BlueVM updates the setting from the variables, because the menu of the firmware can change it too. The variables are not protected by system management mode, so a program with full rights in the guest can change them.
+
+**Saved memory:** `state.rs` encrypts each chunk of 4 MiB and the header with AES-256-GCM. The file has its own random key, which Windows protects for the user's account (DPAPI, `secret.rs`). The number of a chunk is its nonce, so chunks cannot change places. Only the first page, with the protected key, is readable. BlueVM still reads the unencrypted formats of v0.16 to v0.22.
+
+**Configuration:** `vm.json` has version 5 if the VM or one of its snapshots has a TPM or Secure Boot, and the older version otherwise. `Library::list` returns VMs of newer versions and damaged ones separately, with the reason. Nothing changes or deletes them.
+
+**Password questions:** some systems, such as Ubuntu 26.04, Pop!_OS and Debian from the network installer, load their driver for **Virtio GPU** only after they have unlocked the disk. Until then the display is black. With direct start, systemd asks on the serial port as well, and `question.rs` finds the question there: a line without an end, after which the guest is quiet for a second. Nothing arrives there from Debian, which only asks on its invisible console, or with UEFI firmware. The console then gives a general hint after five seconds without a picture. In both cases it passes the keyboard to the guest without a click.
 
 ## Windows guests
 
@@ -58,7 +72,7 @@ A VM with Windows differs from one with Linux and UEFI firmware in these ways. T
 
 `windows::detect` recognizes an ISO by its files, which it reads from UDF (`udf.rs`), and by the description of the editions in `install.wim`. Setup asks for a key press before it starts from a CD. Its ISO also has a boot image without that question, `efisys_noprompt.bin`, and the emulated CD shows this one at the place of the other. The file on Windows does not change.
 
-`setup_cd.rs` generates a small CD from the files in `crates/vmm/src/windows`. `Autounattend.xml` sets the two `LabConfig` values that skip the checks for a TPM and Secure Boot, and starts the scripts that install the drivers and tools. In the guest, both write to `C:\Windows\Temp\bluevm.log`, which only administrators can read.
+`setup_cd.rs` generates a small CD from the files in `crates/vmm/src/windows`. `Autounattend.xml` starts the scripts that install the drivers and tools. If the VM has no TPM or no Secure Boot, it also sets the two `LabConfig` values that skip Setup's check for them. The file always needs a `windowsPE` section with some command: without one, Setup ignores the whole file, and Windows then has no network and no pointer at its first start. In the guest, both write to `C:\Windows\Temp\bluevm.log`, which only administrators can read.
 
 **Synthetic timers and halted processors:** WHP does not wake a halted virtual processor for a synthetic timer that expired while its thread was outside `run`. `cpu.rs` looks for such pending interrupts and wakes the processor.
 
@@ -168,7 +182,7 @@ cargo test --locked -p bluevm-vmm --lib -- --include-ignored --test-threads=1
 
 `BLUEVM_TEST_CUSTOM_ISO` can be any Linux ISO that is not in the catalog, if its live system starts systemd and shows the messages of its drivers. Arch Linux, Fedora KDE and Linux Mint do. AlmaLinux, CachyOS and MX Linux hide these messages, and the installers of Debian and openSUSE do not use systemd, so start these by hand. On a host with enough free RAM for two guests, build once with `--no-run` and run the test binary twice at the same time with different test names. A complete Fedora or Debian matrix takes about two minutes per display mode. Do not compile or run other heavy work at the same time.
 
-Set `BLUEVM_TEST_FIRMWARE` to `uefi` to run the boot tests and the tests with a Debian live guest with UEFI firmware. A systemd credential then lets the guest copy its kernel messages to the serial port. The first suspend of a boot test happens in the boot loader instead of the kernel.
+Set `BLUEVM_TEST_FIRMWARE` to `uefi` to run the boot tests and the tests with a Debian live guest with UEFI firmware. A systemd credential then lets the guest copy its kernel messages to the serial port. The first suspend of a boot test happens in the boot loader instead of the kernel. With `BLUEVM_TEST_SECURITY` set to `on` as well, these guests have a TPM and Secure Boot.
 
 The tests that end in `_suspend` cover suspend and resume. The boot tests suspend each guest as the kernel starts, in the initramfs and after systemd starts, at 1, 2, 4 and 8 vCPUs, and resume it with new host sessions. Their first attempt cannot write its file, so they also check that the guest continues after a failed save. `live_workload_suspend` suspends a Debian live guest 20 times while it writes checksummed files to its disk and to a shared folder, then verifies every file and runs `e2fsck`. It takes about four minutes.
 
@@ -197,7 +211,7 @@ Install Fedora with its default layout and confirm that BlueVM boots it from the
 
 For UEFI firmware, install Debian, Fedora, Ubuntu and a Btrfs distribution with `--firmware uefi`, and Arch Linux with systemd-boot. Start each a second time without its ISO: the firmware then connects all devices, also the shared folder. In a clone of the Arch system, replace the boot loader with a unified kernel image and an entry from `efibootmgr`. In the console, press Esc for the firmware menu, choose an older kernel in GRUB, and suspend and resume in both. Start several VMs while all processors of the host are busy, and check that `current_clocksource` in `/sys/devices/system/clocksource/clocksource0` is `tsc` in each. Fill the variables until `/sys/firmware/efi/efivars` is full, and check after a restart that the firmware cleaned them up and kept the contents. Take a live snapshot, change the boot order and restore the snapshot.
 
-For Windows guests, install Windows 11 with the defaults of `bluevm create`, or in **New VM**. Setup has to start without a key press. After the first login and a restart, check in the guest:
+For Windows guests, install Windows 11 with the defaults of `bluevm create`, or in **New VM**. Setup has to start without a key press. Install it once with the TPM and Secure Boot, where Setup has to accept the VM by itself, and once without them. After the first login and a restart, check in the guest:
 
 - No device has a problem (`Get-PnpDevice -PresentOnly | ? Status -ne OK`), and the VM has no DVD drives left.
 - The time zone is that of the host, and the clock is right after a start, a resume and a restored snapshot.
@@ -206,6 +220,16 @@ For Windows guests, install Windows 11 with the defaults of `bluevm create`, or 
 - **Reclaim space**, **Shut down** and a port forward work.
 
 Then test starts with 1, 2, 4, 6 and 8 vCPUs, and on a busy host. Suspend and resume 20 times while a script writes files and compares their checksums, take live snapshots, restore them in mixed order, and finish with `chkdsk C: /scan`. Suspend while sound plays. Windows opens its recovery after several forced stops during the start. Press Enter there and choose **Continue**. For quick checks, add OpenSSH Server under **Optional features** in the guest, and forward a port to it.
+
+For the TPM and Secure Boot, continue with this Windows VM:
+
+- `Get-Tpm` says that the TPM is ready, `Confirm-SecureBootUEFI` prints `True`, and the log **System** has no event 15 of the source TPM after the installation.
+- Turn BitLocker on with the TPM. `manage-bde -protectors -get C:` has to list the PCRs 7 and 11, not 0, 2, 4 and 11. Otherwise each new version of the firmware asks for the recovery key.
+- Windows unlocks its disk by itself after a restart, a cold start, a resume, a restored snapshot, a monthly update and an upgrade with the ISO. It does so in a clone too.
+- Turn the TPM off and on again. BitLocker then asks for its recovery key once and accepts it. The next restart unlocks the disk without a question.
+- Turn both settings on in a VM from v0.22, and start it.
+
+For Linux, install Ubuntu, Fedora, Debian and Pop!_OS with an encrypted disk and with both kinds of firmware. The console has to show the question for the password or the hint, and the password has to arrive without a click, also after a suspend at that point. On Fedora with a TPM, run `sudo systemd-cryptenroll --tpm2-device=auto /dev/vda3`, add `tpm2-device=auto` to `/etc/crypttab`, rebuild the initramfs, and confirm that the next start asks for nothing. With Secure Boot, `mokutil --sb-state` has to say that it is enabled, and the ISO of Arch Linux has to stop with **Access Denied**.
 
 Install AlmaLinux, openSUSE Tumbleweed, Arch Linux (`archinstall` with Btrfs), CachyOS, MX Linux and Debian from the network installer with their default partitions, and Ubuntu with LVM. They cover `/boot` on XFS, Btrfs, FAT and ext4, roots on LVM, and GRUB, Limine and Boot Loader Specification menus. For each of them:
 
