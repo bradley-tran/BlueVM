@@ -1,7 +1,7 @@
 //! A clone is a new VM without snapshots. Only the final directory rename makes it visible.
 use crate::{
     AudioMode, ClipboardMode, DISK, Disk, DisplayMode, InventoryError, Lease, Library, Network,
-    NetworkMode, Resolution, Uefi, Uuid, Vm, Windows, lock,
+    NetworkMode, Resolution, Uuid, Vm, Windows, lock,
 };
 use anyhow::{Context, Result, ensure};
 use std::{fs, ops::ControlFlow};
@@ -69,7 +69,7 @@ impl Library {
             id: Uuid::new_v4(),
             name: options.name,
             installed: true,
-            uefi: uefi.map(|_| Uefi::new()),
+            uefi: uefi.map(|uefi| uefi.renamed()),
             windows: original.windows.clone().map(|windows| Windows {
                 // A snapshot can be older than the tools.
                 ready: windows.ready && options.snapshot.is_none(),
@@ -147,9 +147,9 @@ impl Library {
         })();
         if let Err(e) = result {
             // Only remove known staging files. Never sweep abandoned jobs.
-            let vars = vm.uefi.map(|uefi| uefi.file());
-            let files = [DISK, "run.lock", "vm.tmp", "vm.json"];
-            for file in files.into_iter().chain(vars.as_deref()) {
+            let files = [DISK, "run.lock", "vm.tmp", "vm.json"].map(str::to_owned);
+            let more = vm.uefi.iter().flat_map(|uefi| uefi.files());
+            for file in files.into_iter().chain(more) {
                 let path = stage.join(file);
                 if crate::disk::regular(&path).is_ok() {
                     let _ = fs::remove_file(path);

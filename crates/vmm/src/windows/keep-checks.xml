@@ -1,0 +1,4 @@
+        <RunSynchronousCommand wcm:action="add">
+          <Order>1</Order>
+          <Path>cmd.exe /c rem Nothing to skip</Path>
+        </RunSynchronousCommand>

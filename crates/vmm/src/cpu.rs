@@ -2,8 +2,8 @@
 //! secondary processors handle PIO, MMIO, virtqueue kicks, and APIC EOIs
 //! without interrupting CPU 0.
 use crate::{
-    CursorUpdate, DisplayState, Exit, Input, devices::Board, gpu::Rect, machine::Machine, mmio,
-    pci::Pci, topology,
+    CursorUpdate, DisplayState, Exit, Input, devices::Board, gpu::Rect, lock, machine::Machine,
+    mmio, pci::Pci, question::NoPicture, topology,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -150,6 +150,8 @@ fn primary(
     let mut frame = Vec::new();
     let mut visible = false;
     let mut requested = false;
+    // Since when the guest has had no picture.
+    let mut dark = None;
     // An earlier run may have stopped while waiting for an interrupt window.
     vp.set_register(R::DeliverabilityNotifications, 0)?;
     while !stop.load(Ordering::Acquire) {
@@ -204,6 +206,9 @@ fn primary(
                     pending_frame = Some((w, h, Some(changed)));
                 }
                 pending_cursor = gpu.take_cursor();
+                if dark.take().is_some() {
+                    *lock(&display.no_picture) = NoPicture::Fine;
+                }
             } else {
                 let interval = if active {
                     Duration::from_nanos(1_000_000_000 / 30)
@@ -212,6 +217,10 @@ fn primary(
                 };
                 if (active && !visible) || pace.due(now) {
                     pace.shown(now, interval);
+                    if b.pci.gpu.is_some() && b.pci.video.is_none() {
+                        let since = *dark.get_or_insert(now);
+                        *lock(&display.no_picture) = b.line.explain(since, now);
+                    }
                     let mode = m.ram.display;
                     picture = match &b.pci.video {
                         Some(video) => video.picture(),

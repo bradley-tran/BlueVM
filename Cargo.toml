@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.22.0"
+version = "0.23.0"
 edition = "2024"
 license = "GPL-3.0-only"
 rust-version = "1.97"
@@ -39,11 +39,18 @@ pal_async = { git = "https://github.com/microsoft/openvmm", rev = "79aaf2c142d1b
 vhdx = { git = "https://github.com/microsoft/openvmm", rev = "79aaf2c142d1b933bbdb91af0512593919ce897e" }
 guid = { git = "https://github.com/microsoft/openvmm", rev = "79aaf2c142d1b933bbdb91af0512593919ce897e" }
 fuse = { git = "https://github.com/microsoft/openvmm", rev = "79aaf2c142d1b933bbdb91af0512593919ce897e" }
+# Microsoft's keys for Secure Boot
+firmware_uefi_custom_vars = { git = "https://github.com/microsoft/openvmm", rev = "79aaf2c142d1b933bbdb91af0512593919ce897e" }
+hyperv_secure_boot_templates = { git = "https://github.com/microsoft/openvmm", rev = "79aaf2c142d1b933bbdb91af0512593919ce897e" }
+hyperv_uefi_custom_vars_json = { git = "https://github.com/microsoft/openvmm", rev = "79aaf2c142d1b933bbdb91af0512593919ce897e" }
 lambutter = { version = "0.6", features = ["std", "zlib", "lzo"] }
 lamlvm = "0.2"
 lamxfs = "0.1.4"
 lx = { git = "https://github.com/microsoft/openvmm", rev = "79aaf2c142d1b933bbdb91af0512593919ce897e" }
 lxutil = { git = "https://github.com/microsoft/openvmm", rev = "79aaf2c142d1b933bbdb91af0512593919ce897e" }
+# The TPM. Saved VMs contain its internal state, so another revision needs a
+# migration or a new format in `state.rs`. OpenSSL must stay at 3.x.
+ms-tpm-20-ref = { git = "https://github.com/microsoft/ms-tpm-20-ref-rs.git", rev = "9a24154df7b09cd1a0b90f25a7bf9cbb16e24c7d", default-features = false, features = ["openssl", "vendored"] }
 socket2 = { version = "0.6.7", features = ["all"] }
 async-channel = "2"
 windows = { version = "0.62", features = [
@@ -75,6 +82,10 @@ opt-level = 3
 
 # The device emulation loop and guest memory copies also run in the debug runner.
 [profile.dev.package.bluevm-vmm]
+opt-level = 3
+
+# The guest waits for the keys that the TPM creates.
+[profile.dev.package.ms-tpm-20-ref]
 opt-level = 3
 
 # These read the kernel from the guest's disk, with checksums and compression.

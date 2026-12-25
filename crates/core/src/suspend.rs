@@ -22,6 +22,9 @@ pub(crate) const STATE: &str = "saved.state";
 pub(crate) const STATE_TEMP: &str = "saved.tmp";
 /// Names the restored state that the guest continued from last.
 pub(crate) const RESUMED: &str = "resumed.txt";
+/// The number of the state format that v0.23 started with. It follows 8 other
+/// bytes in the file. Older states have lower numbers.
+pub const ENCRYPTED_STATE: u32 = 6;
 /// Replaces the start of `STATE` once the guest has continued from it.
 const USED: [u8; 8] = *b"BLUEVMXX";
 pub const DISCARD_WARNING: &str = "The guest loses everything it had not written to its disk, as after a power cut. The next start boots it normally.";
@@ -103,6 +106,12 @@ impl Memory {
         Ok(())
     }
 
+    /// Whether other programs could read the guest's memory from this file.
+    /// Older versions of BlueVM did not encrypt it.
+    pub fn is_unencrypted(&self, dir: &Path) -> Result<bool> {
+        is_unencrypted(&dir.join(self.file()))
+    }
+
     /// Continue from this memory again, once a layer has been put on its disk.
     pub(crate) fn suspended(&self, created_utc: String) -> Suspended {
         Suspended {
@@ -117,7 +126,22 @@ impl Memory {
     }
 }
 
+fn is_unencrypted(path: &Path) -> Result<bool> {
+    let mut format = [0; 4];
+    let file = File::open(path).context("open the saved memory")?;
+    ensure!(
+        file.seek_read(&mut format, 8)? == format.len(),
+        "the saved memory is incomplete"
+    );
+    Ok(u32::from_le_bytes(format) < ENCRYPTED_STATE)
+}
+
 impl Suspended {
+    /// As for `Memory`.
+    pub fn is_unencrypted(&self, dir: &Path) -> Result<bool> {
+        is_unencrypted(&dir.join(self.file()))
+    }
+
     pub(crate) fn file(&self) -> String {
         self.shared
             .map_or_else(|| STATE.into(), |s| filename(s.memory))
@@ -320,7 +344,7 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AudioMode, CloneOptions, Disk, Edit, SharedFolder, tests::sample};
+    use crate::{AudioMode, Changes, CloneOptions, Disk, Edit, SharedFolder, tests::sample};
     use std::ops::ControlFlow;
 
     fn library() -> Result<(tempfile::TempDir, Library, Vm)> {
@@ -363,18 +387,33 @@ mod tests {
             audio: AudioMode::Off,
             clipboard: vm.clipboard,
         };
+        let one_cpu = Changes {
+            cpus: Some(1),
+            ..Default::default()
+        };
+        let larger_disk = Changes {
+            disk_gib: Some(32),
+            ..Default::default()
+        };
         let options = CloneOptions {
             name: "Copy".into(),
             ..Default::default()
         };
         let results = [
             lib.apply(id, network_off).err(),
-            lib.set_resources(id, Some(1), None, None, None, None, None, None)
-                .err(),
-            lib.set_resources(id, None, None, None, None, None, None, Some(32))
-                .err(),
-            lib.settings(id, resources, 32, None, None, vm.network.clone(), vec![])
-                .err(),
+            lib.set_resources(id, one_cpu).err(),
+            lib.set_resources(id, larger_disk).err(),
+            lib.settings(
+                id,
+                resources,
+                vm.security(),
+                32,
+                None,
+                None,
+                vm.network.clone(),
+                vec![],
+            )
+            .err(),
             lib.apply(id, Edit::AddShare(share)).err(),
             lib.apply(id, Edit::RemoveShare("x".into())).err(),
             lib.clone_vm(id, options, |_| ControlFlow::Continue(()))
@@ -394,7 +433,7 @@ mod tests {
         lib.discard_state(id)?;
         assert!(!lib.dir(id).join(STATE).exists());
         assert!(lib.discard_state(id).is_err());
-        lib.set_resources(id, Some(1), None, None, None, None, None, None)?;
+        lib.set_resources(id, one_cpu)?;
         Ok(())
     }
 

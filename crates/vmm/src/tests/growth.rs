@@ -3,7 +3,7 @@ use super::{
     suspend::{drive_vm, unseen, wait},
     *,
 };
-use bluevm_core::{CloneOptions, Library, SharedFolder, Uuid};
+use bluevm_core::{Changes, CloneOptions, Library, SharedFolder, Uuid};
 use std::ops::ControlFlow;
 
 /// Runs as root while the installed guest starts, and powers it off.
@@ -135,8 +135,14 @@ fn installed_growth() -> Result<()> {
             .and_then(|name| name.to_str())
             .context("no VM")?
             .parse()?;
-        let grow =
-            |id, gib| lib.set_resources(id, Some(cpus), None, None, None, None, None, Some(gib));
+        let grow = |id, gib| {
+            let changes = Changes {
+                cpus: Some(cpus),
+                disk_gib: Some(gib),
+                ..Default::default()
+            };
+            lib.set_resources(id, changes)
+        };
         let expand = |id| -> Result<bool> { Ok(lib.get(id)?.expand) };
         let gib = lib.get(id)?.disk_gib;
         let name = || format!("growth {gib} {}", std::process::id());

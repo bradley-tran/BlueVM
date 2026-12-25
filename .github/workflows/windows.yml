@@ -8,6 +8,7 @@ jobs:
     env:
       ICED_TEST_BACKEND: tiny-skia
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      OPENSSL_SRC_PERL: C:/Strawberry/perl/bin/perl.exe
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy

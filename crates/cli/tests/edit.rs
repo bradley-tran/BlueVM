@@ -127,3 +127,109 @@ async fn running_vm_changes_at_once() -> Result<()> {
     server.abort();
     Ok(())
 }
+
+fn change(lib: &Library, id: Uuid, change: impl Fn(&mut Value)) -> Result<()> {
+    let path = lib.dir(id).join("vm.json");
+    let mut vm = serde_json::from_slice(&fs::read(&path)?)?;
+    change(&mut vm);
+    Ok(fs::write(path, vm.to_string())?)
+}
+
+#[test]
+fn a_tpm_is_only_removed_after_a_question() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let home = home.path();
+    let (lib, id) = library(home)?;
+    let failure = |args: &[&str]| -> Result<String> {
+        let output = run(home, args)?;
+        assert!(!output.status.success(), "{args:?}");
+        Ok(String::from_utf8(output.stderr)?)
+    };
+    let error = failure(&["set", "Debian", "--tpm", "on"])?;
+    assert!(error.contains("need UEFI firmware"), "{error}");
+    change(&lib, id, |vm| {
+        vm["version"] = 3.into();
+        vm["uefi"] = json!({ "vars": Uuid::new_v4() });
+    })?;
+    let vm = answer(home, &["info", "Debian"])?;
+    assert_eq!(
+        (&vm["tpm"], &vm["secure_boot"]),
+        (&false.into(), &false.into())
+    );
+
+    let output = run(
+        home,
+        &["set", "Debian", "--tpm", "on", "--secure-boot", "on"],
+    )?;
+    assert!(String::from_utf8(output.stderr)?.contains("0.22 and older"));
+    let vm = answer(home, &["info", "Debian"])?;
+    assert_eq!(
+        (&vm["tpm"], &vm["secure_boot"]),
+        (&true.into(), &true.into())
+    );
+    let has_tpm = || lib.get(id).unwrap().security().tpm;
+    // There is nobody to answer the question.
+    let error = failure(&["set", "Debian", "--tpm", "off"])?;
+    assert!(error.contains("recovery key") && has_tpm(), "{error}");
+    let error = failure(&["set", "Debian", "--tpm", "off", "--json"])?;
+    assert!(error.contains("--yes") && has_tpm(), "{error}");
+    let vm = answer(home, &["set", "Debian", "--tpm", "off", "--yes"])?;
+    assert_eq!(
+        (&vm["tpm"], &vm["secure_boot"]),
+        (&false.into(), &true.into())
+    );
+    Ok(())
+}
+
+#[test]
+fn unreadable_vms_do_not_hide_the_others() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let home = home.path();
+    let (lib, _) = library(home)?;
+    let [newer, damaged] = [(); 2].map(|()| Uuid::new_v4());
+    for (id, config) in [(newer, r#"{"version":99,"name":"Future"}"#), (damaged, "{")] {
+        fs::create_dir(lib.dir(id))?;
+        fs::write(lib.dir(id).join("vm.json"), config)?;
+    }
+    let list = answer(home, &["list"])?;
+    assert_eq!(list.as_array().unwrap().len(), 3);
+    assert_eq!(
+        (&list[0]["name"], &list[0]["error"]),
+        (&"Debian".into(), &Value::Null)
+    );
+    let find = |id: Uuid| {
+        let mut all = list.as_array().unwrap().iter();
+        all.find(|vm| vm["id"] == json!(id)).unwrap()
+    };
+    assert_eq!(
+        (&find(newer)["name"], &find(newer)["state"]),
+        (&"Future".into(), &"Unreadable".into())
+    );
+    assert!(
+        find(newer)["error"]
+            .as_str()
+            .unwrap()
+            .contains("newer version")
+    );
+    assert!(
+        find(damaged)["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot read")
+    );
+    assert!(find(damaged)["name"].is_null());
+    let output = String::from_utf8(run(home, &["list"])?.stdout)?;
+    for text in ["Debian", "Future", "newer version", &damaged.to_string()] {
+        assert!(output.contains(text), "{output}");
+    }
+    answer(home, &["info", "Debian"])?;
+    for args in [
+        &["info", "Future"][..],
+        &["delete", "Future", "--yes"],
+        &["rename", "Debian", "future"],
+    ] {
+        assert!(!run(home, args)?.status.success(), "{args:?}");
+    }
+    assert!(lib.dir(newer).join("vm.json").exists());
+    Ok(())
+}

@@ -82,11 +82,16 @@ impl Storage {
                 s.chain.len() < MAX_DEPTH && !s.chain.contains(head),
                 "invalid snapshot chain"
             );
-            // The running guest changes its variables. A snapshot keeps them.
-            ensure!(
-                s.uefi.is_some() == uefi.is_some() && (uefi.is_none() || s.uefi.as_ref() != uefi),
-                "invalid UEFI variables in a snapshot"
-            );
+            // The running guest changes its variables and its TPM. A snapshot
+            // keeps its own.
+            let separate = match (&s.uefi, uefi) {
+                (None, None) => true,
+                (Some(s), Some(uefi)) => {
+                    s.vars != uefi.vars && (s.tpm.is_none() || s.tpm != uefi.tpm)
+                }
+                _ => false,
+            };
+            ensure!(separate, "invalid UEFI variables in a snapshot");
         }
         let mut parents = HashMap::new();
         for chain in self.chains() {
@@ -155,7 +160,7 @@ impl Vm {
         layers
             .chain(memories.map(Memory::file))
             .chain(suspended)
-            .chain(vars.map(|uefi| uefi.file()))
+            .chain(vars.flat_map(|uefi| uefi.files()))
             .collect()
     }
 
@@ -236,18 +241,23 @@ impl Vm {
         Ok((vm, previous))
     }
 
-    /// The settings that change with the memory of a snapshot, for people.
+    /// The settings that change with a snapshot, for people.
     pub fn restored_settings(&self, snapshot: &Snapshot) -> Vec<String> {
-        let Some(memory) = &snapshot.memory else {
-            return Vec::new();
-        };
-        let (now, then) = (self.resources(), memory.resources);
         let mut changes = Vec::new();
         let mut compare = |what: &str, now: String, then: String| {
             if now != then {
                 changes.push(format!("{what}: {now} → {then}"));
             }
         };
+        let on = |on| if on { "on" } else { "off" }.to_owned();
+        let (a, b) = (self.uefi, snapshot.uefi);
+        let [a, b] = [a, b].map(|uefi| uefi.map(|u| u.security()).unwrap_or_default());
+        compare("TPM", on(a.tpm), on(b.tpm));
+        compare("Secure Boot", on(a.secure_boot), on(b.secure_boot));
+        let Some(memory) = &snapshot.memory else {
+            return changes;
+        };
+        let (now, then) = (self.resources(), memory.resources);
         compare("vCPUs", now.cpus.to_string(), then.cpus.to_string());
         let mib = |n| format!("{n} MiB");
         compare("Memory", mib(now.memory_mib), mib(then.memory_mib));
@@ -294,7 +304,7 @@ impl Lease {
     /// Continue as `vm` on a new layer that has its full disk size. The layer
     /// goes on top of the chain in `vm`, or replaces the present one. If the VM
     /// is suspended, its state from now on belongs to the new layer. A copy of
-    /// the UEFI variables in `vm` goes along with it.
+    /// the UEFI variables and the TPM in `vm` goes along with it.
     pub(crate) fn fork(&mut self, mut vm: Vm, compact: bool) -> Result<()> {
         let id = Uuid::new_v4();
         let chain = if compact {
@@ -308,9 +318,9 @@ impl Lease {
             storage.active.clear();
         }
         storage.active.push(id);
-        let vars = vm.uefi.filter(|_| !compact);
-        if vars.is_some() {
-            vm.uefi = Some(Uefi::new());
+        let uefi = vm.uefi.filter(|_| !compact);
+        if let Some(uefi) = &uefi {
+            vm.uefi = Some(uefi.renamed());
         }
         vm.version = vm.needed_version();
         vm.validate()?;
@@ -318,13 +328,13 @@ impl Lease {
         let old = self.vm.files();
         let new: Vec<_> = vm.files().difference(&old).cloned().collect();
         let result = (|| {
-            let own = vm.uefi.map(|uefi| uefi.file());
-            if let (Some(vars), Some(copy)) = (vars, &vm.uefi) {
-                vars.copy(&self.dir, copy, &self.dir)?;
+            let own: Vec<_> = vm.uefi.iter().flat_map(|uefi| uefi.files()).collect();
+            if let (Some(uefi), Some(copy)) = (uefi, &vm.uefi) {
+                uefi.copy(&self.dir, copy, &self.dir)?;
             }
             // Only a snapshot of a suspended VM adds anything else.
             for name in &new {
-                if *name != layer && Some(name) != own.as_ref() {
+                if *name != layer && !own.contains(name) {
                     self.link_state(name)?;
                 }
             }

@@ -359,6 +359,8 @@ fn live_edit() -> Result<()> {
             None,
             false,
             Firmware::Direct,
+            None,
+            None,
             bluevm_core::Resources {
                 cpus,
                 memory_mib: None,

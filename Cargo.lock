@@ -159,6 +159,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -250,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-cli"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "bluevm-core",
@@ -262,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-core"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "futures-executor",
@@ -283,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-gui"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "bluevm-core",
@@ -299,7 +305,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-runner"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "bluevm-core",
@@ -315,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-vmm"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -323,15 +329,20 @@ dependencies = [
  "consomme",
  "crc32c",
  "crc32fast",
- "embedded-io",
+ "embedded-io 0.6.1",
  "ext4-view",
  "fatfs",
+ "firmware_uefi_custom_vars",
  "fuse",
+ "guid",
+ "hyperv_secure_boot_templates",
+ "hyperv_uefi_custom_vars_json",
  "lambutter",
  "lamlvm",
  "lamxfs",
  "lx",
  "lxutil",
+ "ms-tpm-20-ref",
  "pal_async",
  "png",
  "ruzstd",
@@ -495,6 +506,15 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-app-kit 0.2.2",
  "objc2-foundation 0.2.2",
+]
+
+[[package]]
+name = "cobs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -796,6 +816,12 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 
 [[package]]
 name = "embedded-io"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef1a6892d9eef45c8fa6b9e0086428a2cca8491aca8f787c534a3d6d0bcb3ced"
+
+[[package]]
+name = "embedded-io"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
@@ -833,7 +859,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -922,6 +948,17 @@ name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
+
+[[package]]
+name = "firmware_uefi_custom_vars"
+version = "0.0.0"
+source = "git+https://github.com/microsoft/openvmm?rev=79aaf2c142d1b933bbdb91af0512593919ce897e#79aaf2c142d1b933bbdb91af0512593919ce897e"
+dependencies = [
+ "guid",
+ "mesh_protobuf",
+ "thiserror 2.0.21",
+ "uefi_specs",
+]
 
 [[package]]
 name = "flate2"
@@ -1226,6 +1263,7 @@ version = "0.0.0"
 source = "git+https://github.com/microsoft/openvmm?rev=79aaf2c142d1b933bbdb91af0512593919ce897e#79aaf2c142d1b933bbdb91af0512593919ce897e"
 dependencies = [
  "getrandom",
+ "mesh_protobuf",
  "thiserror 2.0.21",
  "win_etw_provider",
  "windows 0.62.2",
@@ -1333,6 +1371,30 @@ name = "hexf-parse"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
+
+[[package]]
+name = "hyperv_secure_boot_templates"
+version = "0.0.0"
+source = "git+https://github.com/microsoft/openvmm?rev=79aaf2c142d1b933bbdb91af0512593919ce897e#79aaf2c142d1b933bbdb91af0512593919ce897e"
+dependencies = [
+ "firmware_uefi_custom_vars",
+ "serde_json",
+]
+
+[[package]]
+name = "hyperv_uefi_custom_vars_json"
+version = "0.0.0"
+source = "git+https://github.com/microsoft/openvmm?rev=79aaf2c142d1b933bbdb91af0512593919ce897e#79aaf2c142d1b933bbdb91af0512593919ce897e"
+dependencies = [
+ "base64",
+ "firmware_uefi_custom_vars",
+ "guid",
+ "serde",
+ "serde_helpers",
+ "serde_json",
+ "thiserror 2.0.21",
+ "zerocopy",
+]
 
 [[package]]
 name = "iced"
@@ -1736,7 +1798,7 @@ version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "51238a7e3a4279a1bed4cf6f87527c6acbd25308f8d3205266b711a78501663a"
 dependencies = [
- "embedded-io",
+ "embedded-io 0.6.1",
  "nom 7.1.3",
  "serde",
  "snafu",
@@ -2059,6 +2121,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ms-tpm-20-ref"
+version = "0.0.0"
+source = "git+https://github.com/microsoft/ms-tpm-20-ref-rs.git?rev=9a24154df7b09cd1a0b90f25a7bf9cbb16e24c7d#9a24154df7b09cd1a0b90f25a7bf9cbb16e24c7d"
+dependencies = [
+ "cc",
+ "once_cell",
+ "openssl-sys",
+ "postcard",
+ "serde",
+ "tracing",
+ "walkdir",
+]
+
+[[package]]
 name = "mutate_once"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2154,7 +2230,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2489,6 +2565,28 @@ version = "0.0.0"
 source = "git+https://github.com/microsoft/openvmm?rev=79aaf2c142d1b933bbdb91af0512593919ce897e#79aaf2c142d1b933bbdb91af0512593919ce897e"
 
 [[package]]
+name = "openssl-src"
+version = "300.6.1+3.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46eb8fb9fb3b61ce1c0f8a026c4c1a0714d3a9e138e7fbde78753ce2babc3846"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "openssl-sys"
+version = "0.9.118"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19c413d6ec9ebaf5e1c829d355cb3e9f783778d700f135be0921d52fce3c60ae"
+dependencies = [
+ "cc",
+ "libc",
+ "openssl-src",
+ "pkg-config",
+ "vcpkg",
+]
+
+[[package]]
 name = "orbclient"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2705,6 +2803,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
 dependencies = [
  "portable-atomic",
+]
+
+[[package]]
+name = "postcard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
+dependencies = [
+ "cobs",
+ "embedded-io 0.4.0",
+ "embedded-io 0.6.1",
+ "serde",
 ]
 
 [[package]]
@@ -2952,7 +3062,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2968,6 +3078,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 dependencies = [
  "twox-hash",
+]
+
+[[package]]
+name = "same-file"
+version = "1.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
+dependencies = [
+ "winapi-util",
 ]
 
 [[package]]
@@ -3045,6 +3164,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "serde_helpers"
+version = "0.0.0"
+source = "git+https://github.com/microsoft/openvmm?rev=79aaf2c142d1b933bbdb91af0512593919ce897e#79aaf2c142d1b933bbdb91af0512593919ce897e"
+dependencies = [
+ "base64",
+ "guid",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3351,7 +3481,7 @@ dependencies = [
  "getrandom",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3582,6 +3712,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
+name = "ucs2"
+version = "0.0.0"
+source = "git+https://github.com/microsoft/openvmm?rev=79aaf2c142d1b933bbdb91af0512593919ce897e#79aaf2c142d1b933bbdb91af0512593919ce897e"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "uefi_specs"
+version = "0.0.0"
+source = "git+https://github.com/microsoft/openvmm?rev=79aaf2c142d1b933bbdb91af0512593919ce897e#79aaf2c142d1b933bbdb91af0512593919ce897e"
+dependencies = [
+ "bitfield-struct",
+ "guid",
+ "open_enum",
+ "static_assertions",
+ "ucs2",
+ "widestring",
+ "zerocopy",
+]
+
+[[package]]
 name = "unicode-bidi"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3671,6 +3823,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
+name = "vcpkg"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+
+[[package]]
 name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3693,6 +3851,16 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "zerocopy",
+]
+
+[[package]]
+name = "walkdir"
+version = "2.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
+dependencies = [
+ "same-file",
+ "winapi-util",
 ]
 
 [[package]]
@@ -4018,6 +4186,15 @@ name = "winapi-i686-pc-windows-gnu"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6"
+
+[[package]]
+name = "winapi-util"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
+dependencies = [
+ "windows-sys 0.52.0",
+]
 
 [[package]]
 name = "winapi-x86_64-pc-windows-gnu"

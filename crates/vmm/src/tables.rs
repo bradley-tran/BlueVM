@@ -6,8 +6,10 @@ use crate::{
     ioapic,
     machine::{LOW_LIMIT, Ram},
     q35::{ECAM_BASE, ECAM_SIZE, LPC_SLOT},
+    tpm,
 };
 use anyhow::Result;
+use guid::Guid;
 use std::ops::Range;
 
 const RSDP: u64 = 0xe0000;
@@ -20,7 +22,7 @@ pub fn place(r: &Ram, cpus: u32) -> Result<()> {
     r.put(0xe0200, &fadt(0xe0300, 0xe0600, false))?;
     r.put(0xe0300, b"FACS\x40\0\0\0")?;
     r.put(0xe0400, &madt(cpus))?;
-    r.put(0xe0600, &dsdt(None, false))?;
+    r.put(0xe0600, &dsdt(None, false, false))?;
     let (entry, tables) = smbios(SMBIOS + 0x20, 0, None, &[]);
     r.put(SMBIOS, &entry)?;
     r.put(SMBIOS + 0x20, &tables)
@@ -33,6 +35,7 @@ pub fn files(
     ram: usize,
     cpus: u32,
     windows: Option<[u8; 16]>,
+    has_tpm: bool,
     strings: &[String],
 ) -> Vec<(&'static str, Vec<u8>)> {
     const TABLES: &str = "etc/acpi/tables";
@@ -52,19 +55,19 @@ pub fn files(
     let mut facs = [0; 64];
     facs[..8].copy_from_slice(b"FACS\x40\0\0\0");
     let facs = add(&facs);
-    let dsdt = add(&dsdt(Some(pci_window(ram)), windows.is_some()));
+    let dsdt = add(&dsdt(Some(pci_window(ram)), windows.is_some(), has_tpm));
     let fadt_table = fadt(facs, dsdt, true);
     let fadt_at = add(&fadt_table);
-    let madt = add(&madt(cpus));
-    let mcfg = add(&mcfg());
-    let rsdt_table = rsdt(&[fadt_at, madt, mcfg]);
+    let mut listed = vec![fadt_at, add(&madt(cpus)), add(&mcfg())];
+    if has_tpm {
+        listed.push(add(&tpm2()));
+    }
+    let rsdt_table = rsdt(&listed);
     let rsdt_at = add(&rsdt_table);
 
-    for (at, field) in [(fadt_at, 36), (fadt_at, 40)]
-        .into_iter()
-        .chain([36, 40, 44].map(|field| (rsdt_at, field)))
-    {
-        loader.pointer(TABLES, at as usize + field, 4, TABLES);
+    let listed = (0..listed.len() as u32).map(|i| (rsdt_at, 36 + i * 4));
+    for (at, field) in [(fadt_at, 36), (fadt_at, 40)].into_iter().chain(listed) {
+        loader.pointer(TABLES, (at + field) as usize, 4, TABLES);
     }
     // The firmware adds up the old checksum as well, so it must be 0.
     for (at, table) in [(fadt_at, fadt_table), (rsdt_at, rsdt_table)] {
@@ -281,6 +284,20 @@ fn mcfg() -> Vec<u8> {
     table(b"MCFG", mcfg)
 }
 
+/// Where the commands for the TPM go.
+fn tpm2() -> Vec<u8> {
+    let mut tpm2 = vec![0; 36 + 4]; // for a client computer
+    tpm2.extend_from_slice(&tpm::CONTROL.to_le_bytes());
+    tpm2.extend_from_slice(&7u32.to_le_bytes()); // started by a register
+    // No parameters, and no log here. The firmware offers one in another way.
+    tpm2.resize(76, 0);
+    let mut tpm2 = table(b"TPM2", tpm2);
+    tpm2[8] = 4;
+    tpm2[9] = 0;
+    tpm2[9] = checksum(&tpm2);
+    tpm2
+}
+
 /// First and last address where OVMF puts PCI devices, below its memory-mapped
 /// configuration. It rounds the size of everything above the RAM down to a
 /// power of two.
@@ -368,18 +385,64 @@ fn legacy_bridge() -> Vec<u8> {
     aml(&[0x5b, 0x82], &bridge)
 }
 
+/// Resources of a device: fixed, writable memory.
+fn memory(address: u64, size: u64) -> Vec<u8> {
+    let mut memory = vec![0x86, 9, 0, 1];
+    memory.extend((address as u32).to_le_bytes());
+    memory.extend((size as u32).to_le_bytes());
+    memory
+}
+
 /// Windows uses the memory-mapped configuration of PCI devices only if a
 /// device of the mainboard reserves it.
 fn reserved_memory() -> Vec<u8> {
-    let mut memory = vec![0x86, 9, 0, 1];
-    memory.extend((ECAM_BASE as u32).to_le_bytes());
-    memory.extend((ECAM_SIZE as u32).to_le_bytes());
-    device(b"MEM_", [0xc, 1], &memory)
+    device(b"MEM_", [0xc, 1], &memory(ECAM_BASE, ECAM_SIZE))
+}
+
+fn tpm_device() -> Vec<u8> {
+    let resources = crs(&memory(tpm::BASE, tpm::SIZE as u64));
+    let body = [
+        &b"TPM_\x08_HID\x0dMSFT0101\0"[..],
+        &resources,
+        &physical_presence(),
+    ]
+    .concat();
+    aml(&[0x5b, 0x82], &body)
+}
+
+/// `_DSM` with the interface for requests that someone at the PC has to
+/// confirm, such as clearing the TPM. BlueVM supports none of them, but
+/// without the interface, Windows cannot even show the state of the TPM.
+fn physical_presence() -> Vec<u8> {
+    const ID: Guid = guid::guid!("3dddfaa6-361b-4eb4-a424-8d10089d1653");
+    let answers: [&[u8]; 9] = [
+        &[0x11, 5, 0x0a, 2, 0xff, 1], // there are functions 0 to 8
+        b"\x0d1.2\0",                 // version of the interface
+        &[1],                         // request: not supported
+        &[0x12, 4, 2, 0, 0],          // no request is pending
+        &[0],                         // so nothing has to restart
+        &[0x12, 5, 3, 0, 0, 0],       // there was no request before
+        &[0x0a, 3],                   // language: not implemented
+        &[1],                         // request: not supported
+        &[0],                         // what can be requested: nothing
+    ];
+    // `If (a == b) { Return (answer) }`
+    let when = |a: u8, b: &[u8], then: &[u8]| aml(&[0xa0], &[&[0x93, a], b, then].concat());
+    let functions = answers.iter().enumerate().map(|(function, answer)| {
+        let function = [0x0a, function as u8];
+        when(0x6a, &function, &[&[0xa4], *answer].concat()) // third argument
+    });
+    let functions: Vec<u8> = functions.flatten().collect();
+    let id = [&[0x0a, 16][..], &<[u8; 16]>::from(ID)].concat();
+    let mut method = b"_DSM\x04".to_vec(); // four arguments
+    method.extend(when(0x68, &aml(&[0x11], &id), &functions)); // first argument
+    method.extend([0xa4, 0x11, 3, 1, 0]); // otherwise a buffer with a zero
+    aml(&[0x14], &method)
 }
 
 /// `_S5_`, `_PIC` and `\_SB.PCI0` with `_PRT` (slots 1..=31 -> GSIs 16..=23).
 /// The addresses for PCI devices are only needed with firmware.
-fn dsdt(window: Option<Range<u64>>, windows: bool) -> Vec<u8> {
+fn dsdt(window: Option<Range<u64>>, windows: bool, has_tpm: bool) -> Vec<u8> {
     let mut dsdt = vec![0u8; 36];
     dsdt.extend_from_slice(b"\x08_S5_\x12\x06\x02\x0a\x05\x0a\x05");
     // Method (_PIC, 1) {}
@@ -417,6 +480,9 @@ fn dsdt(window: Option<Range<u64>>, windows: bool) -> Vec<u8> {
         scope.extend(reserved_memory());
     } else if window.is_some() {
         scope.extend(ps2_devices());
+    }
+    if has_tpm {
+        scope.extend(tpm_device());
     }
     dsdt.extend(aml(&[0x10], &scope));
     table(b"DSDT", dsdt)
@@ -516,7 +582,7 @@ mod tests {
         let hash = |gib: usize, cpus| {
             let strings = ["one".to_owned(), "two".to_owned()];
             let mut all = Vec::new();
-            for (name, data) in files(gib << 30, cpus, None, &strings) {
+            for (name, data) in files(gib << 30, cpus, None, false, &strings) {
                 all.extend(name.as_bytes());
                 all.extend(data);
             }
@@ -532,11 +598,13 @@ mod tests {
     #[test]
     fn firmware_finds_valid_tables() {
         for windows in [None, Some([7; 16])] {
-            check_files(files(4 << 30, 2, windows, &[]));
+            for tpm in [false, true] {
+                check_files(files(4 << 30, 2, windows, tpm, &[]), tpm);
+            }
         }
     }
 
-    fn check_files(files: Vec<(&str, Vec<u8>)>) {
+    fn check_files(files: Vec<(&str, Vec<u8>)>, tpm: bool) {
         let mut files: BTreeMap<_, _> = files.into_iter().collect();
         let script = files.remove("etc/table-loader").unwrap();
         let base = |name: &str| {
@@ -581,11 +649,16 @@ mod tests {
             table
         };
         let rsdt = table(word(root, 16));
-        let names = [36, 40, 44].map(|at| table(word(rsdt, at))[..4].to_vec());
-        assert_eq!(names, [b"FACP", b"APIC", b"MCFG"]);
+        let names = rsdt[36..].chunks(4).map(|at| &table(word(at, 0))[..4]);
+        let mut expected = vec![b"FACP", b"APIC", b"MCFG"];
+        expected.extend(tpm.then_some(b"TPM2"));
+        assert_eq!(names.collect::<Vec<_>>(), expected);
         let fadt = table(word(rsdt, 36));
         assert_eq!(&table(word(fadt, 36))[..4], b"FACS");
-        assert_eq!(&table(word(fadt, 40))[..4], b"DSDT");
+        let dsdt = table(word(fadt, 40));
+        assert_eq!(&dsdt[..4], b"DSDT");
+        assert_eq!(dsdt.windows(8).any(|w| w == b"MSFT0101"), tpm);
+        assert_eq!(dsdt.windows(4).any(|w| w == b"_DSM"), tpm);
     }
 
     #[test]

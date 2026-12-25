@@ -116,6 +116,8 @@ impl Vm {
                 snapshots.remove(index.context("snapshot no longer exists")?);
             }
         }
+        // The deleted snapshot can have been the reason for a newer one.
+        vm.version = vm.needed_version();
         vm.validate()?;
         for share in &mut vm.shares {
             // Folders that were accepted before can be missing for now, for

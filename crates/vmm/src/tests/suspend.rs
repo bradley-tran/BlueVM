@@ -636,6 +636,8 @@ pub(super) fn live_vm(
         None,
         false,
         firmware(),
+        security(),
+        security(),
         bluevm_core::Resources {
             cpus,
             memory_mib: None,
@@ -843,6 +845,8 @@ fn live_busy_host() -> Result<()> {
             None,
             true,
             bluevm_core::Firmware::Direct,
+            None,
+            None,
             bluevm_core::Resources {
                 cpus,
                 memory_mib: None,

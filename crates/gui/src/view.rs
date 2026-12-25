@@ -131,6 +131,17 @@ fn status<'a>(state: State) -> Ui<'a> {
     .align_y(Center)
     .into()
 }
+/// "UEFI" and what the VM has besides it.
+fn firmware_label(firmware: Firmware, security: Security) -> String {
+    let mut label = firmware.to_string();
+    for (on, name) in [(security.tpm, "TPM"), (security.secure_boot, "Secure Boot")] {
+        if on {
+            label += "    ·    ";
+            label += name;
+        }
+    }
+    label
+}
 fn section<'a>(glyph: char, title: &'a str, body: impl Into<Ui<'a>>) -> Ui<'a> {
     container(
         column![
@@ -221,13 +232,29 @@ fn welcome<'a>() -> Ui<'a> {
     container(body).center(Fill).into()
 }
 
+/// A VM that this version cannot use. It stays as it is.
+fn unreadable<'a>(vm: &Unreadable) -> Ui<'a> {
+    let about = column![
+        text(vm.reason.clone()).size(14),
+        hint("BlueVM does not change or delete this VM. Your other VMs are not affected."),
+        hint(format!("ID  {}", vm.id)),
+    ]
+    .spacing(7);
+    column![
+        text(vm.label()).font(strong()).size(25).width(Fill),
+        section('\u{e7ba}', "This VM cannot be used", about)
+    ]
+    .spacing(20)
+    .into()
+}
+
 impl App {
     fn sidebar(&self) -> Ui<'_> {
         let mut list = Column::new().spacing(4);
-        let mut count = 0;
-        for item in self.matching() {
-            count += 1;
-            let active = self.selection == Some(item.vm.id);
+        let (items, unreadable) = self.matching();
+        let count = items.len() + unreadable.len();
+        let entry = |id, glyph, about: Column<'static, Msg>| {
+            let active = self.selection == Some(id);
             let left =
                 container(space().width(3).height(29)).style(move |t: &Theme| container::Style {
                     background: active.then_some(
@@ -241,39 +268,36 @@ impl App {
                     border: border::rounded(2),
                     ..Default::default()
                 });
-            let content = row![
-                left,
-                icon('\u{e7f4}').size(19).style(quiet),
-                column![
-                    text(&item.vm.name).font(strong()).size(15).width(Fill),
-                    hint(
-                        item.vm
-                            .installer_id
-                            .image()
-                            .map_or(item.vm.guest_name(), |i| i.short_name)
-                    ),
-                    status(if active && self.clone_job.is_some() {
-                        State::Busy
-                    } else {
-                        item.state
-                    })
-                ]
-                .spacing(3)
-                .width(Fill)
-            ]
-            .align_y(Center)
-            .spacing(11);
-            list = list.push(
-                button(content)
-                    .width(Fill)
-                    .padding([9, 6])
-                    .style(if active { selected } else { button::subtle })
-                    .on_press_maybe((!self.pending).then_some(Msg::Select(item.vm.id))),
-            );
+            let about = about.spacing(3).width(Fill);
+            button(
+                row![left, icon(glyph).size(19).style(quiet), about]
+                    .align_y(Center)
+                    .spacing(11),
+            )
+            .width(Fill)
+            .padding([9, 6])
+            .style(if active { selected } else { button::subtle })
+            .on_press_maybe((!self.pending).then_some(Msg::Select(id)))
+        };
+        let name = |name: String| text(name).font(strong()).size(15).width(Fill);
+        for item in items {
+            let cloning = self.selection == Some(item.vm.id) && self.clone_job.is_some();
+            let image = item.vm.installer_id.image();
+            let about = column![
+                name(item.vm.name.clone()),
+                hint(image.map_or(item.vm.guest_name(), |i| i.short_name)),
+                status(if cloning { State::Busy } else { item.state })
+            ];
+            list = list.push(entry(item.vm.id, '\u{e7f4}', about));
+        }
+        for vm in unreadable {
+            let about = column![name(vm.label()), hint("Cannot be used")];
+            list = list.push(entry(vm.id, '\u{e7ba}', about));
         }
         if count == 0 {
+            let empty = self.items.is_empty() && self.unreadable.is_empty();
             list = list.push(
-                container(hint(if self.items.is_empty() {
+                container(hint(if empty {
                     "No virtual machines yet"
                 } else {
                     "No matching VMs"
@@ -381,7 +405,10 @@ impl App {
             }
             Page::Home => match self.selected() {
                 Some(item) => self.details(item),
-                None => welcome(),
+                None => match self.selected_unreadable() {
+                    Some(vm) => unreadable(vm),
+                    None => welcome(),
+                },
             },
         };
         body = body.push(content);
@@ -512,29 +539,41 @@ impl App {
             body = body.push(section('\u{e946}', "Install Windows", guide));
         } else if !vm.installed {
             let disk = format!("the {} GiB virtual disk (/dev/vda)", vm.disk_gib);
+            let direct = vm.firmware() == Firmware::Direct;
             let (title, instructions) = match vm.installer_id {
                 InstallerId::Debian => (
                     "Install Debian Xfce",
                     format!(
-                        "Open Install Debian on the live desktop. Choose Erase disk on {disk}. Leave encryption off, then restart."
+                        "Open Install Debian on the live desktop. Choose Erase disk on {disk}.{} Then restart.",
+                        // It encrypts `/boot` as well.
+                        if direct {
+                            " Leave encryption off, because this installer only supports it with UEFI firmware."
+                        } else {
+                            ""
+                        }
                     ),
                 ),
                 InstallerId::Ubuntu => (
                     "Install Ubuntu Desktop",
                     format!(
-                        "Choose Install Ubuntu and Interactive installation. Choose Erase disk and install Ubuntu on {disk}. Leave encryption off, then restart."
+                        "Choose Install Ubuntu and Interactive installation. Choose Erase disk and install Ubuntu on {disk}, then restart."
                     ),
                 ),
                 InstallerId::Fedora => (
                     "Install Fedora Workstation",
                     format!(
-                        "Choose Install Fedora. Let it use all of {disk} with the default partitions. Leave encryption off, then restart."
+                        "Choose Install Fedora. Let it use all of {disk} with the default partitions, then restart."
                     ),
                 ),
                 InstallerId::Other => (
                     "Install Linux",
                     format!(
-                        "Install to {disk}. The default partitions work for most distributions. Leave encryption off, then restart."
+                        "Install to {disk}. The default partitions work for most distributions.{} Then restart.",
+                        if direct {
+                            " If you encrypt the disk, /boot has to stay unencrypted."
+                        } else {
+                            ""
+                        }
                     ),
                 ),
             };
@@ -561,7 +600,7 @@ impl App {
                     format!("{} vCPU{}", vm.cpus, if vm.cpus == 1 { "" } else { "s" })
                 ),
                 value("Memory", format!("{} MiB", vm.memory_mib)),
-                value("Firmware", vm.firmware().to_string()),
+                value("Firmware", firmware_label(vm.firmware(), vm.security())),
                 rule::horizontal(1),
                 value("Display", format!("{w} × {h}    ·    {}", vm.display)),
                 value(
@@ -918,10 +957,10 @@ impl App {
         for s in vm.snapshots() {
             let contents = match &s.memory {
                 Some(memory) => {
-                    format!(
-                        "With memory    ·    {}",
-                        bluevm_core::size_label(memory.bytes)
-                    )
+                    let size = bluevm_core::size_label(memory.bytes);
+                    let old = item.unencrypted.contains(&s.id);
+                    let note = if old { "    ·    Not encrypted" } else { "" };
+                    format!("With memory    ·    {size}{note}")
                 }
                 None => "Disk only".into(),
             };
@@ -993,9 +1032,7 @@ impl App {
             Firmware::Direct => {
                 "BlueVM starts the Linux kernel itself, without a boot menu. This is right for most systems."
             }
-            Firmware::Uefi => {
-                "Starts the system like a PC, with its own boot menu. Without Secure Boot and TPM."
-            }
+            Firmware::Uefi => "Starts the system like a PC, with its own boot menu.",
         };
         let mut content = column![
             row![
@@ -1022,13 +1059,28 @@ impl App {
             if detected.is_some_and(|d| !d.direct && d.windows.is_none()) {
                 content = content.push(hint(bluevm_core::NEEDS_UEFI));
             }
-            let warning = match f.is_windows() {
-                true => windows::LICENSE_NOTE,
-                false => bluevm_core::UEFI_WARNING,
-            };
-            content = content.push(text(warning).size(13).style(text::warning));
+            content = content.push(self.security());
+            for note in f.firmware.notes(f.security, f.is_windows()) {
+                content = content.push(text(note).size(13).style(text::warning));
+            }
         }
         (content.into(), usable)
+    }
+    /// What a VM with UEFI firmware can have besides it.
+    fn security(&self) -> Ui<'_> {
+        let now = self.form.security;
+        column![
+            checkbox(now.tpm)
+                .label("TPM")
+                .on_toggle(move |tpm| Msg::Security(Security { tpm, ..now })),
+            hint("Keeps keys for the guest, for example the one of an encrypted disk. Only your Windows account on this PC can open it."),
+            checkbox(now.secure_boot)
+                .label("Secure Boot")
+                .on_toggle(move |secure_boot| Msg::Security(Security { secure_boot, ..now })),
+            hint("Only starts systems that Microsoft has signed. Some Linux distributions are not signed, for example Arch."),
+        ]
+        .spacing(8)
+        .into()
     }
     /// Where the drivers for a new Windows guest are.
     fn drivers(&self) -> Ui<'_> {
@@ -1208,8 +1260,16 @@ impl App {
                 format!("Installed {}", f.guest_name()),
             ))
         }
-        if !creating && !running {
-            general = general.push(value("Firmware", f.firmware.to_string()));
+        if self.page == Page::Edit && f.firmware == Firmware::Uefi {
+            let before = self.selected().map(|item| item.vm.security());
+            general = general
+                .push(value("Firmware", f.firmware.to_string()))
+                .push(self.security());
+            for note in f.security.notes(before.unwrap_or_default(), f.is_windows()) {
+                general = general.push(text(note).size(13).style(text::warning));
+            }
+        } else if !creating && !running {
+            general = general.push(value("Firmware", firmware_label(f.firmware, f.security)));
         }
         let mut fields = row![
             column![

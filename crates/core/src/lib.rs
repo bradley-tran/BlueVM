@@ -8,9 +8,10 @@ pub use disk::Disk;
 mod edit;
 pub use edit::Edit;
 mod firmware;
-pub use firmware::{Firmware, UEFI_WARNING, Uefi};
+pub use firmware::{Firmware, SECURITY_NEEDS_UEFI, Security, TPM_OFF_WARNING, Uefi};
 mod grow;
 pub use grow::{host_bytes, size_label};
+pub mod secret;
 mod snapshot;
 pub use snapshot::{MAX_DEPTH, SNAPSHOT_WARNING, Snapshot, Storage, validate_snapshot_name};
 mod installer;
@@ -18,9 +19,10 @@ pub mod iso;
 mod network;
 mod share;
 mod suspend;
+mod tpm;
 mod udf;
 pub mod windows;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 pub use installer::{
     Candidate, CustomIso, Detected, INSTALLERS, Installer, InstallerId, NEEDS_DIRECT, NEEDS_UEFI,
     UNVERIFIED_WARNING, detect_iso, open_drivers,
@@ -36,10 +38,13 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
-pub use suspend::{DISCARD_WARNING, Memory, Suspended};
+pub use suspend::{DISCARD_WARNING, ENCRYPTED_STATE, Memory, Suspended};
+pub use tpm::{TPM_MEMORY, TpmFile};
 pub use uuid::Uuid;
 pub use windows::Windows;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+/// Version of the configuration of a VM that uses everything there is.
+const NEWEST_VERSION: u32 = 5;
 pub const DISK: &str = "disk.raw";
 pub const LOG: &str = "serial.log";
 pub const ERROR: &str = "last-error.txt";
@@ -389,7 +394,14 @@ impl Vm {
     }
     /// The oldest configuration version with everything that this VM uses.
     fn needed_version(&self) -> u32 {
+        let mut security = self
+            .snapshots()
+            .iter()
+            .filter_map(|s| s.uefi)
+            .chain(self.uefi)
+            .map(|uefi| uefi.security());
         match (self.uefi, &self.storage) {
+            _ if security.any(|security| security != Security::default()) => NEWEST_VERSION,
             _ if self.windows.is_some() => 4,
             (Some(_), _) => 3,
             (None, Some(_)) => 2,
@@ -435,6 +447,67 @@ impl Vm {
 
 #[derive(Clone, Debug)]
 pub struct Library(PathBuf);
+
+/// All VMs, by name.
+#[derive(Clone, Debug, Default)]
+pub struct Inventory {
+    pub vms: Vec<Vm>,
+    pub unreadable: Vec<Unreadable>,
+}
+
+/// New settings for a VM that does not run. Everything else stays the same.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Changes {
+    pub cpus: Option<u32>,
+    pub memory_mib: Option<u32>,
+    pub display: Option<DisplayMode>,
+    pub resolution: Option<Resolution>,
+    pub audio: Option<AudioMode>,
+    pub clipboard: Option<ClipboardMode>,
+    pub disk_gib: Option<u32>,
+    pub tpm: Option<bool>,
+    pub secure_boot: Option<bool>,
+}
+
+/// A VM that this version of BlueVM leaves alone, because a newer one has
+/// changed it or its configuration is damaged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Unreadable {
+    pub id: Uuid,
+    /// Unless even that is lost.
+    pub name: Option<String>,
+    pub reason: String,
+}
+
+impl Unreadable {
+    fn new(id: Uuid, config: &Path, error: &anyhow::Error) -> Self {
+        /// What all versions have in common.
+        #[derive(Deserialize)]
+        struct Basics {
+            name: Option<String>,
+            version: Option<u32>,
+        }
+        let basics = fs::read(config)
+            .ok()
+            .and_then(|config| serde_json::from_slice::<Basics>(&config).ok());
+        let version = basics.as_ref().and_then(|b| b.version);
+        let reason = if version > Some(NEWEST_VERSION) {
+            "A newer version of BlueVM has changed this VM. Use that version for it.".into()
+        } else {
+            format!("BlueVM cannot read the configuration of this VM: {error:#}.")
+        };
+        Self {
+            id,
+            name: basics.and_then(|b| b.name),
+            reason,
+        }
+    }
+
+    /// The name, or something to tell the VM apart.
+    pub fn label(&self) -> String {
+        self.name.clone().unwrap_or_else(|| self.id.to_string())
+    }
+}
 
 fn lock(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
@@ -544,28 +617,47 @@ impl Library {
         vm.validate()?;
         Ok(vm)
     }
-    pub fn list(&self) -> Result<Vec<Vm>> {
-        let mut v = vec![];
+    /// A VM that cannot be read does not affect the others.
+    pub fn list(&self) -> Result<Inventory> {
+        let mut found = Inventory::default();
         for e in fs::read_dir(&self.0)? {
             let e = e?;
             if e.file_type()?.is_dir()
                 && let Ok(id) = e.file_name().to_string_lossy().parse()
-                && e.path().join("vm.json").exists()
+                && let config = e.path().join("vm.json")
+                && config.exists()
             {
-                v.push(self.get(id).with_context(|| format!("read VM {id}"))?);
+                match self.get(id) {
+                    Ok(vm) => found.vms.push(vm),
+                    // It was deleted in the meantime.
+                    Err(_) if !config.exists() => (),
+                    Err(error) => found.unreadable.push(Unreadable::new(id, &config, &error)),
+                }
             }
         }
-        v.sort_by_key(|x| x.name.to_lowercase());
-        Ok(v)
+        found.vms.sort_by_key(|vm| vm.name.to_lowercase());
+        found.unreadable.sort_by_key(|vm| vm.label().to_lowercase());
+        Ok(found)
     }
     pub fn find(&self, name: &str) -> Result<Vm> {
-        if let Ok(id) = name.parse() {
-            return self.get(id);
-        }
-        self.list()?
+        let id = name.parse::<Uuid>().ok();
+        let found = self.list()?;
+        let matches = |other: &str| other.to_lowercase() == name.to_lowercase();
+        if let Some(vm) = found
+            .vms
             .into_iter()
-            .find(|v| v.name.to_lowercase() == name.to_lowercase())
-            .ok_or_else(|| InventoryError::Missing(name.to_owned()).into())
+            .find(|vm| Some(vm.id) == id || matches(&vm.name))
+        {
+            return Ok(vm);
+        }
+        let unreadable = found
+            .unreadable
+            .into_iter()
+            .find(|vm| Some(vm.id) == id || vm.name.as_deref().is_some_and(matches));
+        Err(match unreadable {
+            Some(vm) => anyhow!("{}: {}", vm.label(), vm.reason),
+            None => InventoryError::Missing(name.to_owned()).into(),
+        })
     }
     pub fn acquire(&self, id: Uuid) -> Result<Lease> {
         let dir = self.dir(id);
@@ -587,6 +679,8 @@ impl Library {
         drivers: Option<PathBuf>,
         allow_unverified: bool,
         firmware: Firmware,
+        tpm: Option<bool>,
+        secure_boot: Option<bool>,
         resources: Resources<impl Into<Option<u32>>>,
         disk_gib: u32,
         network: Network,
@@ -626,7 +720,7 @@ impl Library {
             installer_id,
             custom_iso,
             installed: false,
-            uefi: (firmware == Firmware::Uefi).then(Uefi::new),
+            uefi: firmware::choose(firmware, is_windows, tpm, secure_boot)?,
             windows,
             storage: None,
             network,
@@ -640,10 +734,16 @@ impl Library {
     }
     /// Hold `inventory.lock` until the VM has its name.
     fn check_new_name(&self, vm: &Vm) -> Result<()> {
-        if self
-            .list()?
+        let found = self.list()?;
+        let readable = found.vms.iter().map(|v| (v.id, v.name.as_str()));
+        // Another version of BlueVM would have two VMs with the same name.
+        let unreadable = found
+            .unreadable
             .iter()
-            .any(|v| v.id != vm.id && v.name.to_lowercase() == vm.name.to_lowercase())
+            .filter_map(|v| Some((v.id, v.name.as_deref()?)));
+        if readable
+            .chain(unreadable)
+            .any(|(id, name)| id != vm.id && name.to_lowercase() == vm.name.to_lowercase())
         {
             return Err(InventoryError::Duplicate(vm.name.clone()).into());
         }
@@ -656,6 +756,9 @@ impl Library {
         fs::create_dir(&dir)?;
         let result = (|| -> Result<()> {
             Disk::create_sparse(&dir, vm.disk_gib)?;
+            if let Some(uefi) = &vm.uefi {
+                uefi.create(&dir)?;
+            }
             Lease {
                 vm: vm.clone(),
                 dir: dir.clone(),
@@ -669,48 +772,27 @@ impl Library {
         }
         Ok(vm)
     }
-    #[allow(clippy::too_many_arguments)]
-    pub fn set_resources(
-        &self,
-        id: Uuid,
-        cpus: Option<u32>,
-        memory: Option<u32>,
-        display: Option<DisplayMode>,
-        resolution: Option<Resolution>,
-        audio: Option<AudioMode>,
-        clipboard: Option<ClipboardMode>,
-        disk_gib: Option<u32>,
-    ) -> Result<Vm> {
+    pub fn set_resources(&self, id: Uuid, changes: Changes) -> Result<Vm> {
         ensure!(
-            cpus.is_some()
-                || memory.is_some()
-                || display.is_some()
-                || resolution.is_some()
-                || audio.is_some()
-                || clipboard.is_some()
-                || disk_gib.is_some(),
-            "specify CPU count, memory, disk size, display, resolution, audio or clipboard"
+            changes != Changes::default(),
+            "specify CPU count, memory, disk size, display, resolution, audio, clipboard, TPM or Secure Boot"
         );
         let mut lease = self.edit(id)?;
-        if let Some(n) = cpus {
-            lease.vm.cpus = n;
-        }
-        if let Some(mib) = memory {
-            lease.vm.memory_mib = mib;
-        }
-        if let Some(d) = display {
-            lease.vm.display = d;
-        }
-        if let Some(r) = resolution {
-            lease.vm.resolution = r;
-        }
-        if let Some(a) = audio {
-            lease.vm.audio = a;
-        }
-        if let Some(c) = clipboard {
-            lease.vm.clipboard = c;
-        }
-        lease.grow(disk_gib.unwrap_or(lease.vm.disk_gib))?;
+        let mut security = lease.vm.security();
+        security.tpm = changes.tpm.unwrap_or(security.tpm);
+        security.secure_boot = changes.secure_boot.unwrap_or(security.secure_boot);
+        lease.check_security(security)?;
+        let now = lease.vm.resources();
+        lease.vm.set_resources(Resources {
+            cpus: changes.cpus.unwrap_or(now.cpus),
+            memory_mib: changes.memory_mib.unwrap_or(now.memory_mib),
+            display: changes.display.unwrap_or(now.display),
+            resolution: changes.resolution.unwrap_or(now.resolution),
+            audio: changes.audio.unwrap_or(now.audio),
+            clipboard: changes.clipboard.unwrap_or(now.clipboard),
+        });
+        lease.grow(changes.disk_gib.unwrap_or(lease.vm.disk_gib))?;
+        lease.set_security(security)?;
         Ok(lease.vm)
     }
     #[allow(clippy::too_many_arguments)]
@@ -718,6 +800,7 @@ impl Library {
         &self,
         id: Uuid,
         resources: Resources,
+        security: Security,
         disk_gib: u32,
         iso: Option<PathBuf>,
         drivers: Option<PathBuf>,
@@ -725,6 +808,7 @@ impl Library {
         shares: Vec<SharedFolder>,
     ) -> Result<()> {
         let mut lease = self.edit(id)?;
+        lease.check_security(security)?;
         validate_shares(&shares)?;
         let shares = share::resolve_all(shares, &lease.dir)?;
         lease.vm.network = network;
@@ -746,7 +830,8 @@ impl Library {
                 .context("only Windows guests need the drivers")?
                 .drivers = path.canonicalize()?;
         }
-        lease.grow(disk_gib)
+        lease.grow(disk_gib)?;
+        lease.set_security(security)
     }
     pub fn delete(&self, id: Uuid) -> Result<()> {
         let _guard = lock(&self.0.join("inventory.lock"))?;
@@ -763,6 +848,7 @@ impl Library {
             suspend::STATE,
             suspend::STATE_TEMP,
             suspend::RESUMED,
+            firmware::VARS_TEMP,
         ];
         lease.check_layers()?;
         let files = lease.vm.files();
@@ -836,6 +922,72 @@ mod tests {
             expand: false,
         }
     }
+    #[test]
+    fn unreadable_vms_leave_the_others_alone() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let lib = Library::at(root.path().to_owned())?;
+        let add = |name: &str| {
+            let mut vm = sample();
+            vm.name = name.into();
+            lib.insert(vm).map(|vm| vm.id)
+        };
+        let [good, newer, damaged, empty] =
+            [add("Good")?, add("Newer")?, add("Damaged")?, add("Empty")?];
+        let config = |id| lib.dir(id).join("vm.json");
+        let mut json: serde_json::Value = serde_json::from_slice(&fs::read(config(newer))?)?;
+        json["version"] = 6.into();
+        json["firmware"] = "unknown".into();
+        json["cpus"] = "another type".into();
+        let json = serde_json::to_vec(&json)?;
+        fs::write(config(newer), &json)?;
+        let text = fs::read_to_string(config(damaged))?.replace("memory_mib", "memory");
+        fs::write(config(damaged), text)?;
+        fs::write(config(empty), "")?;
+
+        let found = lib.list()?;
+        assert_eq!(found.vms.iter().map(|vm| vm.id).collect::<Vec<_>>(), [good]);
+        let unreadable: Vec<_> = found
+            .unreadable
+            .iter()
+            .map(|vm| (vm.id, vm.name.as_deref()))
+            .collect();
+        for expected in [
+            (newer, Some("Newer")),
+            (damaged, Some("Damaged")),
+            (empty, None),
+        ] {
+            assert!(unreadable.contains(&expected), "{unreadable:?}");
+        }
+        assert_eq!(unreadable.len(), 3);
+        let reason = |id| {
+            let vm = found.unreadable.iter().find(|vm| vm.id == id).unwrap();
+            vm.reason.as_str()
+        };
+        assert!(reason(newer).starts_with("A newer version"));
+        assert!(
+            reason(damaged).contains("memory_mib"),
+            "{}",
+            reason(damaged)
+        );
+
+        // Their names stay taken, and nothing changes or deletes them.
+        assert_eq!(lib.find("good")?.id, good);
+        for name in ["newer", &newer.to_string()] {
+            let error = lib.find(name).unwrap_err().to_string();
+            assert!(error.contains("A newer version"), "{error}");
+        }
+        assert!(add("DAMAGED").is_err());
+        add("Other")?;
+        let rename = |name: &str| lib.apply(good, Edit::Rename(name.into()));
+        assert!(rename("newer").is_err());
+        rename("Better")?;
+        for id in [newer, damaged, empty] {
+            assert!(lib.delete(id).is_err() && lib.acquire(id).is_err());
+        }
+        assert_eq!(fs::read(config(newer))?, json);
+        lib.delete(good)
+    }
+
     #[test]
     fn inventory_round_trip() -> Result<()> {
         let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
@@ -962,6 +1114,7 @@ mod tests {
                     audio: AudioMode::Off,
                     clipboard: ClipboardMode::Off,
                 },
+                Security::default(),
                 32,
                 None,
                 None,
@@ -970,44 +1123,32 @@ mod tests {
             )
             .is_err()
         );
-        assert!(
-            lib.set_resources(id, Some(1), None, None, None, None, None, None)
-                .is_err()
-        );
-        assert!(
-            lib.set_resources(
-                id,
-                None,
-                None,
-                Some(DisplayMode::Framebuffer),
-                None,
-                None,
-                None,
-                None
-            )
-            .is_err()
-        );
-        assert!(
-            lib.set_resources(id, None, None, None, Some(Resolution::Hd), None, None, None)
-                .is_err()
-        );
-        assert!(
-            lib.set_resources(id, None, None, None, None, Some(AudioMode::Off), None, None)
-                .is_err()
-        );
-        assert!(
-            lib.set_resources(
-                id,
-                None,
-                None,
-                None,
-                None,
-                None,
-                Some(ClipboardMode::Off),
-                None
-            )
-            .is_err()
-        );
+        let set = |changes| lib.set_resources(id, changes);
+        let none = Changes::default();
+        for changes in [
+            Changes {
+                cpus: Some(1),
+                ..none
+            },
+            Changes {
+                display: Some(DisplayMode::Framebuffer),
+                ..none
+            },
+            Changes {
+                resolution: Some(Resolution::Hd),
+                ..none
+            },
+            Changes {
+                audio: Some(AudioMode::Off),
+                ..none
+            },
+            Changes {
+                clipboard: Some(ClipboardMode::Off),
+                ..none
+            },
+        ] {
+            assert!(set(changes).is_err());
+        }
         let disk = lease.disk()?;
         assert!(lease.disk().is_err());
         drop(disk);
@@ -1027,6 +1168,7 @@ mod tests {
                 audio: AudioMode::On,
                 clipboard: ClipboardMode::HostToGuest,
             },
+            Security::default(),
             32,
             None,
             None,
@@ -1037,90 +1179,59 @@ mod tests {
         assert_eq!(lib.get(id)?.display, DisplayMode::Framebuffer);
         assert_eq!(lib.get(id)?.audio, AudioMode::On);
         assert_eq!(lib.get(id)?.clipboard, ClipboardMode::HostToGuest);
-        assert!(
-            lib.set_resources(id, None, None, None, None, None, None, None)
-                .is_err()
-        );
+        assert!(set(none).is_err());
+        let both = |cpus, memory_mib| Changes {
+            cpus,
+            memory_mib,
+            ..none
+        };
         for n in [0, 9, u32::MAX] {
-            assert!(
-                lib.set_resources(id, Some(n), Some(4096), None, None, None, None, None)
-                    .is_err()
-            );
+            assert!(set(both(Some(n), Some(4096))).is_err());
         }
-        assert!(
-            lib.set_resources(id, Some(8), Some(1024), None, None, None, None, None)
-                .is_err()
-        );
+        assert!(set(both(Some(8), Some(1024))).is_err());
         let unchanged = lib.get(id)?;
         assert_eq!((unchanged.cpus, unchanged.memory_mib), (3, 3072));
         for n in 1..=8 {
-            let updated = lib.set_resources(id, Some(n), None, None, None, None, None, None)?;
+            let updated = set(both(Some(n), None))?;
             assert_eq!((updated.cpus, updated.memory_mib), (n, 3072));
         }
-        assert_eq!(
-            lib.set_resources(id, None, Some(8192), None, None, None, None, None)?
-                .cpus,
-            8
-        );
-        let updated = lib.set_resources(id, Some(5), Some(3072), None, None, None, None, None)?;
+        assert_eq!(set(both(None, Some(8192)))?.cpus, 8);
+        let updated = set(both(Some(5), Some(3072)))?;
         assert_eq!((updated.cpus, updated.memory_mib), (5, 3072));
         assert_eq!(updated.display, DisplayMode::Framebuffer);
         assert_eq!(updated.resolution, Resolution::HdPlus);
-        let updated = lib.set_resources(
-            id,
-            None,
-            None,
-            Some(DisplayMode::Gpu),
-            None,
-            None,
-            None,
-            None,
-        )?;
+        let updated = set(Changes {
+            display: Some(DisplayMode::Gpu),
+            ..none
+        })?;
         assert_eq!(updated.display, DisplayMode::Gpu);
-        let updated = lib.set_resources(
-            id,
-            None,
-            None,
-            None,
-            Some(Resolution::FullHd),
-            None,
-            None,
-            None,
-        )?;
+        let updated = set(Changes {
+            resolution: Some(Resolution::FullHd),
+            ..none
+        })?;
         assert_eq!(
             (updated.cpus, updated.memory_mib, updated.resolution),
             (5, 3072, Resolution::FullHd)
         );
-        let updated =
-            lib.set_resources(id, None, None, None, None, Some(AudioMode::Off), None, None)?;
+        let updated = set(Changes {
+            audio: Some(AudioMode::Off),
+            ..none
+        })?;
         assert_eq!(
-            (
-                updated.cpus,
-                updated.memory_mib,
-                updated.display,
-                updated.resolution,
-                updated.audio,
-                updated.clipboard,
-            ),
-            (
-                5,
-                3072,
-                DisplayMode::Gpu,
-                Resolution::FullHd,
-                AudioMode::Off,
-                ClipboardMode::HostToGuest,
-            )
+            updated.resources(),
+            Resources {
+                cpus: 5,
+                memory_mib: 3072,
+                display: DisplayMode::Gpu,
+                resolution: Resolution::FullHd,
+                audio: AudioMode::Off,
+                clipboard: ClipboardMode::HostToGuest,
+            }
         );
-        let updated = lib.set_resources(
-            id,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(ClipboardMode::GuestToHost),
-            None,
-        )?;
+        let updated = set(Changes {
+            clipboard: Some(ClipboardMode::GuestToHost),
+            ..none
+        })?;
         assert_eq!(updated.clipboard, ClipboardMode::GuestToHost);
         assert_eq!(lib.get(id)?.network, network);
         lib.apply(id, network_off)?;
@@ -1175,12 +1286,12 @@ mod tests {
         // Deleting a shared folder after saving does not break list() or get().
         lib.apply(id, add("Gone", &share_dir))?;
         fs::remove_dir(&share_dir)?;
-        assert_eq!(lib.list()?.len(), 1);
+        assert_eq!(lib.list()?.vms.len(), 1);
         assert_eq!(lib.get(id)?.shares.len(), 1);
         lib.apply(id, remove("Gone"))?;
 
         lib.delete(id)?;
-        assert!(lib.list()?.is_empty());
+        assert!(lib.list()?.vms.is_empty());
         fs::remove_dir_all(root)?;
         Ok(())
     }

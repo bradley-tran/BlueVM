@@ -51,9 +51,16 @@ fn confirm(yes: bool, json: bool, name: &str, message: &str) -> Result<()> {
     Ok(())
 }
 
-fn entry(s: &Snapshot) -> Value {
-    let memory = s.memory.as_ref().map(|m| m.bytes);
-    json!({"id":s.id,"name":s.name,"created_utc":s.created_utc,"memory_bytes":memory})
+fn entry(lib: &Library, vm: &Vm, s: &Snapshot) -> Value {
+    let memory = s.memory.as_ref();
+    json!({
+        "id":s.id,
+        "name":s.name,
+        "created_utc":s.created_utc,
+        "memory_bytes":memory.map(|m| m.bytes),
+        // Nothing if the file is missing.
+        "memory_encrypted":memory.and_then(|m| m.is_unencrypted(&lib.dir(vm.id)).ok()).map(|un| !un),
+    })
 }
 
 /// What happens to the VM, for the question before it does.
@@ -99,9 +106,11 @@ pub(super) async fn execute(lib: &Library, command: Command, json: bool) -> Resu
             }
             if !json {
                 for s in vm.snapshots() {
-                    let memory = s.memory.as_ref();
-                    let memory =
-                        memory.map(|m| format!("  (with memory, {})", size_label(m.bytes)));
+                    let memory = s.memory.as_ref().map(|m| {
+                        let unencrypted = m.is_unencrypted(&lib.dir(vm.id)).unwrap_or(false);
+                        let note = if unencrypted { ", not encrypted" } else { "" };
+                        format!("  (with memory, {}{note})", size_label(m.bytes))
+                    });
                     println!(
                         "{}  {}  {}{}",
                         s.created_utc,
@@ -111,7 +120,12 @@ pub(super) async fn execute(lib: &Library, command: Command, json: bool) -> Resu
                     );
                 }
             }
-            json!(vm.snapshots().iter().map(entry).collect::<Vec<_>>())
+            json!(
+                vm.snapshots()
+                    .iter()
+                    .map(|s| entry(lib, &vm, s))
+                    .collect::<Vec<_>>()
+            )
         }
         Command::Create { name, .. } => {
             if vm.storage.is_none() && vm.installed {
@@ -124,7 +138,7 @@ pub(super) async fn execute(lib: &Library, command: Command, json: bool) -> Resu
             if !json {
                 println!("Created {}  [{}]", s.name, s.id);
             }
-            entry(&s)
+            entry(lib, &vm, &s)
         }
         Command::Restore {
             snapshot,
@@ -149,7 +163,7 @@ pub(super) async fn execute(lib: &Library, command: Command, json: bool) -> Resu
                     println!("Saved {}  [{}]", k.name, k.id);
                 }
             }
-            json!({"restored":s.id,"kept":kept.as_ref().map(entry),"state":state})
+            json!({"restored":s.id,"kept":kept.as_ref().map(|k| entry(lib, &vm, k)),"state":state})
         }
         Command::Delete { snapshot, yes, .. } => {
             let s = vm.snapshot(&snapshot)?;

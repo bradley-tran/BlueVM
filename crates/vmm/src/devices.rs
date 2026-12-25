@@ -7,7 +7,9 @@ use crate::{
     ioapic::{self, InterruptSink, IoApic},
     machine::{Mappings, Ram},
     pci::{Pci, SavedPci, restore},
+    question::Line,
     state::saved,
+    tpm::Tpm,
     video::Video,
 };
 use anyhow::{Context, Result};
@@ -320,6 +322,8 @@ pub struct Board {
     pub pci: Pci,
     firmware: Option<Firmware>,
     serial: File,
+    /// The end of what the guest has written there.
+    pub line: Line,
     uart: [u8; 8],
     divisor: [u8; 2],
     thre: bool,
@@ -362,6 +366,8 @@ pub struct SavedBoard {
     pub pci: SavedPci,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     firmware: Option<SavedFirmware>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    line: Vec<u8>,
 }
 impl Board {
     pub fn new(pci: Pci, serial: File, sink: Arc<dyn InterruptSink>) -> Self {
@@ -373,6 +379,7 @@ impl Board {
             pci,
             firmware: None,
             serial,
+            line: Line::default(),
             uart: [0; 8],
             divisor: [1, 0],
             thre: false,
@@ -423,10 +430,11 @@ impl Board {
         }
     }
 
-    /// The variables of the firmware are in this file from now on.
-    pub fn move_vars(&mut self, vars: &Path) -> Result<()> {
+    /// The variables of the firmware and the TPM are in these files from now
+    /// on.
+    pub fn move_firmware(&mut self, vars: &Path, tpm: Option<&Path>) -> Result<()> {
         match &mut self.firmware {
-            Some(firmware) => firmware.flash.move_to(vars),
+            Some(firmware) => firmware.move_to(vars, tpm),
             None => Ok(()),
         }
     }
@@ -444,21 +452,21 @@ impl Board {
     pub fn quiesce(&mut self, ram: &Ram) -> Result<()> {
         self.pci.quiesce(ram, &*self.sink)?;
         self.pci.sync_intx(&mut self.ioapic, &*self.sink);
-        self.save_vars(ram)
+        self.sync_firmware(ram)
     }
 
-    fn save_vars(&mut self, ram: &Ram) -> Result<()> {
+    fn sync_firmware(&mut self, ram: &Ram) -> Result<()> {
         match &mut self.firmware {
-            Some(firmware) => firmware.flash.sync(ram),
+            Some(firmware) => firmware.sync(ram),
             None => Ok(()),
         }
     }
 
     /// The guest has stopped for good.
     pub fn close(mut self, ram: &Ram) -> Result<()> {
-        let vars = self.save_vars(ram);
+        let firmware = self.sync_firmware(ram);
         self.pci.close().context("close system disk")?;
-        vars
+        firmware
     }
 
     /// Everything but `Pci::blobs`. Quiesce the board first.
@@ -468,16 +476,15 @@ impl Board {
             fields: self.save_fields(),
             pci: self.pci.save()?,
             firmware: self.firmware.as_ref().map(Firmware::save),
+            line: self.line.bytes().to_vec(),
         })
     }
 
     pub fn restore(&mut self, saved: SavedBoard, blobs: Vec<Vec<u8>>, ram: &Ram) -> Result<()> {
         self.clock = Clock::paused(saved.clock);
         self.load_fields(saved.fields);
-        restore(&mut self.firmware, saved.firmware, |firmware, saved| {
-            firmware.restore(saved);
-            Ok(())
-        })?;
+        self.line = Line::restore(saved.line);
+        restore(&mut self.firmware, saved.firmware, Firmware::restore)?;
         self.pci.restore(saved.pci, blobs, ram)
     }
 
@@ -572,6 +579,11 @@ impl Board {
             } else {
                 firmware.flash.read(data);
             }
+        } else if let Some(firmware) = &mut self.firmware
+            && let Some(tpm) = &mut firmware.tpm
+            && Tpm::contains(gpa)
+        {
+            tpm.mmio(gpa, data, write);
         } else if self.pci.mmio(ram, gpa, data, write, &*self.sink) {
             self.pci.sync_intx(&mut self.ioapic, &*self.sink);
         } else if !write {
@@ -701,7 +713,8 @@ impl Board {
                 if w {
                     let notify = i == 0 || (i == 1 && self.uart[1] & 2 == 0);
                     if i == 0 {
-                        self.serial.write_all(&[v])?
+                        self.serial.write_all(&[v])?;
+                        self.line.write(v);
                     } else {
                         self.uart[i] = v;
                     }
@@ -978,7 +991,7 @@ mod tests {
         ram.put_flash(0, &std::fs::read(&vars)?)?;
         let uefi = || -> Result<Board> {
             let mut board = new_board(1)?;
-            let firmware = Firmware::resume(&ram, &vars)?;
+            let firmware = Firmware::resume(&ram, &vars, None)?;
             let video = Some(Video::new(Default::default()));
             board.use_firmware(firmware, video, &ram);
             Ok(board)
@@ -1070,7 +1083,7 @@ mod tests {
             let gpu = Gpu::new(Default::default(), 96, false).with_framebuffer();
             let mut board = board_with(1, Some(gpu))?;
             let video = Some(Video::new(Default::default()));
-            board.use_firmware(Firmware::resume(&ram, &vars)?, video, &ram);
+            board.use_firmware(Firmware::resume(&ram, &vars, None)?, video, &ram);
             Ok(board)
         };
         let mut board = new()?;
@@ -1156,7 +1169,7 @@ mod tests {
         assert_eq!(status(&mut board)?, 1);
         // A display without the framebuffer is another device.
         let mut other = board_with(1, Some(Gpu::new(Default::default(), 96, false)))?;
-        other.use_firmware(Firmware::resume(&ram, &vars)?, None, &ram);
+        other.use_firmware(Firmware::resume(&ram, &vars, None)?, None, &ram);
         let saved = serde_json::from_slice(&saved)?;
         assert!(other.restore(saved, pixels, &ram).is_err());
         Ok(())

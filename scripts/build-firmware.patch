@@ -1,0 +1,22 @@
+OVMF refuses Secure Boot if its variables are in flash memory without system
+management mode, because an administrator of the guest can then change the keys.
+Windows Hypervisor Platform has no such mode. BlueVM documents this limit.
+
+--- a/OvmfPkg/QemuFlashFvbServicesRuntimeDxe/QemuFlash.c
++++ b/OvmfPkg/QemuFlashFvbServicesRuntimeDxe/QemuFlash.c
+@@ -284,15 +284,7 @@
+   if (!QemuFlashDetected ()) {
+     ASSERT (!FeaturePcdGet (PcdSmmSmramRequire));
+     return EFI_WRITE_PROTECTED;
+-  } else {
+-    if (!FeaturePcdGet (PcdSmmSmramRequire) && FeaturePcdGet (PcdSecureBootSupported)) {
+-      DEBUG ((DEBUG_ERROR, "ERROR: This VM configuration is not secure.\n"));
+-      DEBUG ((DEBUG_ERROR, "When using secure boot and storing UEFI variables in pflash SMM mode\n"));
+-      DEBUG ((DEBUG_ERROR, "must be used to prevent unauthorized updates of secure boot variables.\n"));
+-      ASSERT (FeaturePcdGet (PcdSmmSmramRequire) || !FeaturePcdGet (PcdSecureBootSupported));
+-      CpuDeadLoop ();
+-    }
+   }
+ 
+   return EFI_SUCCESS;
+ }

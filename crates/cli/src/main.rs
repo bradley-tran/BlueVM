@@ -1,8 +1,8 @@
 use anyhow::{Result, ensure};
 use bluevm_core::{
-    AudioMode, ClipboardMode, DEFAULT_CPUS, DISCARD_WARNING, DisplayMode, ERROR, Edit, Firmware,
-    Forward, GUEST_SHARE_ROOT, INSTALLERS, Library, MAX_CPUS, Network, NetworkMode, Resolution,
-    Resources, SharedFolder, UEFI_WARNING, Vm,
+    AudioMode, Changes, ClipboardMode, DEFAULT_CPUS, DISCARD_WARNING, DisplayMode, ERROR, Edit,
+    Firmware, Forward, GUEST_SHARE_ROOT, INSTALLERS, Library, MAX_CPUS, Network, NetworkMode,
+    Resolution, Resources, Security, SharedFolder, TPM_OFF_WARNING, Vm,
     control::{self, Action, Applied},
     cpu_warning, detect_iso, size_label, windows,
 };
@@ -57,6 +57,12 @@ enum Command {
         /// Start Linux directly, or let UEFI firmware start what the disk has. Cannot change later. [default: uefi for Windows, direct for other guests]
         #[arg(long, value_name = "direct|uefi")]
         firmware: Option<Firmware>,
+        /// Give the VM a TPM, which can keep the key of an encrypted disk. Needs UEFI firmware. [default: on for Windows, off for other guests]
+        #[arg(long, value_name = "on|off", value_parser = on_or_off)]
+        tpm: Option<bool>,
+        /// Only start systems that Microsoft has signed. Needs UEFI firmware. [default: on for Windows, off for other guests]
+        #[arg(long, value_name = "on|off", value_parser = on_or_off)]
+        secure_boot: Option<bool>,
         /// Number of virtual CPUs (1–8). [default: 4 for Windows, 2 for other guests]
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
         cpus: Option<u32>,
@@ -95,11 +101,11 @@ enum Command {
         #[arg(long = "share-rw", value_name = "NAME=PATH")]
         share_rw: Vec<String>,
     },
-    /// Change CPU count, RAM, display adapter, resolution, audio, clipboard or disk size on a stopped VM.
+    /// Change CPU count, RAM, display adapter, resolution, audio, clipboard, disk size, TPM or Secure Boot on a stopped VM.
     Set {
         name: String,
         /// Number of virtual CPUs (1–8).
-        #[arg(long, required_unless_present_any = ["memory", "display", "resolution", "audio", "clipboard", "disk"], value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
+        #[arg(long, required_unless_present_any = ["memory", "display", "resolution", "audio", "clipboard", "disk", "tpm", "secure_boot"], value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
         cpus: Option<u32>,
         /// RAM in MiB.
         #[arg(long)]
@@ -119,12 +125,18 @@ enum Command {
         /// Larger disk capacity in GiB. The guest uses it from its next start. A disk cannot shrink.
         #[arg(long)]
         disk: Option<u32>,
+        /// Give the VM an empty TPM, or remove it with the keys in it. Needs UEFI firmware.
+        #[arg(long, value_name = "on|off", value_parser = on_or_off)]
+        tpm: Option<bool>,
+        /// Only start systems that Microsoft has signed. Needs UEFI firmware.
+        #[arg(long, value_name = "on|off", value_parser = on_or_off)]
+        secure_boot: Option<bool>,
+        /// Remove the TPM without asking.
+        #[arg(long, short)]
+        yes: bool,
     },
     /// Give a VM another name. Also works while it runs.
-    Rename {
-        name: String,
-        new_name: String,
-    },
+    Rename { name: String, new_name: String },
     /// Change a VM's network. Omitted forwarding rules are preserved.
     /// While the VM runs, only its forwards can change.
     Network {
@@ -138,22 +150,16 @@ enum Command {
         #[arg(long, conflicts_with = "forward")]
         clear_forwards: bool,
     },
+    /// List all VMs with their state and resources.
     List,
-    Info {
-        name: String,
-    },
+    /// Show the settings, files and network of a VM.
+    Info { name: String },
     /// Start a VM, or resume it if it is suspended.
-    Start {
-        name: String,
-    },
+    Start { name: String },
     /// Save a running VM's memory to disk and stop it. `start` resumes it.
-    Suspend {
-        name: String,
-    },
+    Suspend { name: String },
     /// Free the space on Windows that a running guest does not use anymore.
-    Reclaim {
-        name: String,
-    },
+    Reclaim { name: String },
     /// Give up a suspended VM's saved memory, so that it boots normally.
     Discard {
         name: String,
@@ -161,9 +167,7 @@ enum Command {
         yes: bool,
     },
     /// Show the running VM's graphical console.
-    Console {
-        name: String,
-    },
+    Console { name: String },
     /// Request ACPI shutdown. Force can cause guest data loss.
     Stop {
         name: String,
@@ -171,9 +175,7 @@ enum Command {
         force: bool,
     },
     /// Request ACPI shutdown followed by a fresh boot.
-    Restart {
-        name: String,
-    },
+    Restart { name: String },
     /// Remove the VM and its disk permanently.
     Delete {
         name: String,
@@ -181,11 +183,20 @@ enum Command {
         yes: bool,
     },
 }
+fn on_or_off(value: &str) -> Result<bool, &'static str> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("expected on or off"),
+    }
+}
 async fn details(lib: &Library, vm: &Vm) -> serde_json::Value {
     let dir = lib.dir(vm.id);
     let mut item = json!(vm);
     item["state"] = json!(control::state(lib, vm.id).await.label());
     item["firmware"] = json!(vm.firmware());
+    item["tpm"] = json!(vm.security().tpm);
+    item["secure_boot"] = json!(vm.security().secure_boot);
     item["snapshot_count"] = json!(vm.snapshots().len());
     item["layer_depth"] = json!(vm.depth());
     item["directory"] = json!(dir);
@@ -254,6 +265,12 @@ async fn show(lib: &Library, vm: &Vm, json: bool) {
         println!("Disk       {} GiB  ({used} used on Windows)", vm.disk_gib);
     }
     println!("Firmware   {}", vm.firmware());
+    if vm.firmware() == Firmware::Uefi {
+        let label = |on| if on { "On" } else { "Off" };
+        let Security { tpm, secure_boot } = vm.security();
+        println!("TPM        {}", label(tpm));
+        println!("SecureBoot {}", label(secure_boot));
+    }
     println!("Display    {}  ({})", vm.resolution, vm.display);
     println!("Audio      {}", vm.audio);
     println!("Clipboard  {}", vm.clipboard);
@@ -287,10 +304,12 @@ async fn show(lib: &Library, vm: &Vm, json: bool) {
         }
     }
     if let Some(saved) = &vm.suspended {
+        let unencrypted = saved.is_unencrypted(&lib.dir(vm.id)).unwrap_or(false);
         println!(
-            "Suspended  {}   ({} MiB saved)",
+            "Suspended  {}   ({} MiB saved{})",
             saved.created_utc,
-            saved.bytes >> 20
+            saved.bytes >> 20,
+            if unencrypted { ", not encrypted" } else { "" }
         );
     }
     if let Some(e) = item["last_error"].as_str() {
@@ -357,6 +376,8 @@ async fn execute(args: Args) -> Result<()> {
             drivers,
             allow_unverified,
             firmware,
+            tpm,
+            secure_boot,
             cpus,
             memory,
             display,
@@ -385,10 +406,13 @@ async fn execute(args: Args) -> Result<()> {
                 (Firmware::Direct, DEFAULT_CPUS, 32)
             };
             let firmware = firmware.unwrap_or(default_firmware);
-            if is_windows {
-                warn(windows::LICENSE_NOTE, json);
-            } else if firmware == Firmware::Uefi {
-                warn(UEFI_WARNING, json);
+            let suggested = Security::suggested(is_windows);
+            let security = Security {
+                tpm: tpm.unwrap_or(suggested.tpm),
+                secure_boot: secure_boot.unwrap_or(suggested.secure_boot),
+            };
+            for note in firmware.notes(security, is_windows) {
+                warn(note, json);
             }
             let vm = lib.create(
                 name,
@@ -396,6 +420,8 @@ async fn execute(args: Args) -> Result<()> {
                 drivers,
                 allow_unverified,
                 firmware,
+                tpm,
+                secure_boot,
                 Resources {
                     cpus: cpus.unwrap_or(default_cpus),
                     memory_mib: memory,
@@ -422,17 +448,37 @@ async fn execute(args: Args) -> Result<()> {
             audio,
             clipboard,
             disk,
+            tpm,
+            secure_boot,
+            yes,
         } => {
-            let vm = lib.set_resources(
-                lib.find(&name)?.id,
+            let vm = lib.find(&name)?;
+            let old = vm.security();
+            if old.tpm && tpm == Some(false) && !yes {
+                ensure!(!json, "supply --yes to remove the TPM with --json");
+                eprint!(
+                    "Remove the TPM of {}? {TPM_OFF_WARNING} Type the name to confirm: ",
+                    vm.name
+                );
+                confirm(&vm.name, "the TPM was kept")?;
+            }
+            let changes = Changes {
                 cpus,
-                memory,
+                memory_mib: memory,
                 display,
                 resolution,
                 audio,
                 clipboard,
-                disk,
-            )?;
+                disk_gib: disk,
+                tpm,
+                secure_boot,
+            };
+            let vm = lib.set_resources(vm.id, changes)?;
+            for note in vm.security().notes(old, vm.windows.is_some()) {
+                if note != TPM_OFF_WARNING {
+                    warn(note, json);
+                }
+            }
             show(&lib, &vm, json).await
         }
         Command::Rename { name, new_name } => {
@@ -457,11 +503,17 @@ async fn execute(args: Args) -> Result<()> {
             show(&lib, &lib.get(id)?, json).await
         }
         Command::List => {
-            let machines = lib.list()?;
+            let found = lib.list()?;
+            let machines = found.vms;
             if json {
                 let mut entries = Vec::new();
                 for vm in &machines {
                     entries.push(details(&lib, vm).await);
+                }
+                for vm in &found.unreadable {
+                    entries.push(json!({
+                        "id":vm.id,"name":vm.name,"state":"Unreadable","error":vm.reason
+                    }));
                 }
                 println!("{}", json!(entries))
             } else {
@@ -485,6 +537,15 @@ async fn execute(args: Args) -> Result<()> {
                         vm.resolution.to_string(),
                         vm.guest_name(),
                         vm.id
+                    );
+                }
+                for vm in found.unreadable {
+                    println!(
+                        "{:<28} {:<10} {}  {}",
+                        vm.label(),
+                        "Unreadable",
+                        vm.id,
+                        vm.reason
                     );
                 }
             }
@@ -684,6 +745,34 @@ mod tests {
             Command::Create { drivers: Some(path), firmware: Some(Firmware::Uefi), .. }
                 if path.as_os_str() == "virtio-win.iso"
         ));
+    }
+
+    #[test]
+    fn security_arguments() {
+        let parse = |args: &str| Args::try_parse_from(format!("bluevm {args}").split(' '));
+        let args = parse("create vm --iso x --tpm on --secure-boot off").unwrap();
+        assert!(matches!(
+            args.command,
+            Command::Create {
+                tpm: Some(true),
+                secure_boot: Some(false),
+                ..
+            }
+        ));
+        let args = parse("set vm --tpm off --yes").unwrap();
+        assert!(matches!(
+            args.command,
+            Command::Set {
+                tpm: Some(false),
+                secure_boot: None,
+                yes: true,
+                ..
+            }
+        ));
+        assert!(parse("set vm --secure-boot on").is_ok());
+        for wrong in ["set vm --yes", "set vm --tpm", "set vm --tpm yes"] {
+            assert!(parse(wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]

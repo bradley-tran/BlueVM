@@ -22,7 +22,7 @@ try {
         $writer.WriteLine("OpenVMM (WHP, Consomme, VHDX, VirtioFS and supporting libraries)     https://github.com/microsoft/openvmm")
         $writer.WriteLine("Copyright (c) Microsoft Corporation. Licensed under the MIT License.")
         $writer.WriteLine()
-        $writer.WriteLine("---- OVMF, the UEFI firmware from EDK II edk2-stable202611, unmodified    BSD-2-Clause-Patent AND MIT ----")
+        $writer.WriteLine("---- OVMF, the UEFI firmware from EDK II edk2-stable202611 with scripts/build-firmware.patch, with OpenSSL    BSD-2-Clause-Patent AND MIT AND Apache-2.0 ----")
         $writer.WriteLine("https://github.com/tianocore/edk2")
         $writer.WriteLine([System.IO.File]::ReadAllText((Resolve-Path 'crates/vmm/firmware/LICENSE.txt')))
         foreach ($package in ($metadata.packages | Where-Object source | Sort-Object name,version)) {
@@ -38,6 +38,12 @@ try {
                 }
                 if ($path) { $licenses = Get-Item -LiteralPath (Join-Path $path 'LICENSE') }
             }
+            # These packages contain the source of a C library with its own license.
+            $library = @{
+                'openssl-src' = 'openssl/LICENSE.txt'
+                'ms-tpm-20-ref' = 'ms-tpm-20-ref/LICENSE'
+            }[$package.name]
+            if ($library) { $licenses = @($licenses) + (Get-Item -LiteralPath (Join-Path $path $library)) }
             foreach ($license in $licenses) {
                 $writer.WriteLine([System.IO.File]::ReadAllText($license.FullName))
             }
@@ -54,6 +60,7 @@ try {
         'CHANGELOG.md'
         'LICENSE'
         $notices
+        '.cargo'
         'Cargo.toml'
         'Cargo.lock'
         'crates'
