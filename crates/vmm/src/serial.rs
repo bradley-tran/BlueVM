@@ -285,6 +285,7 @@ struct Transport {
     last_sync_active: Option<bool>,
     backend: Option<Box<dyn ClipboardBackend>>,
     agent: Agent,
+    clock_is_local: bool,
 }
 
 saved! {
@@ -327,6 +328,7 @@ impl Transport {
             last_sync_active: None,
             backend,
             agent: Agent::default(),
+            clock_is_local: false,
         }
     }
 
@@ -351,7 +353,12 @@ impl Transport {
         self.ports[port].open = open;
         self.ports[port].to_guest.clear();
         match port {
-            AGENT => self.agent.reconnect(),
+            AGENT => {
+                self.agent.reconnect();
+                if open && self.clock_is_local && !self.agent.answered {
+                    self.agent.correct_clock();
+                }
+            }
             _ if open => self.send(ClipboardCmd::GuestConnected),
             _ => {
                 self.ready = false;
@@ -770,6 +777,17 @@ impl Serial {
         self.state.agent.take_report()
     }
 
+    /// Whether the guest agent has answered since the guest started.
+    pub fn agent_answered(&self) -> bool {
+        self.state.agent.answered
+    }
+
+    /// The guest got local time at its start, and may be set to another time
+    /// zone than Windows on the host. So its agent sets the clock once.
+    pub fn clock_is_local(&mut self) {
+        self.state.clock_is_local = true;
+    }
+
     /// Ask the guest agent to set the clock, now or once it connects.
     pub fn correct_clock(&mut self) {
         self.state.agent.correct_clock();
@@ -1122,6 +1140,30 @@ mod tests {
         let mut buf = vec![0; pop_used(ram, queue, i).1 as usize];
         ram.get(addr, &mut buf).unwrap();
         buf
+    }
+
+    #[test]
+    fn a_guest_with_local_time_gets_its_clock_corrected_once() {
+        let mut dev = Serial::new(None, Default::default());
+        dev.state.set_open(AGENT, true);
+        assert!(dev.state.agent.poll().is_none());
+
+        // The firmware also opens the port, but does not answer. The driver of
+        // the guest then resets the device.
+        let mut dev = Serial::new(None, Default::default());
+        dev.clock_is_local();
+        for _ in 0..2 {
+            assert!(!dev.agent_answered());
+            dev.state.reset();
+            dev.state.set_open(AGENT, true);
+            assert!(dev.state.agent.poll().is_some());
+        }
+        let command = dev.state.agent.receive(b"\xff{\"return\": 1}\n").unwrap();
+        assert!(command.starts_with(b"{\"execute\":\"guest-set-time\""));
+        assert!(dev.agent_answered());
+        dev.state.reset();
+        dev.state.set_open(AGENT, true);
+        assert!(dev.state.agent.poll().is_none());
     }
 
     #[test]

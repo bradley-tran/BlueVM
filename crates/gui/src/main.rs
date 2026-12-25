@@ -8,7 +8,7 @@ use bluevm_core::{
     Forward, GUEST_SHARE_ROOT, INSTALLERS, InstallerId, Library, MAX_SHARES, Network, NetworkMode,
     Protocol, Resolution, Resources, ShareAccess, SharedFolder, Uuid, Vm,
     control::{self, Action, Applied, State},
-    suggest_share_name, validate_shares,
+    suggest_share_name, validate_shares, windows,
 };
 use iced::{Subscription, Task, Theme, widget::image, window};
 use std::{
@@ -127,17 +127,21 @@ struct Form {
     iso: String,
     /// The image behind `iso`, or why it cannot be used.
     image: Option<Result<Detected, String>>,
+    /// The ISO with the drivers for Windows.
+    drivers: String,
     allow_unverified: bool,
     firmware: Firmware,
     firmware_edited: bool,
     ram_edited: bool,
     cpus: u32,
+    cpus_edited: bool,
     ram: String,
     display: DisplayMode,
     resolution: Resolution,
     audio: AudioMode,
     clipboard: ClipboardMode,
     disk: String,
+    disk_edited: bool,
     /// The current size, because a disk cannot shrink.
     min_disk: u32,
     mode: NetworkMode,
@@ -153,6 +157,48 @@ impl Form {
             Candidate::Catalog(id) => id,
             Candidate::Custom(_) => InstallerId::Other,
         })
+    }
+    fn is_windows(&self) -> bool {
+        self.detected().is_some_and(|image| image.windows.is_some())
+    }
+    /// Suggest what fits the chosen image, except for what the user has chosen.
+    fn suggest(&mut self) {
+        let windows = self.is_windows();
+        if !self.firmware_edited {
+            self.firmware = self
+                .detected()
+                .map_or_else(Firmware::default, Detected::firmware);
+        }
+        if !self.ram_edited {
+            let installer = self.installer().unwrap_or_default();
+            self.ram = match windows {
+                true => windows::DEFAULT_MEMORY_MIB,
+                false => installer.default_memory_mib(),
+            }
+            .to_string();
+        }
+        if !self.cpus_edited {
+            self.cpus = match windows {
+                true => windows::DEFAULT_CPUS,
+                false => DEFAULT_CPUS,
+            };
+        }
+        if !self.disk_edited {
+            self.disk = match windows {
+                true => windows::DEFAULT_DISK_GIB,
+                false => 32,
+            }
+            .to_string();
+        }
+    }
+    fn resource_warning(&self) -> Option<&'static str> {
+        let installer = self.installer()?;
+        let (memory, disk) = (self.resources().ok()?.memory_mib, self.disk_size().ok()?);
+        if self.is_windows() {
+            windows::warning(self.cpus, memory, disk)
+        } else {
+            installer.warning(self.cpus, memory, disk)
+        }
     }
     fn guest_name(&self) -> &str {
         match self.detected().map(|detected| &detected.image) {
@@ -218,17 +264,20 @@ impl Default for Form {
             name: String::new(),
             iso: String::new(),
             image: None,
+            drivers: String::new(),
             allow_unverified: false,
             firmware: Firmware::default(),
             firmware_edited: false,
             ram_edited: false,
             cpus: DEFAULT_CPUS,
+            cpus_edited: false,
             ram: InstallerId::default().default_memory_mib().to_string(),
             display: DisplayMode::default(),
             resolution: Resolution::default(),
             audio: AudioMode::default(),
             clipboard: ClipboardMode::default(),
             disk: "32".into(),
+            disk_edited: false,
             min_disk: 16,
             mode: NetworkMode::Nat,
             forwards: vec![],
@@ -281,6 +330,7 @@ enum Msg {
     KeepCurrent(bool),
     Iso(String),
     Detected(String, Option<Result<Detected, String>>),
+    Drivers(String),
     AllowUnverified(bool),
     Firmware(Firmware),
     Download(&'static str),
@@ -306,6 +356,8 @@ enum Msg {
     PickedShare(usize, Option<PathBuf>),
     Pick,
     Picked(Option<PathBuf>),
+    PickDrivers,
+    PickedDrivers(Option<PathBuf>),
     Start,
     Control(Action),
     Submit,
@@ -686,18 +738,26 @@ impl App {
                             },
                             direct: true,
                             uefi: true,
+                            windows: i.vm.windows.as_ref().map(|_| windows::Media {
+                                name: "Windows",
+                                tested: true,
+                            }),
                         })),
+                        drivers: (i.vm.windows.as_ref())
+                            .map_or_else(String::new, |w| w.drivers.display().to_string()),
                         allow_unverified: i.vm.custom_iso.is_some(),
                         firmware: i.vm.firmware(),
                         firmware_edited: true,
                         ram_edited: true,
                         cpus: i.vm.cpus,
+                        cpus_edited: true,
                         ram: i.vm.memory_mib.to_string(),
                         display: i.vm.display,
                         resolution: i.vm.resolution,
                         audio: i.vm.audio,
                         clipboard: i.vm.clipboard,
                         disk: i.vm.disk_gib.to_string(),
+                        disk_edited: true,
                         min_disk: i.vm.disk_gib,
                         mode: i.vm.network.mode,
                         forwards: if cloning {
@@ -756,12 +816,7 @@ impl App {
                 if self.page == Page::Create {
                     self.form.image = None;
                     self.form.allow_unverified = false;
-                    if !self.form.firmware_edited {
-                        self.form.firmware = Firmware::default();
-                    }
-                    if !self.form.ram_edited {
-                        self.form.ram = InstallerId::default().default_memory_mib().to_string();
-                    }
+                    self.form.suggest();
                     if !path.is_empty() {
                         return Task::perform(
                             async move {
@@ -781,23 +836,28 @@ impl App {
             }
             Msg::Detected(path, image) if self.page == Page::Create && self.form.iso == path => {
                 self.form.image = image;
-                if !self.form.firmware_edited
-                    && let Some(detected) = self.form.detected()
-                {
-                    self.form.firmware = detected.firmware();
-                }
-                if !self.form.ram_edited
-                    && let Some(id) = self.form.installer()
-                {
-                    self.form.ram = id.default_memory_mib().to_string();
+                self.form.suggest();
+                if self.form.is_windows() && self.form.drivers.is_empty() {
+                    // Next to the other ISO, or where another VM has it.
+                    let sibling = PathBuf::from(&path).with_file_name(windows::DRIVERS.filename);
+                    let other = |item: &Item| Some(item.vm.windows.as_ref()?.drivers.clone());
+                    let known = [sibling].into_iter();
+                    let mut known = known.chain(self.items.iter().filter_map(other));
+                    if let Some(path) = known.find(|path| path.is_file()) {
+                        self.form.drivers = path.display().to_string();
+                    }
                 }
             }
+            Msg::Drivers(path) => self.form.drivers = path,
             Msg::AllowUnverified(v) => self.form.allow_unverified = v,
             Msg::Firmware(v) => {
                 self.form.firmware_edited = true;
                 self.form.firmware = v;
             }
-            Msg::Cpus(v) => self.form.cpus = v,
+            Msg::Cpus(v) => {
+                self.form.cpus_edited = true;
+                self.form.cpus = v;
+            }
             Msg::Display(d) => self.form.display = d,
             Msg::Resolution(r) => self.form.resolution = r,
             Msg::Audio(a) => self.form.audio = a,
@@ -806,7 +866,10 @@ impl App {
                 self.form.ram_edited = true;
                 self.form.ram = v
             }
-            Msg::Disk(v) => self.form.disk = v,
+            Msg::Disk(v) => {
+                self.form.disk_edited = true;
+                self.form.disk = v;
+            }
             Msg::Network(mode) => self.form.mode = mode,
             Msg::AddForward => self.form.forwards.push(Default::default()),
             Msg::RemoveForward(i) if i < self.form.forwards.len() => {
@@ -868,18 +931,23 @@ impl App {
                     share.path = path.display().to_string();
                 }
             }
-            Msg::Pick => {
+            Msg::Pick | Msg::PickDrivers => {
+                let (kind, done): (_, fn(_) -> _) = match msg {
+                    Msg::Pick => ("Installation image", Msg::Picked),
+                    _ => ("Windows drivers", Msg::PickedDrivers),
+                };
                 return Task::perform(
-                    async {
+                    async move {
                         rfd::AsyncFileDialog::new()
-                            .add_filter("Linux installation image", &["iso"])
+                            .add_filter(kind, &["iso"])
                             .pick_file()
                             .await
                             .map(|f| f.path().to_owned())
                     },
-                    Msg::Picked,
+                    done,
                 );
             }
+            Msg::PickedDrivers(Some(path)) => self.form.drivers = path.display().to_string(),
             Msg::Picked(Some(path)) => {
                 if matches!(self.page, Page::Clone(_)) {
                     return Task::none();
@@ -888,7 +956,15 @@ impl App {
                     self.form = Form::default();
                     self.page = Page::Create
                 }
-                if self.page == Page::Create || self.selected().is_some_and(|i| !i.vm.installed) {
+                if self.form.is_windows()
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name == windows::DRIVERS.filename)
+                {
+                    self.form.drivers = path.display().to_string();
+                } else if self.page == Page::Create
+                    || self.selected().is_some_and(|i| !i.vm.installed)
+                {
                     return self.update(Msg::Iso(path.display().to_string()));
                 }
             }
@@ -949,9 +1025,12 @@ impl App {
                                     let shares = form.shares()?;
                                     let resources = form.resources()?;
                                     let disk = form.disk_size()?;
+                                    let drivers =
+                                        form.is_windows().then(|| form.drivers.trim().into());
                                     let vm = lib.create(
                                         form.name,
                                         form.iso.into(),
+                                        drivers,
                                         form.allow_unverified,
                                         form.firmware,
                                         Resources {
@@ -992,13 +1071,16 @@ impl App {
                                     let shares = form.shares()?;
                                     let resources = form.resources()?;
                                     let disk = form.disk_size()?;
+                                    let vm = lib.get(id)?;
                                     let iso = PathBuf::from(form.iso);
-                                    let changed = lib.get(id)?.iso != iso;
+                                    let drivers = PathBuf::from(form.drivers.trim());
+                                    let new = |w: windows::Windows| w.drivers != drivers;
                                     lib.settings(
                                         id,
                                         resources,
                                         disk,
-                                        changed.then_some(iso),
+                                        (vm.iso != iso).then_some(iso),
+                                        vm.windows.is_some_and(new).then_some(drivers),
                                         network,
                                         shares,
                                     )?;

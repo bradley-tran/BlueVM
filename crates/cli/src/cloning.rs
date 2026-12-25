@@ -62,11 +62,12 @@ pub(super) async fn execute(lib: &Library, args: Args, json: bool) -> Result<Vm>
         clipboard: args.clipboard,
         network: args.network,
     };
+    let warning = source.clone_warning();
     if json {
-        eprintln!("{}", serde_json::json!({"warning": CLONE_WARNING}));
+        eprintln!("{}", serde_json::json!({"warning": warning}));
     } else {
         eprintln!(
-            "{CLONE_WARNING} Allow up to {} GiB free. Press Ctrl+C to cancel.",
+            "{warning} Allow up to {} GiB free. Press Ctrl+C to cancel.",
             source.disk_gib
         );
     }

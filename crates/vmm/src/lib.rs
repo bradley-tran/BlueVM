@@ -1,16 +1,20 @@
 //! Windows Hypervisor Platform backend.
 mod agent;
+mod ahci;
 mod audio;
 mod block;
 mod boot;
+mod cdrom;
 mod clipboard;
 mod cpu;
 mod devices;
 mod firmware;
 mod flash;
 mod fs;
+mod function;
 mod fwcfg;
 mod gpu;
+mod hda;
 mod ioapic;
 mod machine;
 mod mmio;
@@ -20,10 +24,12 @@ mod pci;
 mod q35;
 mod rng;
 mod serial;
+mod setup_cd;
 mod share;
 mod share_fs;
 mod sound;
 mod state;
+mod storage;
 mod suspend;
 mod tables;
 mod tablet;
@@ -39,6 +45,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 pub use audio::AudioSession;
 use bluevm_core::{
     Desktop, Disk, DisplayMode, ERROR, Edit, Firmware, InventoryError, LOG, Lease, Vm,
+    windows::{self, Patch},
 };
 pub use clipboard::ClipboardSession;
 use devices::Board;
@@ -46,8 +53,9 @@ use fs::Fs;
 pub use gpu::Rect;
 use ioapic::WhpInterruptSink;
 use machine::Machine;
-pub use machine::{doctor, smoke_test};
+pub use machine::{doctor, hyper_v_features, smoke_test};
 pub use net::NetworkSession;
+use pci::Drives;
 pub use share::ShareSession;
 use std::{
     fs::File,
@@ -59,6 +67,7 @@ use std::{
     time::{Duration, Instant},
 };
 use suspend::{Origin, Saver};
+use topology::Platform;
 
 /// Shared between the console and the boot CPU. Only the boot CPU reads guest memory.
 pub struct DisplayState {
@@ -222,31 +231,48 @@ impl Sessions<'_> {
         lease: &Lease,
         machine: &Machine,
         disk: Disk,
-        iso: Option<File>,
+        drives: Drives,
         shares: Option<Fs>,
     ) -> Result<Board> {
         let wake = Self::wake(machine);
         let sink = Arc::new(WhpInterruptSink(machine.partition.clone()));
         let gpu = (lease.vm.display == DisplayMode::Gpu).then(|| {
             let replug = lease.vm.desktop() == Some(Desktop::Kde);
-            gpu::Gpu::new(lease.vm.resolution, self.dpi(&lease.vm), replug)
+            let gpu = gpu::Gpu::new(lease.vm.resolution, self.dpi(&lease.vm), replug);
+            match lease.vm.windows {
+                Some(_) => gpu.with_framebuffer(),
+                None => gpu,
+            }
         });
-        let pci = pci::Pci::new(
+        // Windows has no driver for virtio sound either.
+        let output = self.audio.output()?;
+        let (sound, hda) = match lease.vm.windows {
+            Some(_) => (None, output.map(hda::Hda::new)),
+            None => (output.map(sound::Sound::new), None),
+        };
+        let mut pci = pci::Pci::new(
             disk,
-            iso,
+            drives,
             self.network.adapter(wake.clone())?,
-            self.audio.device()?,
+            sound,
             shares,
             gpu,
             self.clipboard.device(wake.clone())?,
             machine.cpus,
             wake,
         )?;
+        pci.hda = hda;
+        let local_time = lease.vm.windows.is_some();
+        if local_time {
+            pci.serial.clock_is_local();
+        }
         let serial = File::options()
             .create(true)
             .append(true)
             .open(lease.dir.join(LOG))?;
-        Ok(Board::new(pci, serial, sink))
+        let mut board = Board::new(pci, serial, sink);
+        board.local_time = local_time;
+        Ok(board)
     }
 
     /// Give the board of a VM with UEFI firmware the rest of its devices.
@@ -257,8 +283,9 @@ impl Sessions<'_> {
         machine: &Machine,
         firmware: firmware::Firmware,
     ) {
-        let video =
-            (vm.display == DisplayMode::Framebuffer).then(|| video::Video::new(vm.resolution));
+        // Windows has no driver for a virtio display until BlueVM installs it.
+        let video = (vm.display == DisplayMode::Framebuffer || vm.windows.is_some())
+            .then(|| video::Video::new(vm.resolution));
         board.use_firmware(firmware, video, &machine.ram);
     }
 }
@@ -308,10 +335,11 @@ fn boot(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, Origi
     let origin = Origin {
         host: vcpu::Host::current()?,
         iso: iso.is_some(),
+        drivers: false,
     };
     let machine = Machine::new(lease.vm.memory_mib, lease.vm.cpus, lease.vm.resolution)?;
     let shares = sessions.shares.device(Sessions::wake(&machine))?;
-    let board = sessions.board(lease, &machine, disk, iso, Some(shares))?;
+    let board = sessions.board(lease, &machine, disk, Drives::Virtio(iso), Some(shares))?;
     boot::load(&machine, &boot, lease.vm.display, sessions.dpi(&lease.vm))?;
     Ok((machine, board, origin))
 }
@@ -324,6 +352,23 @@ fn set_installed(lease: &mut Lease) -> Result<()> {
         lease.save()?;
     }
     Ok(())
+}
+
+/// What is in the DVD drives of a Windows guest.
+fn discs(iso: Option<File>, drivers: Option<File>) -> Result<Vec<(File, Vec<Patch>)>> {
+    let mut discs = Vec::new();
+    if let Some(iso) = iso {
+        let patches = windows::boot_without_prompt(&iso).unwrap_or_else(|error| {
+            tracing::warn!("the DVD can ask for a key press: {error:#}");
+            Vec::new()
+        });
+        discs.push((iso, patches));
+    }
+    if let Some(drivers) = drivers {
+        discs.push((drivers, Vec::new()));
+        discs.push((setup_cd::file()?, Vec::new()));
+    }
+    Ok(discs)
 }
 
 /// The firmware starts the system on the disk. Without one it starts the ISO,
@@ -365,19 +410,44 @@ fn boot_uefi(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, 
         tracing::warn!("{note}");
         let _ = std::fs::write(lease.dir.join(ERROR), note);
     }
+    let drivers = match &lease.vm.windows {
+        Some(windows) if !windows.ready => match bluevm_core::open_drivers(&windows.drivers) {
+            Ok(file) => Some(file),
+            Err(error) if !installed => return Err(error),
+            Err(error) => {
+                tracing::warn!("starting without the Windows drivers: {error:#}");
+                None
+            }
+        },
+        _ => None,
+    };
     let origin = Origin {
         host: vcpu::Host::current()?,
         iso: iso.is_some(),
+        drivers: drivers.is_some(),
+    };
+    let (platform, drives) = match &lease.vm.windows {
+        None => (Platform::Uefi(origin.host.clocks()), Drives::Virtio(iso)),
+        Some(_) => (
+            Platform::HyperV(hyper_v_features()?),
+            Drives::Sata {
+                dvds: discs(iso, drivers)?,
+                installing: !installed,
+            },
+        ),
     };
     let vm = &lease.vm;
-    let clocks = Some(origin.host.clocks());
-    let machine = Machine::with_features(vm.memory_mib, vm.cpus, vm.resolution, None, clocks)?;
+    let machine = Machine::with_features(vm.memory_mib, vm.cpus, vm.resolution, None, platform)?;
     let shares = sessions.shares.device(Sessions::wake(&machine))?;
-    let mut board = sessions.board(lease, &machine, disk, iso, Some(shares))?;
-    let strings = firmware::credentials(sessions.dpi(vm), grow);
+    let mut board = sessions.board(lease, &machine, disk, drives, Some(shares))?;
+    let id = vm.windows.is_some().then(|| vm.id.to_bytes_le());
+    let strings = match id {
+        Some(_) => Vec::new(),
+        None => firmware::credentials(sessions.dpi(vm), grow),
+    };
     #[cfg(test)]
     let strings = [strings, tests::STRINGS.with_borrow(Clone::clone)].concat();
-    let firmware = firmware::Firmware::start(&machine, &vars, &strings)?;
+    let firmware = firmware::Firmware::start(&machine, &vars, id, &strings)?;
     sessions.use_firmware(vm, &mut board, &machine, firmware);
     machine.remap(board.mappings().unwrap_or_default())?;
     Ok((machine, board, origin))
@@ -426,6 +496,12 @@ fn resume(
         .iso()
         .then(|| lease.vm.open_iso(&lease.vm.iso))
         .transpose()?;
+    let drivers = match &lease.vm.windows {
+        Some(windows) if reader.state().drivers() => {
+            Some(bluevm_core::open_drivers(&windows.drivers)?)
+        }
+        _ => None,
+    };
     let host = reader.state().host();
     let vars = lease.vars();
     let mut machine = Machine::with_features(
@@ -433,7 +509,11 @@ fn resume(
         lease.vm.cpus,
         lease.vm.resolution,
         host.pinned(&vcpu::Host::current()?),
-        vars.is_some().then(|| host.clocks()),
+        match (reader.state().hyper_v(), &vars) {
+            (Some(features), _) => Platform::HyperV(features),
+            (None, Some(_)) => Platform::Uefi(host.clocks()),
+            (None, None) => Platform::Direct,
+        },
     )?;
     machine.partition.suspend_time()?;
     let (saved, blobs) = reader.load(machine.image())?;
@@ -450,7 +530,14 @@ fn resume(
             sessions.shares.no_device();
             None
         };
-        let mut board = sessions.board(lease, &machine, disk, iso, shares)?;
+        let drives = match lease.vm.windows {
+            None => Drives::Virtio(iso),
+            Some(_) => Drives::Sata {
+                installing: iso.is_some(),
+                dvds: discs(iso, drivers)?,
+            },
+        };
+        let mut board = sessions.board(lease, &machine, disk, drives, shares)?;
         if let Some(firmware) = firmware {
             sessions.use_firmware(&lease.vm, &mut board, &machine, firmware);
         }
@@ -682,7 +769,14 @@ pub fn run(
     display.gpu_ready.store(false, Ordering::Release);
     display.clipboard_ready.store(false, Ordering::Release);
     display.cancel_requests();
+    let has_tools = board.pci.serial.agent_answered();
     board.close(&machine.ram)?;
+    let mut lease = lock(lease);
+    if let Some(windows) = lease.vm.windows.as_mut().filter(|w| has_tools && !w.ready) {
+        // It has all drivers, so the next start needs no DVDs.
+        windows.ready = true;
+        lease.save()?;
+    }
     Ok(result)
 }
 

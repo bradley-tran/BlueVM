@@ -1,6 +1,6 @@
 use crate::report;
 use anyhow::{Context, Result, ensure};
-use bluevm_core::{Edit, Library, SharedFolder, control};
+use bluevm_core::{Edit, Library, SharedFolder, Vm, control};
 use clap::Subcommand;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -37,12 +37,21 @@ pub(super) enum Command {
     Remove { vm: String, name: String },
 }
 
-fn entry(share: &SharedFolder) -> Value {
+/// Where the guest sees the folder. Windows chooses the drive letter itself.
+fn guest_path(vm: &Vm, share: &SharedFolder) -> Option<String> {
+    vm.windows.is_none().then(|| share.guest_path())
+}
+
+pub(super) fn line(vm: &Vm, share: &SharedFolder) -> String {
+    guest_path(vm, share).map_or_else(|| share.to_string(), |path| format!("{share} → {path}"))
+}
+
+fn entry(vm: &Vm, share: &SharedFolder) -> Value {
     json!({
         "name": share.name,
         "path": share.path,
         "read_only": share.read_only,
-        "guest_path": share.guest_path(),
+        "guest_path": guest_path(vm, share),
     })
 }
 
@@ -56,12 +65,13 @@ pub(super) async fn execute(lib: &Library, command: Command, json: bool) -> Resu
     let (name, word, edit) = match command {
         Command::List { .. } => {
             if json {
-                println!("{}", json!(vm.shares.iter().map(entry).collect::<Vec<_>>()));
+                let shares = vm.shares.iter().map(|share| entry(&vm, share));
+                println!("{}", json!(shares.collect::<Vec<_>>()));
             } else if vm.shares.is_empty() {
                 println!("No shared folders for {}.", vm.name);
             }
             for share in vm.shares.iter().filter(|_| !json) {
-                println!("{share}");
+                println!("{}", line(&vm, share));
             }
             return Ok(());
         }
@@ -113,9 +123,9 @@ pub(super) async fn execute(lib: &Library, command: Command, json: bool) -> Resu
             .find(|s| s.name.to_lowercase() == name.to_lowercase())
             .context("the shared folder was removed again")?;
         if !json {
-            println!("{word} share  {share}");
+            println!("{word} share  {}", line(&vm, share));
         }
-        entry(share)
+        entry(&vm, share)
     };
     result["active"] = json!(report(&applied, json));
     if json {

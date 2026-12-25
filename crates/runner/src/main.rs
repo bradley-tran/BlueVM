@@ -103,10 +103,13 @@ fn preview(frame: &Frame) -> Vec<u8> {
 }
 
 const RECLAIM_HELP: &str = "The guest needs the package qemu-guest-agent. You can also run this in the guest: sudo fstrim -av";
+const RECLAIM_HELP_WINDOWS: &str =
+    "You can also open the drive's properties in the guest, and there Tools > Optimize";
 
 struct Shared {
     name: Mutex<String>,
     desktop: Option<Desktop>,
+    windows: bool,
     uefi: bool,
     display_mode: DisplayMode,
     resolution: Resolution,
@@ -274,7 +277,13 @@ impl Shared {
             }
             Action::ReclaimStatus => match &*self.display.reclaim.lock().unwrap() {
                 Reclaim::Running => return Ok(vec![1]),
-                Reclaim::Failed(reason) => bail!("{reason}. {RECLAIM_HELP}"),
+                Reclaim::Failed(reason) => {
+                    let help = match self.windows {
+                        true => RECLAIM_HELP_WINDOWS,
+                        false => RECLAIM_HELP,
+                    };
+                    bail!("{}. {help}", reason.trim_end_matches('.'))
+                }
                 Reclaim::Idle | Reclaim::Done => (),
             },
             Action::SnapshotStatus => return self.snapshot_status(),
@@ -299,7 +308,11 @@ struct Live {
 fn run() -> Result<()> {
     let arg = std::env::args().nth(1).context("missing VM id")?;
     if arg == "--doctor" {
-        return bluevm_vmm::smoke_test();
+        bluevm_vmm::smoke_test()?;
+        if let Err(error) = bluevm_vmm::hyper_v_features() {
+            println!("{error:#}");
+        }
+        return Ok(());
     }
     let id: Uuid = arg.parse()?;
     let lib = Library::open()?;
@@ -311,6 +324,7 @@ fn run() -> Result<()> {
     let state = Arc::new(Shared {
         name: lease.vm.name.clone().into(),
         desktop: lease.vm.desktop(),
+        windows: lease.vm.windows.is_some(),
         uefi: lease.vm.firmware() == Firmware::Uefi,
         display_mode: lease.vm.display,
         resolution: lease.vm.resolution,
@@ -512,6 +526,7 @@ mod tests {
             Self {
                 name: Mutex::new("Debian".into()),
                 desktop: None,
+                windows: false,
                 uefi: false,
                 display_mode: DisplayMode::Gpu,
                 resolution: Resolution::HdPlus,

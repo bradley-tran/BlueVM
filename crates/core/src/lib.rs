@@ -18,10 +18,12 @@ pub mod iso;
 mod network;
 mod share;
 mod suspend;
+mod udf;
+pub mod windows;
 use anyhow::{Context, Result, bail, ensure};
 pub use installer::{
     Candidate, CustomIso, Detected, INSTALLERS, Installer, InstallerId, NEEDS_DIRECT, NEEDS_UEFI,
-    UNVERIFIED_WARNING, detect_iso,
+    UNVERIFIED_WARNING, detect_iso, open_drivers,
 };
 pub use network::{Forward, Network, NetworkMode, Protocol};
 use serde::{Deserialize, Serialize};
@@ -36,6 +38,7 @@ use std::{
 };
 pub use suspend::{DISCARD_WARNING, Memory, Suspended};
 pub use uuid::Uuid;
+pub use windows::Windows;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
 pub const DISK: &str = "disk.raw";
 pub const LOG: &str = "serial.log";
@@ -285,6 +288,9 @@ pub struct Vm {
     /// Without this, BlueVM starts the kernel itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uefi: Option<Uefi>,
+    /// Without this, the guest is Linux.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Windows>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<Storage>,
     #[serde(default = "Network::offline")]
@@ -342,6 +348,21 @@ impl Vm {
             (None, None) => "Linux",
         }
     }
+    /// Why the guest can need more than this VM has.
+    pub fn resource_warning(&self) -> Option<&'static str> {
+        let (cpus, memory, disk) = (self.cpus, self.memory_mib, self.disk_gib);
+        match self.windows {
+            Some(_) => windows::warning(cpus, memory, disk),
+            None => self.installer_id.warning(cpus, memory, disk),
+        }
+    }
+    /// What to do before installing from an unverified image.
+    pub fn image_warning(&self) -> Option<&'static str> {
+        (self.custom_iso.is_some() && !self.installed).then_some(match self.windows {
+            Some(_) => windows::IMAGE_WARNING,
+            None => UNVERIFIED_WARNING,
+        })
+    }
     pub fn resources(&self) -> Resources {
         Resources {
             cpus: self.cpus,
@@ -369,6 +390,7 @@ impl Vm {
     /// The oldest configuration version with everything that this VM uses.
     fn needed_version(&self) -> u32 {
         match (self.uefi, &self.storage) {
+            _ if self.windows.is_some() => 4,
             (Some(_), _) => 3,
             (None, Some(_)) => 2,
             (None, None) => 1,
@@ -387,6 +409,10 @@ impl Vm {
         ensure!(
             (self.installer_id == InstallerId::Other) == self.custom_iso.is_some(),
             "missing or unexpected installation image details"
+        );
+        ensure!(
+            self.windows.is_none() || self.uefi.is_some() && self.custom_iso.is_some(),
+            windows::NEEDS_UEFI
         );
         self.network.validate()?;
         validate_shares(&self.shares)?;
@@ -558,6 +584,7 @@ impl Library {
         &self,
         name: String,
         iso: PathBuf,
+        drivers: Option<PathBuf>,
         allow_unverified: bool,
         firmware: Firmware,
         resources: Resources<impl Into<Option<u32>>>,
@@ -570,16 +597,26 @@ impl Library {
         validate_shares(&shares)?;
         let shares = share::resolve_all(shares, &vm_dir)?;
         let iso = iso.canonicalize().context("locate installation ISO")?;
-        let (installer_id, custom_iso) = installer::identify_iso(&iso, allow_unverified, firmware)?;
+        let (installer_id, custom_iso, is_windows) =
+            installer::identify_iso(&iso, allow_unverified, firmware)?;
+        let windows = match (is_windows, drivers) {
+            (false, None) => None,
+            (false, Some(_)) => bail!("Only Windows guests need the drivers."),
+            (true, None) => bail!(windows::NEEDS_DRIVERS),
+            (true, Some(drivers)) => {
+                installer::open_drivers(&drivers)?;
+                Some(Windows::new(drivers.canonicalize()?))
+            }
+        };
         let mut vm = Vm {
             version: 1,
             id,
             name,
             cpus: resources.cpus,
-            memory_mib: resources
-                .memory_mib
-                .into()
-                .unwrap_or(installer_id.default_memory_mib()),
+            memory_mib: resources.memory_mib.into().unwrap_or(match windows {
+                Some(_) => windows::DEFAULT_MEMORY_MIB,
+                None => installer_id.default_memory_mib(),
+            }),
             display: resources.display,
             resolution: resources.resolution,
             audio: resources.audio,
@@ -590,6 +627,7 @@ impl Library {
             custom_iso,
             installed: false,
             uefi: (firmware == Firmware::Uefi).then(Uefi::new),
+            windows,
             storage: None,
             network,
             shares,
@@ -675,12 +713,14 @@ impl Library {
         lease.grow(disk_gib.unwrap_or(lease.vm.disk_gib))?;
         Ok(lease.vm)
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn settings(
         &self,
         id: Uuid,
         resources: Resources,
         disk_gib: u32,
         iso: Option<PathBuf>,
+        drivers: Option<PathBuf>,
         network: Network,
         shares: Vec<SharedFolder>,
     ) -> Result<()> {
@@ -698,6 +738,13 @@ impl Library {
             );
             lease.vm.open_iso(&path)?;
             lease.vm.iso = path;
+        }
+        if let Some(path) = drivers {
+            installer::open_drivers(&path)?;
+            let windows = lease.vm.windows.as_mut();
+            windows
+                .context("only Windows guests need the drivers")?
+                .drivers = path.canonicalize()?;
         }
         lease.grow(disk_gib)
     }
@@ -781,6 +828,7 @@ mod tests {
             iso: "missing.iso".into(),
             installed: false,
             uefi: None,
+            windows: None,
             storage: None,
             network: Network::default(),
             shares: Vec::new(),
@@ -916,6 +964,7 @@ mod tests {
                 },
                 32,
                 None,
+                None,
                 Network::offline(),
                 Vec::new(),
             )
@@ -979,6 +1028,7 @@ mod tests {
                 clipboard: ClipboardMode::HostToGuest,
             },
             32,
+            None,
             None,
             network.clone(),
             Vec::new(),

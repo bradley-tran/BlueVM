@@ -5,7 +5,7 @@ use crate::{
     fwcfg::Loader,
     ioapic,
     machine::{LOW_LIMIT, Ram},
-    q35::ECAM_BASE,
+    q35::{ECAM_BASE, ECAM_SIZE, LPC_SLOT},
 };
 use anyhow::Result;
 use std::ops::Range;
@@ -20,15 +20,21 @@ pub fn place(r: &Ram, cpus: u32) -> Result<()> {
     r.put(0xe0200, &fadt(0xe0300, 0xe0600, false))?;
     r.put(0xe0300, b"FACS\x40\0\0\0")?;
     r.put(0xe0400, &madt(cpus))?;
-    r.put(0xe0600, &dsdt(None))?;
-    let (entry, tables) = smbios(SMBIOS + 0x20, 0, &[]);
+    r.put(0xe0600, &dsdt(None, false))?;
+    let (entry, tables) = smbios(SMBIOS + 0x20, 0, None, &[]);
     r.put(SMBIOS, &entry)?;
     r.put(SMBIOS + 0x20, &tables)
 }
 
 /// The same for UEFI firmware, as files for `fw_cfg`. The guest also finds
-/// these strings in its SMBIOS tables.
-pub fn files(ram: usize, cpus: u32, strings: &[String]) -> Vec<(&'static str, Vec<u8>)> {
+/// these strings in its SMBIOS tables. Windows guests get the ID of the VM,
+/// and tables that suit them.
+pub fn files(
+    ram: usize,
+    cpus: u32,
+    windows: Option<[u8; 16]>,
+    strings: &[String],
+) -> Vec<(&'static str, Vec<u8>)> {
     const TABLES: &str = "etc/acpi/tables";
     const ROOT: &str = "etc/acpi/rsdp";
     let mut loader = Loader::default();
@@ -46,7 +52,7 @@ pub fn files(ram: usize, cpus: u32, strings: &[String]) -> Vec<(&'static str, Ve
     let mut facs = [0; 64];
     facs[..8].copy_from_slice(b"FACS\x40\0\0\0");
     let facs = add(&facs);
-    let dsdt = add(&dsdt(Some(pci_window(ram))));
+    let dsdt = add(&dsdt(Some(pci_window(ram)), windows.is_some()));
     let fadt_table = fadt(facs, dsdt, true);
     let fadt_at = add(&fadt_table);
     let madt = add(&madt(cpus));
@@ -72,7 +78,7 @@ pub fn files(ram: usize, cpus: u32, strings: &[String]) -> Vec<(&'static str, Ve
     loader.checksum(ROOT, 8, 0, root.len());
 
     let strings: Vec<_> = strings.iter().map(String::as_str).collect();
-    let (entry, smbios) = smbios(0, ram as u64, &strings);
+    let (entry, smbios) = smbios(0, ram as u64, windows, &strings);
     vec![
         (TABLES, tables),
         (ROOT, root),
@@ -115,15 +121,18 @@ fn aml(opcode: &[u8], body: &[u8]) -> Vec<u8> {
 /// installer of CachyOS stops. Returns the entry point for tables at this
 /// address, and the tables. UEFI firmware shows this amount of memory in its
 /// setup. Without firmware it is 0, which leaves it out.
-fn smbios(address: u64, ram: u64, strings: &[&str]) -> (Vec<u8>, Vec<u8>) {
+fn smbios(address: u64, ram: u64, id: Option<[u8; 16]>, strings: &[&str]) -> (Vec<u8>, Vec<u8>) {
     let mut bios = [0; 0x18];
     bios[4..6].copy_from_slice(&[1, 2]); // vendor, version
     bios[8] = 3; // date
     bios[10] = 1 << 3; // no characteristics
     bios[19] = 1 << 4; // a virtual machine
     bios[20..].copy_from_slice(&[1, 0, 255, 255]); // release, no embedded controller
-    let mut system = [0; 0x1b]; // without serial number and UUID
+    let mut system = [0; 0x1b]; // without serial number
     system[4..6].copy_from_slice(&[1, 2]); // manufacturer, product
+    if let Some(id) = id {
+        system[8..24].copy_from_slice(&id);
+    }
     system[24] = 6; // started by the power switch
     let mut chassis = [0; 0x15];
     chassis[4..6].copy_from_slice(&[1, 1]); // manufacturer, type "other"
@@ -312,16 +321,23 @@ fn crs(resources: &[u8]) -> Vec<u8> {
     [&b"\x08_CRS"[..], &aml(&[0x11], &body)].concat()
 }
 
+/// Resources of a device: this many ports from the first one.
+fn ports(first: u16, count: u8) -> [u8; 8] {
+    let [low, high] = first.to_le_bytes();
+    [0x47, 1, low, high, low, high, 1, count]
+}
+
+/// A device with these resources.
+fn device(name: &[u8], id: [u8; 2], resources: &[u8]) -> Vec<u8> {
+    // _HID as a compressed ID that starts with "PNP".
+    let hid = [&b"\x08_HID\x0c\x41\xd0"[..], &id].concat();
+    aml(&[0x5b, 0x82], &[name, &hid, &crs(resources)].concat())
+}
+
 /// PS/2 keyboard and mouse. Linux otherwise needs an argument to look for them.
 fn ps2_devices() -> Vec<u8> {
-    let port = |port: u8| [0x47, 1, port, 0, port, 0, 1, 1];
     let irq = |n: u32| [&[0x22][..], &(1u16 << n).to_le_bytes()].concat();
-    let device = |name: &[u8], id: [u8; 2], resources: &[u8]| {
-        // _HID as a compressed ID that starts with "PNP".
-        let hid = [&b"\x08_HID\x0c\x41\xd0"[..], &id].concat();
-        aml(&[0x5b, 0x82], &[name, &hid, &crs(resources)].concat())
-    };
-    let keyboard = [&port(0x60)[..], &port(0x64), &irq(1)].concat();
+    let keyboard = [&ports(0x60, 1)[..], &ports(0x64, 1), &irq(1)].concat();
     [
         device(b"KBD_", [3, 3], &keyboard),
         device(b"MOU_", [0xf, 0x13], &irq(12)),
@@ -329,9 +345,41 @@ fn ps2_devices() -> Vec<u8> {
     .concat()
 }
 
+/// The bridge to the legacy devices, with those behind it. The PCI bus has all
+/// ports, and Windows does not give them to a device that is not on the bus.
+fn legacy_bridge() -> Vec<u8> {
+    let mut bridge = b"ISA_\x08_ADR\x0c\0\0".to_vec();
+    bridge.extend((LPC_SLOT as u16).to_le_bytes());
+    bridge.extend(ps2_devices());
+    bridge.extend(device(b"RTC_", [0xb, 0], &ports(0x70, 2)));
+    // Ports that belong to the mainboard: interrupt controllers, timer, power
+    // management, firmware.
+    let board = [
+        ports(0x20, 2),
+        ports(0xa0, 2),
+        ports(0x40, 4),
+        ports(0x61, 1),
+        ports(0x92, 1),
+        ports(0x4d0, 2),
+        ports(0x510, 12),
+        ports(0x600, 16),
+    ];
+    bridge.extend(device(b"BRD_", [0xc, 2], &board.concat()));
+    aml(&[0x5b, 0x82], &bridge)
+}
+
+/// Windows uses the memory-mapped configuration of PCI devices only if a
+/// device of the mainboard reserves it.
+fn reserved_memory() -> Vec<u8> {
+    let mut memory = vec![0x86, 9, 0, 1];
+    memory.extend((ECAM_BASE as u32).to_le_bytes());
+    memory.extend((ECAM_SIZE as u32).to_le_bytes());
+    device(b"MEM_", [0xc, 1], &memory)
+}
+
 /// `_S5_`, `_PIC` and `\_SB.PCI0` with `_PRT` (slots 1..=31 -> GSIs 16..=23).
 /// The addresses for PCI devices are only needed with firmware.
-fn dsdt(window: Option<Range<u64>>) -> Vec<u8> {
+fn dsdt(window: Option<Range<u64>>, windows: bool) -> Vec<u8> {
     let mut dsdt = vec![0u8; 36];
     dsdt.extend_from_slice(b"\x08_S5_\x12\x06\x02\x0a\x05\x0a\x05");
     // Method (_PIC, 1) {}
@@ -359,10 +407,15 @@ fn dsdt(window: Option<Range<u64>>) -> Vec<u8> {
     if let Some(window) = &window {
         pci.extend(pci_resources(window));
     }
+    if windows {
+        pci.extend(legacy_bridge());
+    }
 
     let mut scope = b"\\_SB_".to_vec();
     scope.extend(aml(&[0x5b, 0x82], &pci));
-    if window.is_some() {
+    if windows {
+        scope.extend(reserved_memory());
+    } else if window.is_some() {
         scope.extend(ps2_devices());
     }
     dsdt.extend(aml(&[0x10], &scope));
@@ -402,7 +455,7 @@ mod tests {
             (gib(2), vec![(0, gib(2) - 1)]),
             (gib(8), vec![(0, gib(3) - 1), (gib(4), gib(9) - 1)]),
         ] {
-            let (_, tables) = smbios(0, ram, &["text"]);
+            let (_, tables) = smbios(0, ram, None, &["text"]);
             let found = structures(&tables);
             let word =
                 |data: &[u8], at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
@@ -459,8 +512,31 @@ mod tests {
 
     /// Do what the firmware does with the files.
     #[test]
+    fn tables_of_uefi_vms_with_linux_do_not_change() {
+        let hash = |gib: usize, cpus| {
+            let strings = ["one".to_owned(), "two".to_owned()];
+            let mut all = Vec::new();
+            for (name, data) in files(gib << 30, cpus, None, &strings) {
+                all.extend(name.as_bytes());
+                all.extend(data);
+            }
+            crc32fast::hash(&all)
+        };
+        // The same as in v0.21
+        assert_eq!(
+            [hash(2, 1), hash(4, 4), hash(16, 8)],
+            [765604108, 3220495761, 4165662039]
+        );
+    }
+
+    #[test]
     fn firmware_finds_valid_tables() {
-        let files = files(4 << 30, 2, &[]);
+        for windows in [None, Some([7; 16])] {
+            check_files(files(4 << 30, 2, windows, &[]));
+        }
+    }
+
+    fn check_files(files: Vec<(&str, Vec<u8>)>) {
         let mut files: BTreeMap<_, _> = files.into_iter().collect();
         let script = files.remove("etc/table-loader").unwrap();
         let base = |name: &str| {

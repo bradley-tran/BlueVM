@@ -8,6 +8,7 @@ use crate::{
     devices::{Board, SavedBoard},
     machine::Machine,
     state::{self, Reader},
+    topology::Platform,
     vcpu::{self, Host, Vcpu},
 };
 use anyhow::{Context, Result};
@@ -20,6 +21,12 @@ pub struct Saved {
     host: Host,
     /// Whether the installation ISO is attached.
     iso: bool,
+    /// The same for the two CDs with Windows drivers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    drivers: bool,
+    /// For Windows guests. Restored before the vCPUs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hyper_v: Option<vcpu::Shared>,
     vcpus: Vec<Vcpu>,
     board: SavedBoard,
 }
@@ -33,6 +40,15 @@ impl Saved {
         self.iso
     }
 
+    pub fn drivers(&self) -> bool {
+        self.drivers
+    }
+
+    /// The Hyper-V features that the guest knows.
+    pub fn hyper_v(&self) -> Option<u64> {
+        self.hyper_v.as_ref().map(|h| h.features)
+    }
+
     /// Before v0.18 only VMs with shared folders had the device for them.
     pub fn has_shares(&self) -> bool {
         self.board.pci.fs.is_some()
@@ -43,6 +59,7 @@ impl Saved {
 pub struct Origin {
     pub host: Host,
     pub iso: bool,
+    pub drivers: bool,
 }
 
 /// A VM whose vCPUs have stopped so that its state can be saved.
@@ -130,13 +147,20 @@ impl Saver<'_> {
         let began = Instant::now();
         board.quiesce(&machine.ram)?;
         let devices = began.elapsed();
+        let hyper_v = match machine.platform {
+            Platform::HyperV(features) => Some(vcpu::Shared::save(&machine.partition, features)?),
+            _ => None,
+        };
         let saved = Saved {
             host: origin.host.clone(),
             iso: origin.iso,
-            vcpus: vcpu::save(&machine.partition, machine.cpus)?,
+            drivers: origin.drivers,
+            vcpus: vcpu::save(&machine.partition, machine.cpus, hyper_v.as_ref())?,
+            hyper_v,
             board: board.save()?,
         };
         let format = match lease.vm.firmware() {
+            _ if lease.vm.windows.is_some() => state::WINDOWS,
             Firmware::Direct => state::DIRECT,
             Firmware::Uefi => state::UEFI,
         };
@@ -218,6 +242,9 @@ pub fn restore(
     if let Some(mappings) = board.mappings() {
         machine.remap(mappings)?;
     }
+    if let Some(shared) = &saved.hyper_v {
+        shared.restore(&machine.partition)?;
+    }
     vcpu::restore(&machine.partition, machine.cpus, &saved.vcpus)?;
     lease.use_state()?;
     // The guest knows what time it was. Its agent can tell it what time it is.
@@ -230,5 +257,6 @@ pub fn restore(
     Ok(Origin {
         host: saved.host,
         iso: saved.iso,
+        drivers: saved.drivers,
     })
 }

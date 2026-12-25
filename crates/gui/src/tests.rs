@@ -24,6 +24,15 @@ fn custom(label: &str, direct: bool) -> Detected {
         image: Candidate::Custom(label.into()),
         direct,
         uefi: true,
+        windows: None,
+    }
+}
+
+fn windows_iso(tested: bool) -> Detected {
+    let name = if tested { "Windows 11" } else { "Windows 10" };
+    Detected {
+        windows: Some(windows::Media { name, tested }),
+        ..custom(name, false)
     }
 }
 
@@ -45,6 +54,7 @@ fn library(running: bool) -> App {
         iso: bluevm_core::INSTALLERS[0].filename.into(),
         installed: false,
         uefi: None,
+        windows: None,
         storage: None,
         network: Network::offline(),
         shares: Vec::new(),
@@ -577,6 +587,9 @@ fn render_views() {
         "refused",
         "suspended",
         "discard",
+        "windows",
+        "windows-installed",
+        "windows-create",
     ];
     // Drawing in software is slow, and the views do not depend on each other.
     // Drawing on the GPU from several threads can abort the process.
@@ -646,6 +659,22 @@ fn render_view(name: &str) {
         });
         item.error = Some("The virtual disk has no Linux system that BlueVM can start. It contains a Btrfs volume without a boot menu. BlueVM started the installer again. Complete the installation without encryption.".into());
     }
+    if matches!(name, "windows" | "windows-installed") {
+        let vm = &mut app.items[0].vm;
+        vm.name = "Windows".into();
+        vm.installer_id = InstallerId::Other;
+        vm.iso = "Win11_26H2_English_x64.iso".into();
+        vm.custom_iso = Some(bluevm_core::CustomIso {
+            label: "Windows 11".into(),
+            size_bytes: 9_047_330_816,
+            sha256: "0123456789abcdef".repeat(4),
+        });
+        vm.windows = Some(windows::Windows::new(windows::DRIVERS.filename.into()));
+        let vars = serde_json::json!({ "vars": Uuid::new_v4() });
+        vm.uefi = Some(serde_json::from_value(vars).unwrap());
+        (vm.cpus, vm.memory_mib, vm.disk_gib) = (4, 6144, 64);
+        vm.installed = name != "windows";
+    }
     if running {
         app.items[0].vm.installed = true
     }
@@ -655,7 +684,7 @@ fn render_view(name: &str) {
     }
     let page = match name {
         "discard" => Page::Discard,
-        "create" | "unverified" | "uefi" | "refused" => Page::Create,
+        "create" | "unverified" | "uefi" | "refused" | "windows-create" => Page::Create,
         "settings" => Page::Edit,
         "settings-running" => Page::EditRunning,
         "snapshots" | "snapshots-running" => {
@@ -685,6 +714,14 @@ fn render_view(name: &str) {
         drop(app.update(Msg::Iso(iso.into())));
         drop(app.update(Msg::Detected(iso.into(), Some(image))));
     }
+    if name == "windows-create" {
+        let iso = r"D:\ISO\Win11_26H2_English_x64.iso";
+        drop(app.update(Msg::Name("Windows".into())));
+        drop(app.update(Msg::Iso(iso.into())));
+        drop(app.update(Msg::Detected(iso.into(), Some(Ok(windows_iso(true))))));
+        let drivers = PathBuf::from(r"D:\ISO").join(windows::DRIVERS.filename);
+        drop(app.update(Msg::PickedDrivers(Some(drivers))));
+    }
     if name == "progress" {
         drop(app.update(Msg::Submit));
         app.clone_job
@@ -706,7 +743,7 @@ fn render_view(name: &str) {
                 size,
                 app.view(),
             );
-            let path = format!("../../target/ui/v021-{name}-{mode}-{label}");
+            let path = format!("../../target/ui/v022-{name}-{mode}-{label}");
             assert!(
                 ui.snapshot(&theme).unwrap().matches_image(&path).unwrap(),
                 "Remove stale snapshot to review changes to {path}"
@@ -837,4 +874,63 @@ fn firmware_follows_the_image_until_chosen() {
     };
     choose(&mut app, "old.iso", old);
     assert!(!can_submit(&app) && shows(&app, bluevm_core::NEEDS_DIRECT));
+}
+
+#[test]
+fn windows_needs_drivers_and_gets_its_own_defaults() {
+    let (mut app, _) = App::new();
+    drop(app.update(Msg::Navigate(Page::Create)));
+    let values = |app: &App| {
+        let f = &app.form;
+        (f.firmware, f.cpus, f.ram.clone(), f.disk.clone())
+    };
+    let dir = std::env::temp_dir().join(format!("bluevm-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let iso = dir.join("Windows.iso").display().to_string();
+    let detected = |app: &mut App, image| {
+        drop(app.update(Msg::Iso(iso.clone())));
+        drop(app.update(Msg::Detected(iso.clone(), Some(Ok(image)))));
+    };
+    let linux = values(&app);
+    drop(app.update(Msg::Name("Windows".into())));
+    detected(&mut app, windows_iso(true));
+    let expected = (Firmware::Uefi, 4, "6144".to_string(), "64".to_string());
+    assert_eq!(values(&app), expected);
+    assert_eq!(app.form.resource_warning(), None);
+    drop(app.update(Msg::AllowUnverified(true)));
+    let creates = |app: &App| {
+        let mut ui = Simulator::new(app.view());
+        ui.click("Create VM").unwrap();
+        ui.into_messages().any(|m| matches!(m, Msg::Submit))
+    };
+    assert!(app.form.drivers.is_empty() && !creates(&app));
+    drop(app.update(Msg::Drivers("drivers.iso".into())));
+    assert!(creates(&app));
+    assert!(Simulator::new(app.view()).find(windows::UNTESTED).is_err());
+    drop(app.update(Msg::Firmware(Firmware::Direct)));
+    assert!(!creates(&app));
+    assert!(Simulator::new(app.view()).find(windows::NEEDS_UEFI).is_ok());
+    drop(app.update(Msg::Firmware(Firmware::Uefi)));
+
+    // A dropped file with the drivers does not replace the ISO.
+    let drivers = dir.join(windows::DRIVERS.filename);
+    drop(app.update(Msg::Picked(Some(drivers.clone()))));
+    assert_eq!(app.form.drivers, drivers.display().to_string());
+    assert_eq!(app.form.iso, iso);
+
+    // Another system has other defaults, but choices stay.
+    drop(app.update(Msg::Navigate(Page::Create)));
+    detected(&mut app, windows_iso(false));
+    assert!(Simulator::new(app.view()).find(windows::UNTESTED).is_ok());
+    drop(app.update(Msg::Cpus(6)));
+    detected(&mut app, custom("Linux", true));
+    assert_eq!(values(&app), (linux.0, 6, linux.2, linux.3));
+
+    // The drivers are often in the same folder as the ISO.
+    std::fs::write(&drivers, b"").unwrap();
+    detected(&mut app, windows_iso(true));
+    assert_eq!(app.form.drivers, drivers.display().to_string());
+    drop(app.update(Msg::Disk("40".into())));
+    assert!(app.form.resource_warning().unwrap().contains("64 GiB"));
+    std::fs::remove_dir_all(dir).unwrap();
 }

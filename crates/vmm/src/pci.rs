@@ -1,21 +1,24 @@
 //! PCI bus managing fixed modern Virtio 1.0 slots 1..=9 with MSI-X BAR1 MMIO
 //! and wire-OR INTx fallback routed to I/O APIC GSIs 16..=23.
 use super::{
-    block::{Block, FlushPolicy, SavedBlock},
+    ahci::{Ahci, SavedAhci},
+    block::{Block, SavedBlock},
     fs::{Fs, SavedFs},
     gpu::{self, Gpu, SavedGpu},
+    hda::{Hda, SavedHda},
     ioapic::{InterruptSink, IoApic},
     machine::Ram,
     net::{Net, SavedNet},
     q35::{LPC_SLOT, Q35},
     rng::{Rng, SavedRng},
     serial::{SavedSerial, Serial},
-    sound::{SavedSound, Sound},
+    sound::{self, SavedSound, Sound},
+    storage::FlushPolicy,
     tablet::{SavedTablet, Tablet},
     video::Video,
 };
 use anyhow::{Context, Result, bail, ensure};
-use bluevm_core::Disk;
+use bluevm_core::{Disk, windows::Patch};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -24,20 +27,37 @@ use std::{
     time::{Duration, Instant},
 };
 
+const DISK_SLOT: u32 = 1;
 const SUBSYSTEM_ID: usize = 0x2e;
 const DRAIN_LIMIT: Duration = Duration::from_secs(30);
+
+/// How the guest sees its disk and the ISOs.
+pub enum Drives {
+    /// Virtio disks. The ISO installs the system.
+    Virtio(Option<File>),
+    /// SATA, with a DVD drive for each ISO.
+    Sata {
+        dvds: Vec<(File, Vec<Patch>)>,
+        installing: bool,
+    },
+}
 
 pub struct Pci {
     address: u32,
     /// The chipset of VMs with UEFI firmware.
     q35: Option<Q35>,
-    /// The display of such VMs if they have no virtio display.
+    /// The framebuffer of such VMs, unless they only have a virtio display.
     pub video: Option<Video>,
-    disk: Block,
+    flush: FlushPolicy,
+    /// The drives of a Windows guest. All others have the next two.
+    sata: Option<Ahci>,
+    disk: Option<Block>,
     iso: Option<Block>,
     net: Option<Net>,
     pub tablet: Tablet,
     sound: Option<Sound>,
+    /// The sound device of a Windows guest.
+    pub hda: Option<Hda>,
     fs: Option<Fs>,
     pub gpu: Option<Gpu>,
     pub serial: Serial,
@@ -51,11 +71,16 @@ pub struct SavedPci {
     q35: Option<Q35>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     video: Option<Video>,
-    disk: SavedBlock,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sata: Option<SavedAhci>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disk: Option<SavedBlock>,
     iso: Option<SavedBlock>,
     net: Option<SavedNet>,
     tablet: SavedTablet,
     sound: Option<SavedSound>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hda: Option<SavedHda>,
     pub fs: Option<SavedFs>,
     gpu: Option<SavedGpu>,
     serial: SavedSerial,
@@ -79,7 +104,7 @@ impl Pci {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         disk: Disk,
-        iso: Option<File>,
+        drives: Drives,
         net: Option<Net>,
         sound: Option<Sound>,
         fs: Option<Fs>,
@@ -88,22 +113,42 @@ impl Pci {
         cpus: u32,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self> {
-        let flush = Self::flush_policy(iso.is_some());
-        let disk = Block::new(1, disk, false, flush, cpus, wake.clone())?;
-        let iso = iso
-            .map(Disk::raw)
-            .transpose()?
-            .map(|d| Block::new(2, d, true, FlushPolicy::Durable, 1, wake))
-            .transpose()?;
+        let installing = match &drives {
+            Drives::Virtio(iso) => iso.is_some(),
+            Drives::Sata { installing, .. } => *installing,
+        };
+        let flush = if installing {
+            FlushPolicy::Deferred
+        } else {
+            FlushPolicy::Durable
+        };
+        let (sata, disk, iso) = match drives {
+            Drives::Sata { dvds, .. } => {
+                let sata = Ahci::new(DISK_SLOT as u8, disk, dvds, flush, wake)?;
+                (Some(sata), None, None)
+            }
+            Drives::Virtio(iso) => {
+                let disk = Block::new(DISK_SLOT as u8, disk, false, flush, cpus, wake.clone())?;
+                let iso = iso
+                    .map(Disk::raw)
+                    .transpose()?
+                    .map(|d| Block::new(2, d, true, FlushPolicy::Durable, 1, wake))
+                    .transpose()?;
+                (None, Some(disk), iso)
+            }
+        };
         Ok(Self {
             address: 0,
             q35: None,
             video: None,
+            flush,
+            sata,
             disk,
             iso,
             net,
             tablet: Tablet::new(),
             sound,
+            hda: None,
             fs,
             gpu,
             serial,
@@ -117,29 +162,28 @@ impl Pci {
         self.q35 = Some(Q35::new());
         self.video = video;
         for slot in 1..LPC_SLOT {
-            for (offset, width) in [(4, 2), (16, 4), (20, 4)] {
+            for (offset, width) in [(4, 2), (16, 4), (20, 4), (28, 4), (32, 4)] {
                 self.config(ram, slot << 3, offset, width, Some(0), sink);
             }
         }
     }
 
-    /// The ISO is attached only while the disk has no system BlueVM can boot.
-    fn flush_policy(iso: bool) -> FlushPolicy {
-        if iso {
-            FlushPolicy::Deferred
-        } else {
-            FlushPolicy::Durable
-        }
-    }
-
     /// Close the system disk of a VM that does not run. Quiesce it first.
     pub fn detach_disk(&mut self) -> Result<()> {
-        self.disk.detach().context("close system disk")
+        match (&mut self.sata, &mut self.disk) {
+            (Some(sata), _) => sata.detach(),
+            (None, Some(disk)) => disk.detach(),
+            (None, None) => Ok(()),
+        }
+        .context("close system disk")
     }
 
     pub fn attach_disk(&mut self, disk: Disk, wake: Arc<dyn Fn() + Send + Sync>) -> Result<()> {
-        let flush = Self::flush_policy(self.iso.is_some());
-        self.disk.attach(disk, flush, wake)
+        match (&mut self.sata, &mut self.disk) {
+            (Some(sata), _) => sata.attach(disk, self.flush, wake),
+            (None, Some(block)) => block.attach(disk, self.flush, wake),
+            (None, None) => Ok(()),
+        }
     }
 
     /// Complete all outstanding requests and flush the disk.
@@ -147,7 +191,9 @@ impl Pci {
         let deadline = Instant::now() + DRAIN_LIMIT;
         loop {
             self.poll(ram, sink);
-            let busy = if !self.disk.idle() {
+            let busy = if self.disk.as_ref().is_some_and(|d| !d.idle())
+                || self.sata.as_ref().is_some_and(|s| !s.idle())
+            {
                 "disk"
             } else if self.iso.as_ref().is_some_and(|d| !d.idle()) {
                 "installer ISO"
@@ -166,7 +212,14 @@ impl Pci {
         if let Some(sound) = self.sound.as_mut() {
             sound.quiesce(ram, sink);
         }
-        self.disk.sync()
+        if let Some(hda) = &mut self.hda {
+            hda.quiesce();
+        }
+        match (&mut self.sata, &mut self.disk) {
+            (Some(sata), _) => sata.sync(),
+            (None, Some(disk)) => disk.sync(),
+            (None, None) => Ok(()),
+        }
     }
 
     pub fn save(&mut self) -> Result<SavedPci> {
@@ -174,11 +227,13 @@ impl Pci {
             address: self.address,
             q35: self.q35.clone(),
             video: self.video.clone(),
-            disk: self.disk.save(),
+            sata: self.sata.as_ref().map(Ahci::save),
+            disk: self.disk.as_ref().map(Block::save),
             iso: self.iso.as_ref().map(Block::save),
             net: self.net.as_ref().map(Net::save),
             tablet: self.tablet.save(),
             sound: self.sound.as_ref().map(Sound::save),
+            hda: self.hda.as_ref().map(Hda::save),
             fs: self.fs.as_mut().map(Fs::save).transpose()?,
             gpu: self.gpu.as_ref().map(Gpu::save),
             serial: self.serial.save(),
@@ -200,11 +255,16 @@ impl Pci {
             *video = s;
             Ok(())
         })?;
-        self.disk.restore(saved.disk, ram)?;
+        restore(&mut self.sata, saved.sata, Ahci::restore)?;
+        restore(&mut self.disk, saved.disk, |d, s| d.restore(s, ram))?;
         restore(&mut self.iso, saved.iso, |d, s| d.restore(s, ram))?;
         restore(&mut self.net, saved.net, |d, s| d.restore(s, ram))?;
         self.tablet.restore(saved.tablet, ram)?;
         restore(&mut self.sound, saved.sound, |d, s| d.restore(s, ram))?;
+        restore(&mut self.hda, saved.hda, |hda, s| {
+            hda.restore(s);
+            Ok(())
+        })?;
         restore(&mut self.fs, saved.fs, |d, s| d.restore(s, ram))?;
         restore(&mut self.gpu, saved.gpu, |d, s| d.restore(s, blobs, ram))?;
         self.serial.restore(saved.serial, ram)?;
@@ -215,19 +275,25 @@ impl Pci {
         if let Some(iso) = self.iso {
             let _ = iso.close();
         }
-        self.disk.close()
+        if let Some(sata) = self.sata {
+            sata.close()?;
+        }
+        self.disk.map_or(Ok(()), Block::close)
     }
 
     pub fn sync_intx(&self, ioapic: &mut IoApic, sink: &dyn InterruptSink) {
         let lines = [
-            self.disk.intx_asserted() || self.rng.intx_asserted(), // GSI 16 (slots 1, 9)
-            self.iso.as_ref().is_some_and(Block::intx_asserted),   // GSI 17 (slot 2)
-            self.net.as_ref().is_some_and(Net::intx_asserted),     // GSI 18 (slot 3)
-            self.tablet.intx_asserted(),                           // GSI 19 (slot 4)
-            self.sound.as_ref().is_some_and(Sound::intx_asserted), // GSI 20 (slot 5)
-            self.fs.as_ref().is_some_and(Fs::intx_asserted),       // GSI 21 (slot 6)
-            self.gpu.as_ref().is_some_and(Gpu::intx_asserted),     // GSI 22 (slot 7)
-            self.serial.intx_asserted(),                           // GSI 23 (slot 8)
+            self.disk.as_ref().is_some_and(Block::intx_asserted)   // GSI 16 (slots 1, 9)
+                || self.sata.as_ref().is_some_and(Ahci::intx_asserted)
+                || self.rng.intx_asserted(),
+            self.iso.as_ref().is_some_and(Block::intx_asserted), // GSI 17 (slot 2)
+            self.net.as_ref().is_some_and(Net::intx_asserted),   // GSI 18 (slot 3)
+            self.tablet.intx_asserted(),                         // GSI 19 (slot 4)
+            self.sound.as_ref().is_some_and(Sound::intx_asserted)   // GSI 20 (slot 5)
+                || self.hda.as_ref().is_some_and(Hda::intx_asserted),
+            self.fs.as_ref().is_some_and(Fs::intx_asserted), // GSI 21 (slot 6)
+            self.gpu.as_ref().is_some_and(Gpu::intx_asserted), // GSI 22 (slot 7)
+            self.serial.intx_asserted(),                     // GSI 23 (slot 8)
         ];
         for (i, asserted) in lines.into_iter().enumerate() {
             ioapic.set_irq(16 + i as u8, asserted, sink);
@@ -235,7 +301,12 @@ impl Pci {
     }
 
     pub fn poll(&mut self, ram: &Ram, sink: &dyn InterruptSink) {
-        self.disk.poll(ram, sink);
+        if let Some(sata) = self.sata.as_mut() {
+            sata.poll(ram, sink);
+        }
+        if let Some(disk) = self.disk.as_mut() {
+            disk.poll(ram, sink);
+        }
         if let Some(iso) = self.iso.as_mut() {
             iso.poll(ram, sink);
         }
@@ -248,6 +319,9 @@ impl Pci {
         }
         if let Some(sound) = self.sound.as_mut() {
             sound.poll(ram, sink);
+        }
+        if let Some(hda) = self.hda.as_mut() {
+            hda.poll(ram, sink);
         }
         if let Some(fs) = self.fs.as_mut() {
             fs.poll(ram, sink);
@@ -286,8 +360,22 @@ impl Pci {
         {
             return true;
         }
-        if let Some(off) = self.disk.bar1_offset(gpa, len) {
-            self.disk.mmio(off, data, write, sink);
+        if let Some(sata) = self.sata.as_mut()
+            && let Some(off) = sata.offset(gpa, len)
+        {
+            sata.mmio(ram, off, data, write, sink);
+            return true;
+        }
+        if let Some(hda) = self.hda.as_mut()
+            && let Some(off) = hda.offset(gpa, len)
+        {
+            hda.mmio(ram, off, data, write, sink);
+            return true;
+        }
+        if let Some(disk) = self.disk.as_mut()
+            && let Some(off) = disk.bar1_offset(gpa, len)
+        {
+            disk.mmio(off, data, write, sink);
             return true;
         }
         if let Some(iso) = self.iso.as_mut()
@@ -321,7 +409,7 @@ impl Pci {
         if let Some(gpu) = self.gpu.as_mut()
             && let Some(off) = gpu.bar1_offset(gpa, len)
         {
-            gpu.mmio(off, data, write, sink);
+            gpu.mmio(ram, off, data, write, sink);
             return true;
         }
         if let Some(off) = self.serial.bar1_offset(gpa, len) {
@@ -354,7 +442,12 @@ impl Pci {
         // specification recommends for them. Saved states of other VMs have
         // the small ones, so the difference is not in the registers.
         let modern = match (SUBSYSTEM_ID.checked_sub(offset), &self.q35) {
-            (Some(at), Some(_)) if at < usize::from(width) && !matches!(slot, 0 | LPC_SLOT) => {
+            (Some(at), Some(_))
+                if at < usize::from(width)
+                    && !matches!(slot, 0 | LPC_SLOT)
+                    && !(slot == DISK_SLOT && self.sata.is_some())
+                    && !(slot == u32::from(sound::SLOT) && self.hda.is_some()) =>
+            {
                 0x40 << (8 * at)
             }
             _ => 0,
@@ -377,7 +470,20 @@ impl Pci {
                 if slot == u32::from(gpu::SLOT)
                     && let Some(video) = &mut self.video =>
             {
-                video.config(offset, width, write)
+                match &mut self.gpu {
+                    None => video.config(offset, width, write),
+                    // Both are one device. The windows of the framebuffer are
+                    // its first and third.
+                    Some(_) if matches!(offset, 16..20 | 24..28) => {
+                        video.config(offset, width, write)
+                    }
+                    Some(gpu) => {
+                        if offset == 4 {
+                            video.config(offset, width, write);
+                        }
+                        gpu.pci(ram, offset, width, write, sink)
+                    }
+                }
             }
             (0, None) => {
                 let mut cfg = [0u8; 256];
@@ -385,7 +491,11 @@ impl Pci {
                 cfg[11] = 6;
                 extract(&cfg, offset, width)
             }
-            (1, _) => self.disk.pci(ram, offset, width, write, sink),
+            (DISK_SLOT, _) => match (&mut self.sata, &mut self.disk) {
+                (Some(sata), _) => sata.config(offset, width, write),
+                (None, Some(disk)) => disk.pci(ram, offset, width, write, sink),
+                (None, None) => u32::MAX,
+            },
             (2, _) => self
                 .iso
                 .as_mut()
@@ -395,10 +505,11 @@ impl Pci {
                 .as_mut()
                 .map_or(u32::MAX, |n| n.pci(ram, offset, width, write, sink)),
             (4, _) => self.tablet.pci(ram, offset, width, write, sink),
-            (5, _) => self
-                .sound
-                .as_mut()
-                .map_or(u32::MAX, |s| s.pci(ram, offset, width, write, sink)),
+            (5, _) => match (&mut self.hda, &mut self.sound) {
+                (Some(hda), _) => hda.config(offset, width, write),
+                (None, Some(sound)) => sound.pci(ram, offset, width, write, sink),
+                (None, None) => u32::MAX,
+            },
             (6, _) => self
                 .fs
                 .as_mut()
@@ -440,8 +551,10 @@ impl Pci {
             let function = (self.address >> 8) & 0xffff;
             return Ok(self.config(ram, function, offset, width, write, sink));
         }
-        if let Some(off) = self.disk.offset(port) {
-            return Ok(self.disk.io(ram, off, width, write, sink));
+        if let Some(disk) = self.disk.as_mut()
+            && let Some(off) = disk.offset(port)
+        {
+            return Ok(disk.io(ram, off, width, write, sink));
         }
         if let Some(iso) = self.iso.as_mut()
             && let Some(off) = iso.offset(port)

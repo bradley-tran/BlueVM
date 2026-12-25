@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    AudioMode, ClipboardMode, CloneOptions, CloneProgress, DISK, DisplayMode, InstallerId,
-    InventoryError, Network, NetworkMode, Resolution, SharedFolder,
+    AudioMode, ClipboardMode, CloneOptions, CloneProgress, CustomIso, DISK, DisplayMode,
+    InstallerId, InventoryError, Network, NetworkMode, Resolution, SharedFolder, Windows,
     control::{self, State},
 };
 use std::ops::ControlFlow::{self, Break, Continue};
@@ -30,6 +30,7 @@ fn setup() -> Result<(tempfile::TempDir, Library, Uuid)> {
         suspended: None,
         expand: false,
         uefi: None,
+        windows: None,
         storage: None,
     })?;
     Ok((temp, lib, id))
@@ -753,6 +754,59 @@ fn configuration_version_belongs_to_the_firmware() -> Result<()> {
     let mut old = direct.clone();
     old.version = 3;
     assert!(old.validate().is_err());
+    Ok(())
+}
+
+/// Version 0.21 and older must not start such a VM without its SATA disk.
+#[test]
+fn windows_has_its_own_configuration_version() -> Result<()> {
+    let (_temp, lib, id) = setup()?;
+    let mut lease = lib.edit(id)?;
+    let mut vm = lease.vm.clone();
+    vm.windows = Some(Windows::new("drivers.iso".into()));
+    vm.installer_id = InstallerId::Other;
+    vm.custom_iso = Some(CustomIso {
+        label: "Windows 11".into(),
+        size_bytes: 1,
+        sha256: String::new(),
+    });
+    vm.version = 4;
+    assert!(vm.validate().is_err());
+    vm.uefi = Some(Uefi::new());
+    vm.validate()?;
+    vm.version = 3;
+    assert!(vm.validate().is_err());
+    vm.version = 4;
+    let json = serde_json::to_value(&vm)?;
+    assert_eq!(
+        json["windows"],
+        serde_json::json!({"drivers": "drivers.iso"})
+    );
+    fs::write(lease.dir.join(vm.uefi.unwrap().file()), b"variables")?;
+    lease.commit(vm)?;
+    drop(lease);
+
+    // The state of a snapshot can be older than the tools in the guest.
+    let snapshot = lib.create_snapshot(id, "new".into())?;
+    let ready = |lib: &Library, id| lib.get(id).map(|vm| vm.windows.unwrap().ready);
+    let mut lease = lib.edit(id)?;
+    lease.vm.windows.as_mut().unwrap().ready = true;
+    lease.save()?;
+    drop(lease);
+    let clone = |name: &str, snapshot| {
+        let options = CloneOptions {
+            name: name.into(),
+            snapshot,
+            ..Default::default()
+        };
+        lib.clone_vm(id, options, |_| Continue(()))
+    };
+    let now = clone("now", None)?;
+    let then = clone("then", Some(snapshot.id))?;
+    assert_eq!((now.version, now.guest_name()), (4, "Windows 11"));
+    assert!(ready(&lib, now.id)? && !ready(&lib, then.id)? && ready(&lib, id)?);
+    lib.restore_snapshot(id, snapshot.id, false)?;
+    assert!(!ready(&lib, id)?);
     Ok(())
 }
 

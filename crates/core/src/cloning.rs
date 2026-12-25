@@ -1,12 +1,22 @@
 //! A clone is a new VM without snapshots. Only the final directory rename makes it visible.
 use crate::{
     AudioMode, ClipboardMode, DISK, Disk, DisplayMode, InventoryError, Lease, Library, Network,
-    NetworkMode, Resolution, Uefi, Uuid, Vm, lock,
+    NetworkMode, Resolution, Uefi, Uuid, Vm, Windows, lock,
 };
 use anyhow::{Context, Result, ensure};
 use std::{fs, ops::ControlFlow};
 
 pub const CLONE_WARNING: &str = "The clone keeps the Linux hostname, machine ID, accounts and SSH host keys. Shared folders and port forwards are cleared.";
+const WINDOWS_CLONE_WARNING: &str = "The clone keeps the Windows computer name, security ID and accounts, and needs its own Windows license. Shared folders and port forwards are cleared.";
+
+impl Vm {
+    pub fn clone_warning(&self) -> &'static str {
+        match self.windows {
+            Some(_) => WINDOWS_CLONE_WARNING,
+            None => CLONE_WARNING,
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct CloneOptions {
@@ -60,6 +70,11 @@ impl Library {
             name: options.name,
             installed: true,
             uefi: uefi.map(|_| Uefi::new()),
+            windows: original.windows.clone().map(|windows| Windows {
+                // A snapshot can be older than the tools.
+                ready: windows.ready && options.snapshot.is_none(),
+                ..windows
+            }),
             storage: None,
             disk_gib: original.disk_gib,
             iso: original.iso.clone(),

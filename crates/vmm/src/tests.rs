@@ -72,7 +72,7 @@ fn whp_secondary_exit() -> Result<()> {
             let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
             let pci = pci::Pci::new(
                 bluevm_core::Disk::raw(tempfile::tempfile()?)?,
-                None,
+                crate::pci::Drives::Virtio(None),
                 None,
                 None,
                 None,
@@ -105,6 +105,55 @@ fn whp_secondary_exit() -> Result<()> {
                 assert_eq!(exit, Exit::Reboot);
                 board.pci.close()?;
             }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires WHP and CPU virtualization"]
+fn whp_instruction_in_two_pages() -> Result<()> {
+    supervised("tests::whp_instruction_in_two_pages", [1], 15, |_, cpus| {
+        for first in 1..3 {
+            let m = Machine::new(8, cpus, Default::default())?;
+            // Read the version of the I/O APIC, with this many bytes of the
+            // instruction in the first page.
+            let mut code = vec![0xb8, 0x00, 0x00, 0xc0, 0xfe]; // mov eax, 0xfec00000
+            code.extend_from_slice(&[0xc7, 0x00, 0x01, 0x00, 0x00, 0x00]); // mov dword [eax], 1
+            let start = 0x11000 - first - code.len() as u64;
+            code.extend_from_slice(&[0x8b, 0x40, 0x10]); // mov eax, [eax+0x10]
+            code.extend_from_slice(&[0xa3, 0x00, 0x00, 0x03, 0x00]); // mov [0x30000], eax
+            code.extend_from_slice(&[0xb0, 0xfe, 0xe6, 0x64, 0xeb, 0xfe]); // i8042 reset
+            m.ram.put(start, &code)?;
+            m.enter(start, 0)?;
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let pci = pci::Pci::new(
+                bluevm_core::Disk::raw(tempfile::tempfile()?)?,
+                crate::pci::Drives::Virtio(None),
+                None,
+                None,
+                None,
+                None,
+                serial::Serial::new(None, Default::default()),
+                cpus,
+                wake,
+            )?;
+            let sink = Arc::new(ioapic::WhpInterruptSink(m.partition.clone()));
+            let board = Board::new(pci, tempfile::tempfile()?, sink);
+            let (_tx, rx) = std::sync::mpsc::channel();
+            let (exit, board) = cpu::run(
+                &m,
+                board,
+                &rx,
+                &DisplayState::default(),
+                &mut |_, _, _, _| {},
+                &mut |_| {},
+                &mut || {},
+            )?;
+            assert_eq!(exit, Exit::Reboot);
+            board.pci.close()?;
+            let version = u32::from_le_bytes(m.ram.read(0x30000)?);
+            assert_eq!(version >> 16, 23, "{version:#x}");
         }
         Ok(())
     })
@@ -277,7 +326,7 @@ fn whp_ioapic_and_msix() -> Result<()> {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let pci = pci::Pci::new(
             bluevm_core::Disk::raw(tempfile::tempfile()?)?,
-            None,
+            crate::pci::Drives::Virtio(None),
             None,
             None,
             None,
@@ -667,6 +716,7 @@ fn check_boot(
     let vm = lib.create(
         "Live".into(),
         iso.into(),
+        None,
         installer == InstallerId::Other,
         firmware(),
         bluevm_core::Resources {
@@ -707,7 +757,24 @@ fn check_boot(
     let suspends = moments.len();
     let mut resumed = 0;
     let mut resumed_at = Instant::now();
-    let mut enter = Instant::now();
+    if uefi {
+        // Some boot menus wait for a choice, and draw nothing meanwhile.
+        let (tx, log) = (tx.clone(), log.clone());
+        std::thread::spawn(move || {
+            let started = || {
+                let output = std::fs::read_to_string(&log).unwrap_or_default();
+                output.contains("Run /init")
+            };
+            while !started() {
+                std::thread::sleep(Duration::from_secs(2));
+                for key in [0x1c, 0x9c] {
+                    if tx.send(Input::Key(key)).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
     let result = loop {
         // Like a new runner process, start over with everything on the host.
         let lease = lib.acquire(vm.id)?;
@@ -757,12 +824,7 @@ fn check_boot(
                     tx.send(Input::Force).unwrap();
                     return;
                 }
-                // Some boot menus wait for a choice.
-                if uefi && !output.contains("Run /init") && enter.elapsed().as_secs() >= 2 {
-                    enter = Instant::now();
-                    tx.send(Input::Key(0x1c)).unwrap();
-                    tx.send(Input::Key(0x9c)).unwrap();
-                }
+
                 if let Some(moment) = moments.front() {
                     if moment(&output) {
                         moments.pop_front();

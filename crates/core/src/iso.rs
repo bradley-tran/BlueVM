@@ -9,10 +9,10 @@ use std::{
 
 /// Largest kernel or initrd BlueVM loads. Fedora 45 ships a 262 MiB initrd.
 pub const MAX_BOOT_FILE: usize = 512 << 20;
-const SECTOR: u64 = 2048;
+pub(crate) const SECTOR: u64 = 2048;
 const MAX_DIRECTORY: usize = 4 << 20;
 
-fn u32_at(d: &[u8], i: usize) -> u32 {
+pub(crate) fn u32_at(d: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(d[i..i + 4].try_into().unwrap())
 }
 
@@ -253,7 +253,7 @@ impl BootFs for Iso<'_> {
     }
 }
 
-fn read(mut file: &File, pos: u64, n: usize) -> Result<Vec<u8>> {
+pub(crate) fn read(mut file: &File, pos: u64, n: usize) -> Result<Vec<u8>> {
     // Check before allocating. A damaged record can claim up to 4 GiB.
     let end = pos.checked_add(n as u64);
     if n > MAX_BOOT_FILE {

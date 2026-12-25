@@ -28,6 +28,10 @@ pub const BAR1_SIZE: u32 = 0x1000;
 pub const MSIX_CAP_OFF: usize = 0x98;
 pub const MSIX_TABLE_OFFSET: u32 = 0x000;
 pub const MSIX_PBA_OFFSET: u32 = 0x800;
+/// Where the registers are in the window for MSI-X, if they are not in an I/O
+/// window.
+const REGISTERS: u32 = 0x400;
+const REGISTERS_SIZE: u32 = 0x100;
 
 const MSIX_CTRL_ENABLE: u16 = 1 << 15;
 const MSIX_CTRL_MASK_ALL: u16 = 1 << 14;
@@ -93,6 +97,16 @@ pub struct PciCore {
 
 impl PciCore {
     pub fn new(spec: DeviceSpec) -> Self {
+        Self::with_windows(spec, Some(0), 1)
+    }
+
+    /// Put the registers into the same memory window as MSI-X, and choose its
+    /// number.
+    pub fn in_memory(spec: DeviceSpec, window: u8) -> Self {
+        Self::with_windows(spec, None, window)
+    }
+
+    fn with_windows(spec: DeviceSpec, io: Option<u8>, msix: u8) -> Self {
         assert!((1..=MAX_VECTORS).contains(&spec.num_vectors));
         let mut c = [0u8; 256];
         c[..2].copy_from_slice(&0x1af4u16.to_le_bytes());
@@ -106,8 +120,12 @@ impl PciCore {
         c[11] = spec.class;
         let bar0 = 0x1001u32 + (u32::from(spec.slot - 1) << 8);
         let bar1 = BAR1_BASE + u32::from(spec.slot) * BAR1_SIZE;
-        c[16..20].copy_from_slice(&bar0.to_le_bytes());
-        c[20..24].copy_from_slice(&bar1.to_le_bytes());
+        for (number, address) in [(io, bar0), (Some(msix), bar1)] {
+            if let Some(number) = number {
+                c[16 + 4 * usize::from(number)..][..4].copy_from_slice(&address.to_le_bytes());
+            }
+        }
+        let (window, base) = io.map_or((msix, REGISTERS), |io| (io, 0));
         c[44..46].copy_from_slice(&0x1af4u16.to_le_bytes());
         c[46..48].copy_from_slice(&spec.subsystem_id.to_le_bytes());
         c[52] = 0x40; // first capability
@@ -143,8 +161,8 @@ impl PciCore {
 
         for (pos, next, kind, offset, len) in caps {
             let size = if kind == 2 || kind == 5 { 20 } else { 16 };
-            c[pos..pos + 4].copy_from_slice(&[9, next, size, kind]);
-            c[pos + 8] = offset;
+            c[pos..pos + 5].copy_from_slice(&[9, next, size, kind, window]);
+            c[pos + 8..pos + 12].copy_from_slice(&(base + u32::from(offset)).to_le_bytes());
             c[pos + 12] = len;
         }
         c[0x60] = 2; // queue_notify_off multiplier
@@ -155,9 +173,9 @@ impl PciCore {
         let ctrl = (spec.num_vectors - 1) as u16;
         c[MSIX_CAP_OFF + 2..MSIX_CAP_OFF + 4].copy_from_slice(&ctrl.to_le_bytes());
         c[MSIX_CAP_OFF + 4..MSIX_CAP_OFF + 8]
-            .copy_from_slice(&(MSIX_TABLE_OFFSET | 1).to_le_bytes());
+            .copy_from_slice(&(MSIX_TABLE_OFFSET | u32::from(msix)).to_le_bytes());
         c[MSIX_CAP_OFF + 8..MSIX_CAP_OFF + 12]
-            .copy_from_slice(&(MSIX_PBA_OFFSET | 1).to_le_bytes());
+            .copy_from_slice(&(MSIX_PBA_OFFSET | u32::from(msix)).to_le_bytes());
 
         let bar_end = if spec.device_len > 0 {
             spec.device_off + usize::from(spec.device_len)
@@ -192,6 +210,29 @@ impl PciCore {
         Ok(())
     }
 
+    /// Where the registers begin in their window: 0 in an I/O window. The first
+    /// capability tells this and the number of the window.
+    fn registers(&self) -> usize {
+        extract(&self.config, 0x48, 4) as usize
+    }
+
+    /// Where the address of the I/O window is.
+    fn io_bar(&self) -> Option<usize> {
+        (self.registers() == 0).then(|| 16 + 4 * usize::from(self.config[0x44]))
+    }
+
+    /// The register at this place of the memory window.
+    pub fn register(&self, offset: u64) -> Option<usize> {
+        let first = self.registers();
+        let offset = offset as usize;
+        (first != 0 && (first..first + REGISTERS_SIZE as usize).contains(&offset))
+            .then(|| offset - first)
+    }
+
+    fn msix_bar(&self) -> usize {
+        16 + 4 * usize::from(self.config[MSIX_CAP_OFF + 4] & 7)
+    }
+
     pub fn command(&self) -> u16 {
         u16::from_le_bytes([self.config[4], self.config[5]])
     }
@@ -217,7 +258,8 @@ impl PciCore {
     }
 
     pub fn bar0_offset(&self, port: u16) -> Option<usize> {
-        (self.io_enabled() && self.config[17] >= 0x10 && (port >> 8) as u8 == self.config[17])
+        let page = self.config[self.io_bar()? + 1];
+        (self.io_enabled() && page >= 0x10 && (port >> 8) as u8 == page)
             .then_some(usize::from(port & 0xff))
     }
 
@@ -225,7 +267,7 @@ impl PciCore {
         if (self.command() & PCI_COMMAND_MEMORY) == 0 || len == 0 || len > BAR1_SIZE as usize {
             return None;
         }
-        let base = u64::from(u32::from_le_bytes(self.config[20..24].try_into().unwrap()) & !0xfff);
+        let base = u64::from(extract(&self.config, self.msix_bar(), 4) & !0xfff);
         if base == 0 {
             return None;
         }
@@ -321,12 +363,17 @@ impl PciCore {
         sink: &dyn InterruptSink,
     ) -> PciStep {
         let pcfg = self.pci_cfg_off;
+        let (io_bar, msix_bar) = (self.io_bar(), self.msix_bar());
         if off >= pcfg + 16 && off + width as usize <= pcfg + 20 {
             let bar = self.config[pcfg + 4];
             let offset = extract(&self.config, pcfg + 8, 4) as usize;
             let len = extract(&self.config, pcfg + 12, 4) as usize;
-            if bar != 0
-                || !matches!(len, 1 | 2 | 4)
+            let first = self.registers();
+            if bar != self.config[0x44] || offset < first {
+                return PciStep::Done(u32::MAX);
+            }
+            let offset = offset - first;
+            if !matches!(len, 1 | 2 | 4)
                 || !offset.is_multiple_of(len)
                 || offset + len > self.bar_end
             {
@@ -347,27 +394,28 @@ impl PciCore {
             let bytes = v.to_le_bytes();
             let w = usize::from(width);
             match off {
-                4 | 5 if off + w <= 6 => {
+                4 | 5 => {
                     let writable = (PCI_COMMAND_IO
                         | PCI_COMMAND_MEMORY
                         | PCI_COMMAND_MASTER
                         | PCI_COMMAND_INTX_DISABLE)
                         .to_le_bytes();
-                    for (i, byte) in bytes.iter().enumerate().take(w) {
+                    for (i, byte) in bytes.iter().enumerate().take(w.min(6 - off)) {
                         let idx = off + i;
                         self.config[idx] = byte & writable[idx - 4];
                     }
                 }
-                16 if width == 4 => {
+                _ if Some(off) == io_bar && width == 4 => {
                     self.probing_bar0 = v & !3 == 0xffff_fffc;
                     if !self.probing_bar0 {
-                        self.config[16..20].copy_from_slice(&((v & 0xff00) | 1).to_le_bytes());
+                        self.config[off..off + 4]
+                            .copy_from_slice(&((v & 0xff00) | 1).to_le_bytes());
                     }
                 }
-                20 if width == 4 => {
+                _ if off == msix_bar && width == 4 => {
                     self.probing_bar1 = v & !0x0f == 0xffff_fff0;
                     if !self.probing_bar1 {
-                        self.config[20..24].copy_from_slice(&(v & 0xffff_f000).to_le_bytes());
+                        self.config[off..off + 4].copy_from_slice(&(v & 0xffff_f000).to_le_bytes());
                     }
                 }
                 60 if width == 1 => {
@@ -394,10 +442,10 @@ impl PciCore {
                 _ => (),
             }
         }
-        if off == 16 && self.probing_bar0 {
+        if Some(off) == io_bar && self.probing_bar0 {
             return PciStep::Done(0xffff_ff01);
         }
-        if off == 20 && self.probing_bar1 {
+        if off == msix_bar && self.probing_bar1 {
             return PciStep::Done(0xffff_f000);
         }
         PciStep::Done(extract(&self.config, off, width))

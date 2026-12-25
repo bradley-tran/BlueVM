@@ -223,6 +223,10 @@ impl Vm {
         vm.storage.as_mut().context("no snapshots")?.active = target.chain;
         vm.expand = target.expand;
         vm.uefi = target.uefi;
+        if let Some(windows) = &mut vm.windows {
+            // The snapshot can be older than the tools.
+            windows.ready = false;
+        }
         vm.suspended = None;
         if let Some(memory) = target.memory {
             vm.set_resources(memory.resources);

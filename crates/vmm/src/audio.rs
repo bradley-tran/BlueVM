@@ -1,7 +1,7 @@
-//! Host Windows WASAPI playback session for virtio-snd.
+//! Host Windows WASAPI playback session for the sound devices.
 //! Only CPU 0 interacts with the channel handle. All COM and WASAPI calls
 //! stay on the dedicated MTA worker thread.
-use crate::sound::{AudioBackend, AudioCmd, AudioDone, SampleFormat, Sound, StreamParams};
+use crate::sound::{AudioBackend, AudioCmd, AudioDone, SampleFormat, StreamParams};
 use anyhow::{Context, Result};
 use async_channel::{Receiver, Sender, bounded};
 use bluevm_core::{AudioMode, Vm};
@@ -59,7 +59,8 @@ impl AudioSession {
         }
     }
 
-    pub(crate) fn device(&self) -> Result<Option<Sound>> {
+    /// The host's side of a new sound device, unless the VM has none.
+    pub(crate) fn output(&self) -> Result<Option<Box<dyn AudioBackend>>> {
         if !self.enabled {
             return Ok(None);
         }
@@ -74,12 +75,12 @@ impl AudioSession {
             .spawn(move || {
                 worker_loop(vm_name, muted, worker_wake, cmd_rx, done_tx);
             })?;
-        Ok(Some(Sound::new(Box::new(WasapiBackend {
+        Ok(Some(Box::new(WasapiBackend {
             cmd_tx: Some(cmd_tx),
             done_rx,
             wake,
             worker: Some(worker),
-        }))))
+        })))
     }
 }
 

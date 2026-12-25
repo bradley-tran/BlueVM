@@ -3,7 +3,10 @@
 use crate::topology::Clocks;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use whp::{Partition, Processor, ProcessorFeatures, RegisterValue, abi::*, capabilities as caps};
+use whp::{
+    Partition, PartitionProperty, Processor, ProcessorFeatures, RegisterValue, abi::*,
+    capabilities as caps,
+};
 
 const APIC_PAGE: usize = 1024;
 
@@ -119,6 +122,41 @@ const OPTIONAL: &[WHV_REGISTER_NAME] = &[
     WHvX64RegisterTscDeadline,
 ];
 
+/// Registers of the Hyper-V features.
+const HYPER_V: &[WHV_REGISTER_NAME] = &[
+    WHvRegisterVpAssistPage,
+    WHvRegisterScontrol,
+    WHvRegisterSiefp,
+    WHvRegisterSimp,
+    WHvRegisterSint0,
+    WHvRegisterSint1,
+    WHvRegisterSint2,
+    WHvRegisterSint3,
+    WHvRegisterSint4,
+    WHvRegisterSint5,
+    WHvRegisterSint6,
+    WHvRegisterSint7,
+    WHvRegisterSint8,
+    WHvRegisterSint9,
+    WHvRegisterSint10,
+    WHvRegisterSint11,
+    WHvRegisterSint12,
+    WHvRegisterSint13,
+    WHvRegisterSint14,
+    WHvRegisterSint15,
+];
+/// The same for the whole partition. The guest's name comes first, because the
+/// hypervisor ignores the hypercall page without it.
+const PARTITION: &[WHV_REGISTER_NAME] = &[WHvRegisterGuestOsId, WHvX64RegisterHypercall];
+/// Pages and timers behind those registers, in the order for restoring them.
+const HYPER_V_STATE: [(WHV_VIRTUAL_PROCESSOR_STATE_TYPE, usize); 3] = [
+    (WHvVirtualProcessorStateTypeSynicMessagePage, 4096),
+    (WHvVirtualProcessorStateTypeSynicEventFlagPage, 4096),
+    (WHvVirtualProcessorStateTypeSynicTimerState, 200),
+];
+
+const TIMERS: usize = 2;
+
 /// A register's WHP name and the low and high halves of its value.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct Reg(u32, u64, u64);
@@ -132,6 +170,109 @@ pub struct Vcpu {
     apic: Vec<u8>,
     system: Vec<Reg>,
     optional: Vec<Reg>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hyper_v: Option<HyperV>,
+}
+
+/// What Windows uses in addition.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct HyperV {
+    registers: Vec<Reg>,
+    state: Vec<Vec<u8>>,
+}
+
+/// Start timers again that may have expired after the vCPU stopped running, and
+/// before the guest's time stopped. Their interrupts are neither in the state
+/// of the timer nor in that of the local APIC. If the one that drives the clock
+/// of Windows is missing, the guest stands still forever. One that comes twice
+/// does no harm, because Windows looks at the time itself.
+fn renew_timers(timers: &mut [u8], time: u64) {
+    const ENABLED: u64 = 1 << 0;
+    const PERIODIC: u64 = 1 << 1;
+    /// Writing the time of expiration has enabled it.
+    const AUTO_ENABLE: u64 = 1 << 3;
+    /// Much more than the vCPUs need to stop, in units of 100 ns.
+    const RECENTLY: u64 = 10_000_000;
+    for timer in timers.as_chunks_mut::<40>().0 {
+        let field = |at: usize| u64::from_le_bytes(timer[at..at + 8].try_into().unwrap());
+        let (config, expiration) = (field(8), field(16));
+        let expired = config & (ENABLED | PERIODIC | AUTO_ENABLE) == AUTO_ENABLE;
+        if expired && expiration <= time && time - expiration < RECENTLY {
+            timer[8..16].copy_from_slice(&(config | ENABLED).to_le_bytes());
+        }
+    }
+}
+
+impl HyperV {
+    /// `time` is that of the partition, and stands still.
+    fn save(vp: &Processor<'_>, time: u64) -> Result<Self> {
+        let state = HYPER_V_STATE.map(|(kind, size)| {
+            let mut data = vec![0; size];
+            let len = vp.get_state(kind, &mut data)?;
+            ensure!(len == size, "unexpected size {len} instead of {size}");
+            Ok(data)
+        });
+        let mut state: Vec<_> = state
+            .into_iter()
+            .collect::<Result<_>>()
+            .context("Hyper-V state")?;
+        renew_timers(&mut state[TIMERS], time);
+        Ok(Self {
+            registers: read(vp, HYPER_V).context("Hyper-V registers")?,
+            state,
+        })
+    }
+
+    fn restore(&self, vp: &Processor<'_>) -> Result<()> {
+        ensure!(
+            self.registers.len() == HYPER_V.len()
+                && self
+                    .state
+                    .iter()
+                    .map(Vec::len)
+                    .eq(HYPER_V_STATE.map(|(_, size)| size)),
+            "incomplete Hyper-V state"
+        );
+        write(vp, HYPER_V, &self.registers).context("Hyper-V registers")?;
+        for ((kind, _), data) in HYPER_V_STATE.iter().zip(&self.state) {
+            vp.set_state(*kind, data).context("Hyper-V state")?;
+        }
+        Ok(())
+    }
+}
+
+/// The Hyper-V features of the partition, and its clock.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Shared {
+    /// Those that the guest knows.
+    pub features: u64,
+    registers: Vec<Reg>,
+    /// In units of 100 ns.
+    time: u64,
+    /// Where the guest reads how to turn the TSC into that time.
+    clock: Vec<Reg>,
+}
+
+impl Shared {
+    pub fn save(partition: &Partition, features: u64) -> Result<Self> {
+        let vp = partition.vp(0);
+        Ok(Self {
+            features,
+            registers: read(&vp, PARTITION).context("Hyper-V registers")?,
+            time: partition.reference_time().context("Hyper-V time")?,
+            clock: read(&vp, &[WHvRegisterReferenceTsc]).context("Hyper-V clock")?,
+        })
+    }
+
+    /// Before the vCPUs, whose timers depend on this.
+    pub fn restore(&self, partition: &Partition) -> Result<()> {
+        let vp = partition.vp(0);
+        write(&vp, PARTITION, &self.registers).context("Hyper-V registers")?;
+        partition
+            .set_property(PartitionProperty::ReferenceTime(self.time))
+            .context("Hyper-V time")?;
+        write(&vp, &[WHvRegisterReferenceTsc], &self.clock).context("Hyper-V clock")
+    }
 }
 
 fn read(vp: &Processor<'_>, names: &[WHV_REGISTER_NAME]) -> Result<Vec<Reg>, whp::WHvError> {
@@ -163,8 +304,11 @@ fn write(vp: &Processor<'_>, allowed: &[WHV_REGISTER_NAME], regs: &[Reg]) -> Res
 }
 
 impl Vcpu {
-    fn save(vp: &Processor<'_>) -> Result<Self> {
+    fn save(vp: &Processor<'_>, shared: Option<&Shared>) -> Result<Self> {
         Ok(Self {
+            hyper_v: shared
+                .map(|shared| HyperV::save(vp, shared.time))
+                .transpose()?,
             core: read(vp, CORE).context("registers")?,
             activity: read(vp, ACTIVITY).context("activity")?,
             xsave: vp.get_xsave().context("extended state")?,
@@ -202,7 +346,10 @@ impl Vcpu {
             write(vp, OPTIONAL, std::slice::from_ref(reg))
                 .with_context(|| format!("register {:#x}", reg.0))?;
         }
-        Ok(())
+        match &self.hyper_v {
+            Some(state) => state.restore(vp),
+            None => Ok(()),
+        }
     }
 }
 
@@ -237,9 +384,10 @@ impl Vcpu {
     }
 }
 
-pub fn save(partition: &Partition, cpus: u32) -> Result<Vec<Vcpu>> {
+/// `shared` was saved before, if the guest has Hyper-V features.
+pub fn save(partition: &Partition, cpus: u32, shared: Option<&Shared>) -> Result<Vec<Vcpu>> {
     (0..cpus)
-        .map(|id| Vcpu::save(&partition.vp(id)).with_context(|| format!("save vCPU {id}")))
+        .map(|id| Vcpu::save(&partition.vp(id), shared).with_context(|| format!("save vCPU {id}")))
         .collect()
 }
 
@@ -322,6 +470,32 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timers_that_just_expired_start_again() {
+        const NOW: u64 = 50_000_000;
+        let renewed = |config: u64, expiration: u64| {
+            let mut timers = [0; 200];
+            timers[48..56].copy_from_slice(&config.to_le_bytes());
+            timers[56..64].copy_from_slice(&expiration.to_le_bytes());
+            let before = timers;
+            renew_timers(&mut timers, NOW);
+            timers[48] = before[48];
+            assert_eq!(timers, before);
+            renew_timers(&mut timers, NOW);
+            timers != before
+        };
+        assert!(renewed(0x30008, NOW));
+        assert!(renewed(0x30008, NOW - 24_000));
+        // It expired long ago, or still runs.
+        assert!(!renewed(0x30008, NOW - 20_000_000));
+        assert!(!renewed(0x30009, NOW + 1));
+        assert!(!renewed(0x30009, NOW - 1));
+        // Windows stopped it, or it repeats, or was never used.
+        assert!(!renewed(0x30000, NOW - 1));
+        assert!(!renewed(0x3000a, NOW - 1));
+        assert!(!renewed(0, 0));
+    }
 
     #[test]
     fn host_changes() {

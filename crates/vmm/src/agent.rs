@@ -50,6 +50,9 @@ pub struct Agent {
     reply: Vec<u8>,
     /// News about `Command::Trim`.
     report: Option<Reclaim>,
+    /// It answered at least once. An open port alone does not mean that an
+    /// agent runs, because UEFI firmware also opens it.
+    pub answered: bool,
 }
 
 impl Agent {
@@ -75,6 +78,7 @@ impl Agent {
         let trimming = self.queue.contains(&Command::Trim);
         *self = Self {
             report: self.report.take(),
+            answered: self.answered,
             ..Default::default()
         };
         if trimming {
@@ -176,6 +180,7 @@ impl Agent {
         match self.step {
             // Anything else answers an earlier command.
             Step::Syncing(_) if reply["return"] == self.sync => {
+                self.answered = true;
                 self.step = Step::Running(Instant::now());
                 let command = match command {
                     Command::SetTime => {
