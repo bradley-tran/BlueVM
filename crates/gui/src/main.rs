@@ -4,9 +4,9 @@ mod tests;
 mod view;
 use anyhow::{Context, Result};
 use bluevm_core::{
-    AudioMode, Candidate, ClipboardMode, DEFAULT_CPUS, DisplayMode, Edit, Forward,
-    GUEST_SHARE_ROOT, INSTALLERS, InstallerId, Library, MAX_SHARES, Network, NetworkMode, Protocol,
-    Resolution, Resources, ShareAccess, SharedFolder, Uuid, Vm,
+    AudioMode, Candidate, ClipboardMode, DEFAULT_CPUS, Detected, DisplayMode, Edit, Firmware,
+    Forward, GUEST_SHARE_ROOT, INSTALLERS, InstallerId, Library, MAX_SHARES, Network, NetworkMode,
+    Protocol, Resolution, Resources, ShareAccess, SharedFolder, Uuid, Vm,
     control::{self, Action, Applied, State},
     suggest_share_name, validate_shares,
 };
@@ -126,8 +126,10 @@ struct Form {
     name: String,
     iso: String,
     /// The image behind `iso`, or why it cannot be used.
-    image: Option<Result<Candidate, String>>,
+    image: Option<Result<Detected, String>>,
     allow_unverified: bool,
+    firmware: Firmware,
+    firmware_edited: bool,
     ram_edited: bool,
     cpus: u32,
     ram: String,
@@ -143,18 +145,20 @@ struct Form {
     shares: Vec<ShareDraft>,
 }
 impl Form {
+    fn detected(&self) -> Option<&Detected> {
+        self.image.as_ref()?.as_ref().ok()
+    }
     fn installer(&self) -> Option<InstallerId> {
-        match self.image {
-            Some(Ok(Candidate::Catalog(id))) => Some(id),
-            Some(Ok(Candidate::Custom(_))) => Some(InstallerId::Other),
-            _ => None,
-        }
+        Some(match self.detected()?.image {
+            Candidate::Catalog(id) => id,
+            Candidate::Custom(_) => InstallerId::Other,
+        })
     }
     fn guest_name(&self) -> &str {
-        match &self.image {
-            Some(Ok(Candidate::Catalog(id))) => id.image().map_or("Linux", |i| i.name),
-            Some(Ok(Candidate::Custom(label))) => label,
-            _ => "Linux",
+        match self.detected().map(|detected| &detected.image) {
+            Some(Candidate::Catalog(id)) => id.image().map_or("Linux", |i| i.name),
+            Some(Candidate::Custom(label)) => label,
+            None => "Linux",
         }
     }
     fn resources(&self) -> Result<Resources> {
@@ -215,6 +219,8 @@ impl Default for Form {
             iso: String::new(),
             image: None,
             allow_unverified: false,
+            firmware: Firmware::default(),
+            firmware_edited: false,
             ram_edited: false,
             cpus: DEFAULT_CPUS,
             ram: InstallerId::default().default_memory_mib().to_string(),
@@ -274,8 +280,9 @@ enum Msg {
     SnapshotName(String),
     KeepCurrent(bool),
     Iso(String),
-    Detected(String, Option<Result<Candidate, String>>),
+    Detected(String, Option<Result<Detected, String>>),
     AllowUnverified(bool),
+    Firmware(Firmware),
     Download(&'static str),
     Cpus(u32),
     Display(DisplayMode),
@@ -672,11 +679,17 @@ impl App {
                             i.vm.name.clone()
                         },
                         iso: i.vm.iso.display().to_string(),
-                        image: Some(Ok(match &i.vm.custom_iso {
-                            Some(custom) => Candidate::Custom(custom.label.clone()),
-                            None => Candidate::Catalog(i.vm.installer_id),
+                        image: Some(Ok(Detected {
+                            image: match &i.vm.custom_iso {
+                                Some(custom) => Candidate::Custom(custom.label.clone()),
+                                None => Candidate::Catalog(i.vm.installer_id),
+                            },
+                            direct: true,
+                            uefi: true,
                         })),
                         allow_unverified: i.vm.custom_iso.is_some(),
+                        firmware: i.vm.firmware(),
+                        firmware_edited: true,
                         ram_edited: true,
                         cpus: i.vm.cpus,
                         ram: i.vm.memory_mib.to_string(),
@@ -743,6 +756,9 @@ impl App {
                 if self.page == Page::Create {
                     self.form.image = None;
                     self.form.allow_unverified = false;
+                    if !self.form.firmware_edited {
+                        self.form.firmware = Firmware::default();
+                    }
                     if !self.form.ram_edited {
                         self.form.ram = InstallerId::default().default_memory_mib().to_string();
                     }
@@ -765,6 +781,11 @@ impl App {
             }
             Msg::Detected(path, image) if self.page == Page::Create && self.form.iso == path => {
                 self.form.image = image;
+                if !self.form.firmware_edited
+                    && let Some(detected) = self.form.detected()
+                {
+                    self.form.firmware = detected.firmware();
+                }
                 if !self.form.ram_edited
                     && let Some(id) = self.form.installer()
                 {
@@ -772,6 +793,10 @@ impl App {
                 }
             }
             Msg::AllowUnverified(v) => self.form.allow_unverified = v,
+            Msg::Firmware(v) => {
+                self.form.firmware_edited = true;
+                self.form.firmware = v;
+            }
             Msg::Cpus(v) => self.form.cpus = v,
             Msg::Display(d) => self.form.display = d,
             Msg::Resolution(r) => self.form.resolution = r,
@@ -928,6 +953,7 @@ impl App {
                                         form.name,
                                         form.iso.into(),
                                         form.allow_unverified,
+                                        form.firmware,
                                         Resources {
                                             memory_mib: form
                                                 .ram_edited

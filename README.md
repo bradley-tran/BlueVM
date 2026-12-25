@@ -37,7 +37,9 @@ BlueVM can start other x86-64 Linux ISOs, but it cannot verify them. Choose the 
 
 BlueVM records the SHA-256 of the file when you create the VM and shows it in the manager and in `info`. **Compare it with the publisher's checksum before you install.** BlueVM checks the file against the recorded hash before each live boot, so a changed file is refused. A damaged copy of a verified installer is refused too, even with `--allow-unverified`.
 
-There is no firmware or boot menu. BlueVM starts the first entry in the ISO's own menu that has a kernel and an initrd. For MX Linux, it takes the entry with systemd. After installation, it starts the entry that the installed system would boot by default. If you change `GRUB_DEFAULT`, use `saved` or the ID or title of an entry, because BlueVM ignores positions such as `1>2`. The default partitions of most installers work, because BlueVM reads:
+By default, BlueVM starts Linux directly, without firmware or a boot menu. If it cannot, or if you want a boot menu, use [UEFI firmware](#uefi-firmware) instead.
+
+With direct start, BlueVM starts the first entry in the ISO's own menu that has a kernel and an initrd. For MX Linux, it takes the entry with systemd. After installation, it starts the entry that the installed system would boot by default. If you change `GRUB_DEFAULT`, use `saved` or the ID or title of an entry, because BlueVM ignores positions such as `1>2`. The default partitions of most installers work, because BlueVM reads:
 
 - **File systems:** ext4, XFS, Btrfs with its subvolumes and snapshots, and FAT for a separate `/boot`. They can be on LVM volumes.
 - **Boot menus:** GRUB, Limine, Syslinux and Boot Loader Specification entries.
@@ -56,6 +58,35 @@ If BlueVM cannot start the installed system, it starts the installer again and e
 | Debian 13.8 network installer | Tested with the default installation. |
 | Other distributions | Not tested. Without systemd, [mount shared folders](#shared-folders) yourself. |
 | Windows, BSD | Not supported. |
+
+## UEFI firmware
+
+A new VM can also start like a PC. Its UEFI firmware then runs the boot loader of the ISO or the disk, which shows its own menu. Choose **UEFI** under **Firmware** in **New VM**, or use the CLI:
+
+```powershell
+.\bluevm.exe create Arch --iso .\archlinux-2026.12.01-x86_64.iso --allow-unverified --firmware uefi
+```
+
+| | Direct start (default) | UEFI |
+| --- | --- | --- |
+| **Boot menu** | None. BlueVM picks the entry. | The guest's own, for example to choose an older kernel. |
+| **What can start** | The [layouts that BlueVM reads](#use-another-linux-iso) | Every x86-64 Linux with a boot loader for UEFI, also systemd-boot and unified kernel images |
+| **Start** | Nothing waits | The firmware waits 2 seconds, and most boot menus about 5 more |
+
+If an ISO has no menu entry that BlueVM can start directly, **New VM** selects UEFI and says why. The CLI refuses and names the option. **You cannot change the firmware of a VM later.** Clones and snapshots keep it.
+
+- **Firmware menu:** press **Esc** once while the BlueVM console shows the TianoCore logo, for about two seconds after the start. The console passes keys to the firmware and the boot menu without a click if it is the active window. Choose another boot loader there, or **EFI Firmware Setup** to change the order, as on a PC. BlueVM keeps these settings beside the disk. Snapshots and clones have their own copy.
+- **Installation:** until the disk has a boot loader, the firmware starts the ISO. From then on, the VM has no ISO. If an installation breaks off after it has written its boot loader, create a new VM. If Ubuntu stops at its logo when it restarts after the installation, press **Enter**.
+- **MX Linux** looks for its files only on USB and CD drives. Use direct start for its ISO. Or select an entry in its menu, press **e**, add `from=all` to the end of the line that starts with `linux`, and press **F10**.
+- **Shared folders** mount by themselves if the guest has systemd 254 or newer. In older guests, add the line from [Shared folders](#shared-folders) to `/etc/fstab`.
+- **Larger disk:** BlueVM extends the root partition only if it can read the guest's boot menu, and the guest extends the file system only with systemd 256 or newer. Otherwise the manager says what to run in the guest.
+- **`serial.log`** contains the messages of the firmware and boot loader, but usually none of the kernel. To see them, start the guest's kernel with `console=ttyS0`.
+- **The guest sees KVM.** `systemd-detect-virt` prints `kvm`, because the firmware and Linux only trust the clocks of hypervisors that they know. None of KVM's features are available.
+- **Not available:** Secure Boot, a TPM, network boot, legacy BIOS and systems other than Linux. Do not use disk encryption, because saved memory would contain the key. The [faster Ubuntu installation](#ubuntu-installation-speed) needs direct start.
+
+**v0.20 and older stop listing the whole library once it contains a VM with UEFI firmware.** Existing VMs do not change.
+
+BlueVM contains the firmware OVMF from the [TianoCore EDK II](https://github.com/tianocore/edk2) project, built from unmodified sources by [build-firmware.sh](scripts/build-firmware.sh). Its [license](crates/vmm/firmware/LICENSE.txt) is BSD-2-Clause-Patent.
 
 ## CLI
 
@@ -108,7 +139,7 @@ Suspend saves the memory of a running VM to disk and stops it. Resume continues 
 - **Clock:** BlueVM sets the guest's clock after a resume if the guest runs the QEMU guest agent. Fedora Workstation includes it. On Debian and Ubuntu, run `sudo apt install qemu-guest-agent` once. Without the agent, the clock is behind until the guest synchronizes it.
 - **Same PC:** a saved state only resumes on the same processor, with the disk exactly as it was. BlueVM refuses anything else and keeps the saved state.
 
-**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it. v0.16 and newer refuse a state from v0.15 and keep it, so you can still resume it with v0.15. v0.20 resumes VMs that were suspended with v0.16 or newer. Do not resume a VM with an older version than the one that suspended it.
+**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it. v0.16 and newer refuse a state from v0.15 and keep it, so you can still resume it with v0.15. v0.21 resumes VMs that were suspended with v0.16 or newer. Do not resume a VM with an older version than the one that suspended it.
 
 ## Clone a VM
 
@@ -235,7 +266,7 @@ At eight active layers, choose **Consolidate** or run `bluevm snapshot compact D
 
 **Snapshots with memory** also have a file `memory-*.state`, which takes up to the size of the VM's RAM. It holds the guest's memory **without encryption**, which can include passwords and keys, and stays until you delete the snapshot.
 
-**Back up the entire stopped VM directory** reported by `info`. Keep `vm.json`, `disk.raw` and every `layer-*.vhdx` and `memory-*.state` file together. A suspended VM can also have a `saved.state`, and a VM that was restored a `resumed.txt`. The layers depend on their parents and BlueVM metadata. Never mount, rename or edit them separately. A local snapshot cannot protect against loss of the host drive.
+**Back up the entire stopped VM directory** reported by `info`. Keep `vm.json`, `disk.raw` and every `layer-*.vhdx`, `memory-*.state` and `vars-*.fd` file together. A suspended VM can also have a `saved.state`, and a VM that was restored a `resumed.txt`. The layers depend on their parents and BlueVM metadata. Never mount, rename or edit them separately. A local snapshot cannot protect against loss of the host drive.
 
 If an operation is interrupted, reopen the library and check `snapshot list`. BlueVM uses the last published configuration. If a layer is missing or invalid, preserve the directory and recover a matching complete backup. BlueVM refuses to boot an incomplete active chain. An interrupted operation can leave an extra file. BlueVM refuses VM deletion if it finds unexpected files.
 
@@ -271,7 +302,7 @@ In **Software framebuffer** mode, guest resolution is fixed at boot and the cons
 ```
 
 - Select **Fullscreen** or press **Right Ctrl + F** to toggle fullscreen. Hold the pointer at the top edge briefly to reveal the toolbar.
-- In **Seamless** mode the pointer moves freely between Windows and Linux. Clicks, dragging, and vertical scrolling work inside the displayed desktop. A click also focuses the guest keyboard. Press **Right Ctrl** to release the keyboard. Changing windows releases held keys and buttons.
+- In **Seamless** mode the pointer moves freely between Windows and Linux. Clicks, dragging, and vertical scrolling work inside the displayed desktop. A click also focuses the guest keyboard, which only the boot menus of a VM with [UEFI firmware](#uefi-firmware) get without one. Press **Right Ctrl** to release the keyboard. Changing windows releases held keys and buttons.
 - The mouse mode button switches between automatic and captured input. Automatic mode uses **Auto · PS/2** until the guest activates the virtio tablet. For relative mouse movement, select **Captured**, click the guest, and press **Right Ctrl** when finished. Scrolling requires seamless mode. All three verified images include the tablet driver.
 - With **Virtio GPU**, every guest except Debian shows its first frame when the kernel loads the GPU driver. This keeps the desktop on a single display so the dock and top bar stay visible.
 - Once **Virtio GPU** is active, frames are presented only on guest flushes (up to 60 fps visible, once per second when closed) and cursor movement updates an independent overlay. The console draws only when something has changed. The guest's desktop is still rendered by its CPUs, so large animations can stay below 60 fps, especially in GNOME. A monitor whose refresh rate is not a multiple of 60 Hz, such as 144 Hz, shows some frames slightly longer than others. During early Debian boot or in **Software framebuffer** mode, the display samples the linear framebuffer at 30 fps visible and once per second when closed. Click the running VM's preview in the manager to reconnect.
@@ -297,7 +328,7 @@ For GNOME, BlueVM rounds the size of the guest in a window so that the scale of 
 
 Plasma only takes a new scale from a monitor that was just connected. When the scale changes, BlueVM disconnects the guest's monitor and connects it again, and the picture stops for a moment. The panel and wallpaper can take a few seconds to return. This works for VMs installed from a KDE edition, such as Fedora KDE or Kubuntu. Plasma on another installation image follows at the next login.
 
-Xfce cannot detect a monitor's DPI. BlueVM passes the setting on the kernel command line, and systemd writes it to `/run` in the guest. This needs Xfce 4.20 and systemd 252 or later. In guests with an older Xfce, set the DPI yourself. The login screen is not scaled, and a resumed VM keeps its scaling.
+Xfce cannot detect a monitor's DPI. BlueVM passes the setting on the kernel command line, or in the SMBIOS tables with UEFI firmware, and systemd writes it to `/run` in the guest. This needs Xfce 4.20 and systemd 252 or later. In guests with an older Xfce, set the DPI yourself. The login screen is not scaled, and a resumed VM keeps its scaling.
 
 ## Audio
 
@@ -354,7 +385,7 @@ In **New VM** or **Settings**, open **Shared folders**, choose **Add shared fold
 .\bluevm.exe share remove Debian docs
 ```
 
-- BlueVM passes `systemd.mount-extra=bluevm:/mnt/shared:virtiofs:defaults,nofail` to every guest, so the share root mounts automatically at `/mnt/shared` without editing `/etc/fstab`. Each folder appears at `/mnt/shared/<name>`. Without shared folders, `/mnt/shared` is empty.
+- BlueVM passes `systemd.mount-extra=bluevm:/mnt/shared:virtiofs:defaults,nofail` to every guest, so the share root mounts automatically at `/mnt/shared` without editing `/etc/fstab`. With [UEFI firmware](#uefi-firmware), it passes the same as the systemd credential `fstab.extra`. Each folder appears at `/mnt/shared/<name>`. Without shared folders, `/mnt/shared` is empty.
 - **In a running guest, changes take effect at once.** An open file manager may only show them after a refresh. If you remove a folder or choose another Windows path for it, programs with open files there get the error `Stale file handle`. If you make a folder read-only, programs can no longer write to files that they had open. Close files in the guest first, so that nothing unsaved is lost.
 - A VM that was suspended with v0.17 or older while it had no shared folders gets its first one after the guest restarts.
 - **A guest without systemd**, for example Void or Alpine, does not mount the folders by itself. Neither does the live session of MX Linux. Run `sudo mkdir -p /mnt/shared && sudo mount -t virtiofs bluevm /mnt/shared`. To repeat that at every start, add the line `bluevm /mnt/shared virtiofs defaults,nofail 0 0` to `/etc/fstab`.
@@ -403,8 +434,8 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 
 ## Limits and troubleshooting
 
-- BlueVM directly boots Linux with a `virtio-gpu` 2D display (or optional fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices.
-- Disk encryption, guests other than Linux, firmware boot, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), microphone/audio capture, per-endpoint host audio selection, rich-text/HTML or file drag-and-drop clipboard transfers and USB are outside v0.20.
+- BlueVM boots Linux, directly or with [UEFI firmware](#uefi-firmware), with a `virtio-gpu` 2D display (or optional fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices.
+- Disk encryption, guests other than Linux, Secure Boot, a TPM, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), microphone/audio capture, per-endpoint host audio selection, rich-text/HTML or file drag-and-drop clipboard transfers and USB are outside v0.21.
 - All 1–8 vCPU guests require WHP Local APIC (`xAPIC`) emulation. BlueVM provides a 24-pin Intel `82093AA` I/O APIC (`0xfec0_0000`), ACPI `DSDT` `_PRT` INTx routing (GSIs 16–23), and per-device MSI-X vectors across all vCPUs. All Virtio devices use the modern Virtio 1.0 PCI transport, including multi-queue `virtio-blk` (`1af4:1042`, one queue and vector per vCPU on `/dev/vda`), `virtio-net` (`1af4:1041`, split RX/TX vectors), and `virtio-rng` (`1af4:1044`, host entropy via Windows `BCryptGenRandom`). CPU hotplug and affinity controls are unavailable.
 - Networking supports IPv4 NAT and local TCP and UDP forwards. IPv6 forwarding, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.

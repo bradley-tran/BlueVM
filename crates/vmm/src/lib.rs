@@ -6,7 +6,10 @@ mod boot;
 mod clipboard;
 mod cpu;
 mod devices;
+mod firmware;
+mod flash;
 mod fs;
+mod fwcfg;
 mod gpu;
 mod ioapic;
 mod machine;
@@ -14,6 +17,7 @@ mod mmio;
 mod net;
 mod partition;
 mod pci;
+mod q35;
 mod rng;
 mod serial;
 mod share;
@@ -21,17 +25,21 @@ mod share_fs;
 mod sound;
 mod state;
 mod suspend;
+mod tables;
 mod tablet;
 mod topology;
 mod udp;
 mod vcpu;
 mod vdagent;
+mod video;
 mod virtio;
 mod volume;
 pub use agent::Reclaim;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 pub use audio::AudioSession;
-use bluevm_core::{Desktop, Disk, DisplayMode, ERROR, Edit, InventoryError, LOG, Lease, Vm};
+use bluevm_core::{
+    Desktop, Disk, DisplayMode, ERROR, Edit, Firmware, InventoryError, LOG, Lease, Vm,
+};
 pub use clipboard::ClipboardSession;
 use devices::Board;
 use fs::Fs;
@@ -240,23 +248,35 @@ impl Sessions<'_> {
             .open(lease.dir.join(LOG))?;
         Ok(Board::new(pci, serial, sink))
     }
+
+    /// Give the board of a VM with UEFI firmware the rest of its devices.
+    fn use_firmware(
+        &self,
+        vm: &Vm,
+        board: &mut Board,
+        machine: &Machine,
+        firmware: firmware::Firmware,
+    ) {
+        let video =
+            (vm.display == DisplayMode::Framebuffer).then(|| video::Video::new(vm.resolution));
+        board.use_firmware(firmware, video, &machine.ram);
+    }
 }
 
 fn boot(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, Origin)> {
+    if lease.vm.firmware() == Firmware::Uefi {
+        return boot_uefi(lease, sessions);
+    }
     let disk = Arc::new(lease.disk()?);
     if lease.vm.expand {
         partition::restore(&disk)?;
     }
     let (boot, iso) = match boot::installed(&disk, lease.vm.installer_id)? {
         boot::Installed::System(mut b) => {
-            // The note from an earlier attempt no longer applies.
-            let _ = std::fs::remove_file(lease.dir.join(ERROR));
-            if !lease.vm.installed {
-                lease.vm.installed = true;
-                lease.save()?;
-            }
-            if lease.vm.expand {
-                expand(lease, &disk, &mut b.args)?;
+            set_installed(lease)?;
+            if lease.vm.expand && expand(lease, &disk, Ok(&b.args))? {
+                b.args
+                    .push_str(" systemd.wants=systemd-growfs-root.service");
             }
             (b, None)
         }
@@ -296,24 +316,90 @@ fn boot(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, Origi
     Ok((machine, board, origin))
 }
 
-/// Let the guest's root use the whole disk after the disk has grown. Kernel
-/// arguments ask the guest to extend its file system, which it has in use.
-fn expand(lease: &mut Lease, disk: &Disk, args: &mut String) -> Result<()> {
+/// The installation is complete, and notes about earlier attempts are obsolete.
+fn set_installed(lease: &mut Lease) -> Result<()> {
+    let _ = std::fs::remove_file(lease.dir.join(ERROR));
+    if !lease.vm.installed {
+        lease.vm.installed = true;
+        lease.save()?;
+    }
+    Ok(())
+}
+
+/// The firmware starts the system on the disk. Without one it starts the ISO,
+/// which is only attached until then.
+fn boot_uefi(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, Origin)> {
+    let vars = lease.vars().context("the VM has no UEFI variables")?;
+    let disk = Arc::new(lease.disk()?);
+    if lease.vm.expand {
+        partition::restore(&disk)?;
+    }
+    if !lease.vm.installed {
+        // An unfinished installation can leave anything behind.
+        match boot::has_efi_loader(&disk) {
+            Ok(true) => set_installed(lease)?,
+            Ok(false) => (),
+            Err(error) => tracing::warn!("starting the installer: {error:#}"),
+        }
+    }
+    let installed = lease.vm.installed;
+    let mut grow = false;
+    if installed {
+        let _ = std::fs::remove_file(lease.dir.join(ERROR));
+        if lease.vm.expand {
+            let args = match boot::installed(&disk, lease.vm.installer_id) {
+                Ok(boot::Installed::System(boot)) => Ok(boot.args),
+                Ok(boot::Installed::Missing(_)) | Err(_) => Err(anyhow!(
+                    "it cannot read the boot menu that names this partition"
+                )),
+            };
+            grow = expand(lease, &disk, args.as_deref().map_err(|e| anyhow!("{e:#}")))?;
+        }
+    }
+    let disk = Arc::into_inner(disk).context("boot reader still holds the disk")?;
+    let iso = (!installed)
+        .then(|| lease.vm.open_iso(&lease.vm.iso))
+        .transpose()?;
+    if firmware::prepare(&vars)? && installed {
+        let note = "The file with the UEFI variables of this VM was missing or damaged, so BlueVM created a new one. If the guest does not start, press Esc when the VM starts and choose its boot loader under EFI Firmware Setup, Boot Maintenance Manager, Boot From File.";
+        tracing::warn!("{note}");
+        let _ = std::fs::write(lease.dir.join(ERROR), note);
+    }
+    let origin = Origin {
+        host: vcpu::Host::current()?,
+        iso: iso.is_some(),
+    };
+    let vm = &lease.vm;
+    let clocks = Some(origin.host.clocks());
+    let machine = Machine::with_features(vm.memory_mib, vm.cpus, vm.resolution, None, clocks)?;
+    let shares = sessions.shares.device(Sessions::wake(&machine))?;
+    let mut board = sessions.board(lease, &machine, disk, iso, Some(shares))?;
+    let strings = firmware::credentials(sessions.dpi(vm), grow);
+    #[cfg(test)]
+    let strings = [strings, tests::STRINGS.with_borrow(Clone::clone)].concat();
+    let firmware = firmware::Firmware::start(&machine, &vars, &strings)?;
+    sessions.use_firmware(vm, &mut board, &machine, firmware);
+    machine.remap(board.mappings().unwrap_or_default())?;
+    Ok((machine, board, origin))
+}
+
+/// Let the guest's root use the whole disk after the disk has grown. Returns
+/// whether the guest has to extend its file system, which it has in use.
+fn expand(lease: &mut Lease, disk: &Disk, args: Result<&str>) -> Result<bool> {
     use partition::Plan;
     let size = format!("The virtual disk now has {} GiB", lease.vm.disk_gib);
-    let plan = partition::plan(disk, args);
+    let plan = args.and_then(|args| partition::plan(disk, args));
     if matches!(plan, Ok(Plan::Done) | Err(_)) {
         lease.vm.expand = false;
         lease.save()?;
     }
-    if matches!(plan, Ok(Plan::Change(_) | Plan::Guest)) {
-        args.push_str(" systemd.wants=systemd-growfs-root.service");
-    }
+    let grow = matches!(plan, Ok(Plan::Change(_) | Plan::Guest));
     let note = match plan {
-        Ok(Plan::Done) => return Ok(()),
+        Ok(Plan::Done) => return Ok(grow),
         Ok(Plan::Change(steps)) => {
             tracing::info!("extending the root partition");
-            return steps.iter().try_for_each(|step| step.apply(disk));
+            steps.iter().try_for_each(|step| step.apply(disk))?;
+            return Ok(grow);
         }
         Ok(Plan::Guest) => format!(
             "{size} and its root partition was extended, but the guest did not extend its file system. BlueVM has asked it again. If df -h / still shows the old size, run this in the guest: sudo /usr/lib/systemd/systemd-growfs /"
@@ -327,7 +413,7 @@ fn expand(lease: &mut Lease, disk: &Disk, args: &mut String) -> Result<()> {
     };
     tracing::warn!("{note}");
     let _ = std::fs::write(lease.dir.join(ERROR), note);
-    Ok(())
+    Ok(grow)
 }
 
 fn resume(
@@ -341,14 +427,19 @@ fn resume(
         .then(|| lease.vm.open_iso(&lease.vm.iso))
         .transpose()?;
     let host = reader.state().host();
+    let vars = lease.vars();
     let mut machine = Machine::with_features(
         lease.vm.memory_mib,
         lease.vm.cpus,
         lease.vm.resolution,
         host.pinned(&vcpu::Host::current()?),
+        vars.is_some().then(|| host.clocks()),
     )?;
     machine.partition.suspend_time()?;
     let (saved, blobs) = reader.load(machine.image())?;
+    let firmware = vars
+        .map(|vars| firmware::Firmware::resume(&machine.ram, &vars))
+        .transpose()?;
     // Opening a disk can already change its file, so this comes last.
     let disk = lease.disk()?;
     let result = (|| {
@@ -360,6 +451,9 @@ fn resume(
             None
         };
         let mut board = sessions.board(lease, &machine, disk, iso, shares)?;
+        if let Some(firmware) = firmware {
+            sessions.use_firmware(&lease.vm, &mut board, &machine, firmware);
+        }
         let origin = suspend::restore(&machine, &mut board, lease, saved, blobs)?;
         Ok((board, origin))
     })();
@@ -489,7 +583,7 @@ pub fn run(
         None => boot(&mut guard, &sessions)?,
     };
     let vm = &guard.vm;
-    tracing::info!(id=%vm.id,resumed,installed=vm.installed,cpus=machine.cpus,display=?vm.display,shares=vm.shares.len(),clipboard=?vm.clipboard,"starting VM");
+    tracing::info!(id=%vm.id,resumed,installed=vm.installed,firmware=%vm.firmware(),cpus=machine.cpus,display=?vm.display,shares=vm.shares.len(),clipboard=?vm.clipboard,"starting VM");
     drop(guard);
     // Let the console open with the picture and size that the guest left.
     if resumed && let Some(gpu) = board.pci.gpu.as_mut().filter(|g| g.activated()) {
@@ -588,7 +682,7 @@ pub fn run(
     display.gpu_ready.store(false, Ordering::Release);
     display.clipboard_ready.store(false, Ordering::Release);
     display.cancel_requests();
-    board.pci.close().context("close system disk")?;
+    board.close(&machine.ram)?;
     Ok(result)
 }
 

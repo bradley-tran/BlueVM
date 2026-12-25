@@ -487,3 +487,44 @@ fn systems_start_from_logical_partitions() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn firmware_needs_a_loader_on_the_disk() -> Result<()> {
+    use crate::boot::has_efi_loader;
+    // Used blocks of a FAT volume with these files.
+    let fat = |files: &[&str]| -> Result<Blocks> {
+        let mut image = io::Cursor::new(vec![0; 64 << 20]);
+        fatfs::format_volume(&mut image, fatfs::FormatVolumeOptions::new())?;
+        let fs = fatfs::FileSystem::new(&mut image, fatfs::FsOptions::new())?;
+        for file in files {
+            let (dir, name) = file.rsplit_once('/').unwrap();
+            let mut at = fs.root_dir();
+            for part in dir.split('/') {
+                at = at.create_dir(part)?;
+            }
+            at.create_file(name)?.write_all(b"MZ")?;
+        }
+        drop(fs);
+        let blocks = image.get_ref().chunks(1 << 16).enumerate();
+        Ok(blocks
+            .filter(|(_, block)| block.iter().any(|&byte| byte != 0))
+            .map(|(i, block)| ((i as u64) << 16, block.to_vec()))
+            .collect())
+    };
+    let found = |files: &[&str]| has_efi_loader(&disk(&[(0xef, &fat(files)?)])?.disk);
+    assert!(!found(&[])?);
+    assert!(!found(&["EFI/debian/grub.cfg", "boot/shimx64.efi"])?);
+    assert!(found(&["EFI/debian/grub.cfg", "EFI/debian/shimx64.efi"])?);
+    assert!(found(&["efi/Boot/BOOTX64.EFI"])?);
+    assert!(found(&["EFI/Linux/arch-linux.efi"])?);
+    // Other volumes do not count, and an unreadable one is not in the way.
+    let mut damaged = fat(&["EFI/debian/shimx64.efi"])?;
+    damaged.truncate(1);
+    damaged[0].1[512..].fill(0xe5);
+    let loader = fat(&["EFI/BOOT/BOOTX64.EFI"])?;
+    let fixture = disk(&[(0xef, &damaged), (0x83, &unpack(XFS)?), (0xef, &loader)])?;
+    assert!(has_efi_loader(&fixture.disk)?);
+    let fixture = disk(&[(0xef, &damaged), (0x83, &unpack(XFS)?)])?;
+    assert!(!has_efi_loader(&fixture.disk)?);
+    Ok(())
+}

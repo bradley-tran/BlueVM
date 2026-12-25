@@ -3,14 +3,16 @@
 use super::{
     block::{Block, FlushPolicy, SavedBlock},
     fs::{Fs, SavedFs},
-    gpu::{Gpu, SavedGpu},
+    gpu::{self, Gpu, SavedGpu},
     ioapic::{InterruptSink, IoApic},
     machine::Ram,
     net::{Net, SavedNet},
+    q35::{LPC_SLOT, Q35},
     rng::{Rng, SavedRng},
     serial::{SavedSerial, Serial},
     sound::{SavedSound, Sound},
     tablet::{SavedTablet, Tablet},
+    video::Video,
 };
 use anyhow::{Context, Result, bail, ensure};
 use bluevm_core::Disk;
@@ -22,10 +24,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+const SUBSYSTEM_ID: usize = 0x2e;
 const DRAIN_LIMIT: Duration = Duration::from_secs(30);
 
 pub struct Pci {
     address: u32,
+    /// The chipset of VMs with UEFI firmware.
+    q35: Option<Q35>,
+    /// The display of such VMs if they have no virtio display.
+    pub video: Option<Video>,
     disk: Block,
     iso: Option<Block>,
     net: Option<Net>,
@@ -40,6 +47,10 @@ pub struct Pci {
 #[derive(Serialize, Deserialize)]
 pub struct SavedPci {
     address: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    q35: Option<Q35>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    video: Option<Video>,
     disk: SavedBlock,
     iso: Option<SavedBlock>,
     net: Option<SavedNet>,
@@ -52,7 +63,7 @@ pub struct SavedPci {
 }
 
 /// Restore an optional device, which must exist on both sides or on neither.
-fn restore<D, S>(
+pub fn restore<D, S>(
     device: &mut Option<D>,
     saved: Option<S>,
     restore: impl FnOnce(&mut D, S) -> Result<()>,
@@ -86,6 +97,8 @@ impl Pci {
             .transpose()?;
         Ok(Self {
             address: 0,
+            q35: None,
+            video: None,
             disk,
             iso,
             net,
@@ -96,6 +109,18 @@ impl Pci {
             serial,
             rng: Rng::new(),
         })
+    }
+
+    /// Become the bus of a Q35 machine. Its firmware finds the devices without
+    /// addresses, as after a reset, and assigns them.
+    pub fn use_q35(&mut self, video: Option<Video>, ram: &Ram, sink: &dyn InterruptSink) {
+        self.q35 = Some(Q35::new());
+        self.video = video;
+        for slot in 1..LPC_SLOT {
+            for (offset, width) in [(4, 2), (16, 4), (20, 4)] {
+                self.config(ram, slot << 3, offset, width, Some(0), sink);
+            }
+        }
     }
 
     /// The ISO is attached only while the disk has no system BlueVM can boot.
@@ -147,6 +172,8 @@ impl Pci {
     pub fn save(&mut self) -> Result<SavedPci> {
         Ok(SavedPci {
             address: self.address,
+            q35: self.q35.clone(),
+            video: self.video.clone(),
             disk: self.disk.save(),
             iso: self.iso.as_ref().map(Block::save),
             net: self.net.as_ref().map(Net::save),
@@ -165,6 +192,14 @@ impl Pci {
 
     pub fn restore(&mut self, saved: SavedPci, blobs: Vec<Vec<u8>>, ram: &Ram) -> Result<()> {
         self.address = saved.address;
+        restore(&mut self.q35, saved.q35, |q35, s| {
+            *q35 = s;
+            Ok(())
+        })?;
+        restore(&mut self.video, saved.video, |video, s| {
+            *video = s;
+            Ok(())
+        })?;
         self.disk.restore(saved.disk, ram)?;
         restore(&mut self.iso, saved.iso, |d, s| d.restore(s, ram))?;
         restore(&mut self.net, saved.net, |d, s| d.restore(s, ram))?;
@@ -226,12 +261,31 @@ impl Pci {
 
     pub fn mmio(
         &mut self,
+        ram: &Ram,
         gpa: u64,
         data: &mut [u8],
         write: bool,
         sink: &dyn InterruptSink,
     ) -> bool {
         let len = data.len();
+        if let Some((function, offset)) = self.q35.as_ref().and_then(|q| q.register(gpa)) {
+            for (i, part) in data.chunks_mut(4).enumerate() {
+                let mut value = [0; 4];
+                value[..part.len()].copy_from_slice(part);
+                let write = write.then_some(u32::from_le_bytes(value));
+                let offset = offset as usize + 4 * i;
+                let value = self.config(ram, function, offset, part.len() as u8, write, sink);
+                if write.is_none() {
+                    part.copy_from_slice(&value.to_le_bytes()[..part.len()]);
+                }
+            }
+            return true;
+        }
+        if let Some(video) = &mut self.video
+            && video.mmio(gpa, data, write)
+        {
+            return true;
+        }
         if let Some(off) = self.disk.bar1_offset(gpa, len) {
             self.disk.mmio(off, data, write, sink);
             return true;
@@ -281,6 +335,89 @@ impl Pci {
         false
     }
 
+    /// Access a register of this function: 8 bits for the bus, 5 for the slot
+    /// and 3 for the function in it.
+    fn config(
+        &mut self,
+        ram: &Ram,
+        function: u32,
+        offset: usize,
+        width: u8,
+        write: Option<u32>,
+        sink: &dyn InterruptSink,
+    ) -> u32 {
+        if function & !0xf8 != 0 || offset + usize::from(width) > 256 {
+            return u32::MAX;
+        }
+        let slot = function >> 3;
+        // OVMF accepts modern devices only with the subsystem IDs that the
+        // specification recommends for them. Saved states of other VMs have
+        // the small ones, so the difference is not in the registers.
+        let modern = match (SUBSYSTEM_ID.checked_sub(offset), &self.q35) {
+            (Some(at), Some(_)) if at < usize::from(width) && !matches!(slot, 0 | LPC_SLOT) => {
+                0x40 << (8 * at)
+            }
+            _ => 0,
+        };
+        modern | self.registers(ram, slot, offset, width, write, sink)
+    }
+
+    fn registers(
+        &mut self,
+        ram: &Ram,
+        slot: u32,
+        offset: usize,
+        width: u8,
+        write: Option<u32>,
+        sink: &dyn InterruptSink,
+    ) -> u32 {
+        match (slot, &mut self.q35) {
+            (0 | LPC_SLOT, Some(q35)) => q35.config(slot, offset, width, write),
+            (_, _)
+                if slot == u32::from(gpu::SLOT)
+                    && let Some(video) = &mut self.video =>
+            {
+                video.config(offset, width, write)
+            }
+            (0, None) => {
+                let mut cfg = [0u8; 256];
+                cfg[..4].copy_from_slice(&0x1237_8086u32.to_le_bytes());
+                cfg[11] = 6;
+                extract(&cfg, offset, width)
+            }
+            (1, _) => self.disk.pci(ram, offset, width, write, sink),
+            (2, _) => self
+                .iso
+                .as_mut()
+                .map_or(u32::MAX, |d| d.pci(ram, offset, width, write, sink)),
+            (3, _) => self
+                .net
+                .as_mut()
+                .map_or(u32::MAX, |n| n.pci(ram, offset, width, write, sink)),
+            (4, _) => self.tablet.pci(ram, offset, width, write, sink),
+            (5, _) => self
+                .sound
+                .as_mut()
+                .map_or(u32::MAX, |s| s.pci(ram, offset, width, write, sink)),
+            (6, _) => self
+                .fs
+                .as_mut()
+                .map_or(u32::MAX, |f| f.pci(ram, offset, width, write, sink)),
+            (7, _) => self
+                .gpu
+                .as_mut()
+                .map_or(u32::MAX, |g| g.pci(ram, offset, width, write, sink)),
+            (8, _) => self.serial.pci(ram, offset, width, write, sink),
+            (9, _) => self.rng.pci(ram, offset, width, write, sink),
+            _ => u32::MAX,
+        }
+    }
+
+    /// Whether this port changes the register that `address` selects.
+    pub fn is_config(port: u16) -> bool {
+        (0xcfc..=0xcff).contains(&port)
+    }
+
     pub fn access(
         &mut self,
         ram: &Ram,
@@ -295,48 +432,13 @@ impl Pci {
             }
             return Ok(self.address);
         }
-        if (0xcfc..=0xcff).contains(&port) {
+        if Self::is_config(port) {
+            if self.address & 0xff00_0000 != 0x8000_0000 {
+                return Ok(u32::MAX);
+            }
             let offset = ((self.address & 252) + u32::from(port - 0xcfc)) as usize;
-            let dev = (self.address >> 11) & 31;
-            let data = if self.address & 0xffff_0700 != 0x8000_0000 || offset + width as usize > 256
-            {
-                u32::MAX
-            } else {
-                match dev {
-                    0 => {
-                        let mut cfg = [0u8; 256];
-                        cfg[..4].copy_from_slice(&0x1237_8086u32.to_le_bytes());
-                        cfg[11] = 6;
-                        extract(&cfg, offset, width)
-                    }
-                    1 => self.disk.pci(ram, offset, width, write, sink),
-                    2 => self
-                        .iso
-                        .as_mut()
-                        .map_or(u32::MAX, |d| d.pci(ram, offset, width, write, sink)),
-                    3 => self
-                        .net
-                        .as_mut()
-                        .map_or(u32::MAX, |n| n.pci(ram, offset, width, write, sink)),
-                    4 => self.tablet.pci(ram, offset, width, write, sink),
-                    5 => self
-                        .sound
-                        .as_mut()
-                        .map_or(u32::MAX, |s| s.pci(ram, offset, width, write, sink)),
-                    6 => self
-                        .fs
-                        .as_mut()
-                        .map_or(u32::MAX, |f| f.pci(ram, offset, width, write, sink)),
-                    7 => self
-                        .gpu
-                        .as_mut()
-                        .map_or(u32::MAX, |g| g.pci(ram, offset, width, write, sink)),
-                    8 => self.serial.pci(ram, offset, width, write, sink),
-                    9 => self.rng.pci(ram, offset, width, write, sink),
-                    _ => u32::MAX,
-                }
-            };
-            return Ok(data);
+            let function = (self.address >> 8) & 0xffff;
+            return Ok(self.config(ram, function, offset, width, write, sink));
         }
         if let Some(off) = self.disk.offset(port) {
             return Ok(self.disk.io(ram, off, width, write, sink));

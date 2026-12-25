@@ -26,6 +26,8 @@ use std::{
 pub const SIZE_MAX: u32 = 128 << 10;
 pub const SEG_MAX: u32 = 32;
 pub const MAX_IO: usize = (SIZE_MAX * SEG_MAX) as usize;
+/// The UEFI firmware ignores the limits above and reads whole files at once.
+const MAX_REQUEST: usize = 1 << 30;
 const MAX_QUEUE: u16 = 128;
 const NOTIFY: usize = 56;
 const CHANNEL_CAPACITY: usize = 256;
@@ -93,6 +95,40 @@ struct Request {
     /// Bytes to discard or zero. They have no payload.
     span: u64,
     status: u8,
+    /// Another part of the same request follows.
+    more: bool,
+}
+
+impl Request {
+    /// Divide a large read or write into parts that each fit in one batch.
+    fn split(self, op: Op) -> VecDeque<Self> {
+        (0..self.len)
+            .step_by(MAX_IO)
+            .map(|done| {
+                let len = MAX_IO.min(self.len - done);
+                let more = done + len < self.len;
+                let status = usize::from(!more);
+                let descs = if op == Op::Read {
+                    self.chain.part(true, done, len + status).collect()
+                } else {
+                    self.chain
+                        .part(false, 0, 16)
+                        .chain(self.chain.part(false, 16 + done, len))
+                        .chain(self.chain.part(true, 0, status))
+                        .collect()
+                };
+                Self {
+                    head: self.head,
+                    chain: DescChain { descs },
+                    offset: self.offset + done as u64,
+                    len,
+                    span: 0,
+                    status: self.status,
+                    more,
+                }
+            })
+            .collect()
+    }
 }
 
 // Only RAW writes can share a batch. All other operations travel alone.
@@ -166,6 +202,7 @@ impl Batch {
                 len: 0,
                 span: 0,
                 status: 0,
+                more: false,
             }],
             ..Self::new()
         }
@@ -422,6 +459,11 @@ struct Transport {
     queues: Vec<QueueState>,
     // Queue and exclusive available index, in notification order.
     pending: VecDeque<(usize, u16)>,
+    // What is left to submit of a large request at the front of `pending`.
+    parts: VecDeque<Request>,
+    parts_op: Op,
+    // Bytes read and first error of the completed parts of a request.
+    partial: (usize, u8),
     in_flight: usize,
     payload_bytes: usize,
     pressure: u64,
@@ -486,6 +528,9 @@ impl Transport {
             generation: 0,
             queues: (0..num_queues).map(|_| QueueState::new()).collect(),
             pending: VecDeque::new(),
+            parts: VecDeque::new(),
+            parts_op: Op::Invalid,
+            partial: (0, 0),
             in_flight: 0,
             payload_bytes: 0,
             pressure: 0,
@@ -510,6 +555,8 @@ impl Transport {
         }
         // Accepted commands still own their credits until they return.
         self.pending.clear();
+        self.parts.clear();
+        self.partial = (0, 0);
     }
 
     fn enabled(&self) -> bool {
@@ -644,14 +691,15 @@ impl Transport {
             batch.generation = self.generation;
             batch.queue = queue;
             let mut bytes = 0;
-            while ring.last != end
+            while self.parts.is_empty()
+                && ring.last != end
                 && batch.requests.len() < BATCH_COUNT
                 && self.in_flight + batch.requests.len() < CHANNEL_CAPACITY
             {
                 let head = ring
                     .next_head(ram)?
                     .context("missing notified block descriptor")?;
-                let chain = ring.chain(ram, head, MAX_IO + 16 + 1)?;
+                let chain = ring.chain(ram, head, MAX_REQUEST + 16 + 1)?;
                 let (op, offset, len, span) = self.parse_op(ram, &chain).unwrap_or_else(|error| {
                     tracing::warn!(%error, "invalid virtio-blk request");
                     (Op::Invalid, 0, 0, 0)
@@ -659,11 +707,12 @@ impl Transport {
                 if !batch.requests.is_empty() && (op != Op::Write || bytes + len > BATCH_BYTES) {
                     break;
                 }
-                if self.payload_bytes + bytes + len > IN_FLIGHT_BYTES {
+                let large = len > MAX_IO;
+                if !large && self.payload_bytes + bytes + len > IN_FLIGHT_BYTES {
                     break;
                 }
                 batch.op = op;
-                batch.requests.push(Request {
+                let request = Request {
                     head,
                     chain,
                     offset,
@@ -674,12 +723,28 @@ impl Transport {
                         Op::Unsupported => S_UNSUPP,
                         _ => 0,
                     },
-                });
+                    more: false,
+                };
                 ring.advance();
+                if large {
+                    self.parts = request.split(op);
+                    self.parts_op = op;
+                    self.queues[queue].ring = ring;
+                    break;
+                }
+                batch.requests.push(request);
                 bytes += len;
                 if !batch_writes || op != Op::Write || bytes >= BATCH_BYTES {
                     break;
                 }
+            }
+            if let Some(part) = self
+                .parts
+                .pop_front_if(|part| self.payload_bytes + part.len <= IN_FLIGHT_BYTES)
+            {
+                batch.op = self.parts_op;
+                bytes = part.len;
+                batch.requests.push(part);
             }
             if batch.requests.is_empty() {
                 self.pool.push(batch);
@@ -701,7 +766,7 @@ impl Transport {
             self.in_flight += count;
             self.payload_bytes += bytes;
             self.queues[queue].ring = ring;
-            if ring.last == end {
+            if ring.last == end && self.parts.is_empty() {
                 self.pending.pop_front();
             }
         }
@@ -716,12 +781,19 @@ impl Transport {
             if batch.generation == self.generation && self.queues[batch.queue].ring.enabled {
                 let q = &mut self.queues[batch.queue];
                 for req in &batch.requests {
-                    let mut written = 1;
+                    let (written, status) = &mut self.partial;
                     if req.status == 0 && matches!(batch.op, Op::Read | Op::GetId) {
-                        written += req.chain.write_all(ram, &batch.data)? as u32;
+                        *written += req.chain.write_all(ram, &batch.data)?;
                     }
-                    req.chain.write_at_end(ram, req.status)?;
-                    if q.ring.push_used(ram, &mut q.used_idx, req.head, written)? {
+                    *status = req.status.max(*status);
+                    if req.more {
+                        continue;
+                    }
+                    let (written, status) = std::mem::take(&mut self.partial);
+                    req.chain.write_at_end(ram, status)?;
+                    if q.ring
+                        .push_used(ram, &mut q.used_idx, req.head, written as u32 + 1)?
+                    {
                         notified |= 1u16 << batch.queue;
                     }
                 }

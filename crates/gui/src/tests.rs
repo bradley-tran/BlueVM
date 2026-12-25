@@ -18,6 +18,15 @@ fn click(app: &mut App, button: &str) {
     }
 }
 
+/// An image outside the catalog, which BlueVM can start directly or not.
+fn custom(label: &str, direct: bool) -> Detected {
+    Detected {
+        image: Candidate::Custom(label.into()),
+        direct,
+        uefi: true,
+    }
+}
+
 fn library(running: bool) -> App {
     let (mut app, _) = App::new();
     let vm = Vm {
@@ -35,6 +44,7 @@ fn library(running: bool) -> App {
         custom_iso: None,
         iso: bluevm_core::INSTALLERS[0].filename.into(),
         installed: false,
+        uefi: None,
         storage: None,
         network: Network::offline(),
         shares: Vec::new(),
@@ -563,6 +573,7 @@ fn render_views() {
         "fedora",
         "custom",
         "unverified",
+        "uefi",
         "refused",
         "suspended",
         "discard",
@@ -644,7 +655,7 @@ fn render_view(name: &str) {
     }
     let page = match name {
         "discard" => Page::Discard,
-        "create" | "unverified" | "refused" => Page::Create,
+        "create" | "unverified" | "uefi" | "refused" => Page::Create,
         "settings" => Page::Edit,
         "settings-running" => Page::EditRunning,
         "snapshots" | "snapshots-running" => {
@@ -660,7 +671,7 @@ fn render_view(name: &str) {
         _ => Page::Home,
     };
     drop(app.update(Msg::Navigate(page)));
-    if matches!(name, "unverified" | "refused") {
+    if matches!(name, "unverified" | "uefi" | "refused") {
         let iso = r"D:\ISO\linuxmint-27-cinnamon-64bit.iso";
         let image = if name == "refused" {
             Err(
@@ -668,7 +679,7 @@ fn render_view(name: &str) {
                     .into(),
             )
         } else {
-            Ok(Candidate::Custom("Linux Mint 27 Cinnamon 64-bit".into()))
+            Ok(custom("Linux Mint 27 Cinnamon 64-bit", name != "uefi"))
         };
         drop(app.update(Msg::Name("Mint".into())));
         drop(app.update(Msg::Iso(iso.into())));
@@ -695,7 +706,7 @@ fn render_view(name: &str) {
                 size,
                 app.view(),
             );
-            let path = format!("../../target/ui/v020-{name}-{mode}-{label}");
+            let path = format!("../../target/ui/v021-{name}-{mode}-{label}");
             assert!(
                 ui.snapshot(&theme).unwrap().matches_image(&path).unwrap(),
                 "Remove stale snapshot to review changes to {path}"
@@ -711,12 +722,12 @@ fn auto_memory_follows_current_image_until_edited() {
     drop(app.update(Msg::Iso("second.iso".into())));
     drop(app.update(Msg::Detected(
         "first.iso".into(),
-        Some(Ok(Candidate::Catalog(InstallerId::Ubuntu))),
+        Some(Ok(Detected::catalog(InstallerId::Ubuntu))),
     )));
     assert_eq!(app.form.image, None);
     drop(app.update(Msg::Detected(
         "second.iso".into(),
-        Some(Ok(Candidate::Catalog(InstallerId::Ubuntu))),
+        Some(Ok(Detected::catalog(InstallerId::Ubuntu))),
     )));
     assert_eq!(app.form.ram, "6144");
     assert!(
@@ -728,7 +739,7 @@ fn auto_memory_follows_current_image_until_edited() {
     drop(app.update(Msg::Iso("again.iso".into())));
     drop(app.update(Msg::Detected(
         "again.iso".into(),
-        Some(Ok(Candidate::Catalog(InstallerId::Ubuntu))),
+        Some(Ok(Detected::catalog(InstallerId::Ubuntu))),
     )));
     assert_eq!(app.form.ram, "4096");
     assert!(
@@ -748,7 +759,7 @@ fn unverified_images_need_consent_each_time() {
         ui.click("Create VM").unwrap();
         ui.into_messages().any(|m| matches!(m, Msg::Submit))
     };
-    let custom = || Some(Ok(Candidate::Custom("Linux Mint 27".into())));
+    let custom = || Some(Ok(self::custom("Linux Mint 27", true)));
     drop(app.update(Msg::Iso("mint.iso".into())));
     drop(app.update(Msg::Detected("mint.iso".into(), custom())));
     assert_eq!(app.form.ram, "4096");
@@ -780,7 +791,50 @@ fn unverified_images_need_consent_each_time() {
     drop(app.update(Msg::Iso("fedora.iso".into())));
     drop(app.update(Msg::Detected(
         "fedora.iso".into(),
-        Some(Ok(Candidate::Catalog(InstallerId::Fedora))),
+        Some(Ok(Detected::catalog(InstallerId::Fedora))),
     )));
     assert!(can_submit(&app));
+}
+
+#[test]
+fn firmware_follows_the_image_until_chosen() {
+    let (mut app, _) = App::new();
+    click(&mut app, "Create a VM");
+    drop(app.update(Msg::Name("Test".into())));
+    let choose = |app: &mut App, path: &str, detected: Detected| {
+        drop(app.update(Msg::Iso(path.into())));
+        drop(app.update(Msg::Detected(path.into(), Some(Ok(detected)))));
+        drop(app.update(Msg::AllowUnverified(true)));
+    };
+    let shows = |app: &App, text: &str| Simulator::new(app.view()).find(text).is_ok();
+    let can_submit = |app: &App| {
+        let mut ui = Simulator::new(app.view());
+        ui.click("Create VM").unwrap();
+        ui.into_messages().any(|m| matches!(m, Msg::Submit))
+    };
+    choose(&mut app, "mint.iso", custom("Linux Mint", true));
+    assert_eq!(app.form.firmware, Firmware::Direct);
+    assert!(can_submit(&app) && !shows(&app, bluevm_core::UEFI_WARNING));
+
+    // The suggestion for one image does not stay for the next.
+    choose(&mut app, "odd.iso", custom("Odd Linux", false));
+    assert_eq!(app.form.firmware, Firmware::Uefi);
+    assert!(can_submit(&app));
+    assert!(shows(&app, bluevm_core::NEEDS_UEFI) && shows(&app, bluevm_core::UEFI_WARNING));
+    choose(&mut app, "mint.iso", custom("Linux Mint", true));
+    assert_eq!(app.form.firmware, Firmware::Direct);
+
+    // BlueVM never changes what somebody chose.
+    drop(app.update(Msg::Firmware(Firmware::Direct)));
+    choose(&mut app, "odd.iso", custom("Odd Linux", false));
+    assert_eq!(app.form.firmware, Firmware::Direct);
+    assert!(!can_submit(&app) && shows(&app, bluevm_core::NEEDS_UEFI));
+    drop(app.update(Msg::Firmware(Firmware::Uefi)));
+    assert!(can_submit(&app));
+    let old = Detected {
+        uefi: false,
+        ..custom("Old Linux", true)
+    };
+    choose(&mut app, "old.iso", old);
+    assert!(!can_submit(&app) && shows(&app, bluevm_core::NEEDS_DIRECT));
 }

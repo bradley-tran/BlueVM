@@ -85,6 +85,40 @@ impl<'a> Iso<'a> {
         Ok(())
     }
 
+    /// Whether UEFI firmware finds a boot loader. BlueVM attaches the image as
+    /// a disk, so the firmware looks for an EFI system partition, as on a USB
+    /// drive.
+    pub fn has_efi_partition(&self) -> Result<bool> {
+        /// MBR type of such a partition.
+        const EFI: u8 = 0xef;
+        /// GPT type c12a7328-f81f-11d2-ba4b-00a0c93ec93b.
+        const EFI_GUID: [u8; 16] = [
+            0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e,
+            0xc9, 0x3b,
+        ];
+        // The first two sectors have 512 bytes each.
+        let start = read(self.file, 0, 1024)?;
+        if start[510..512] != [0x55, 0xaa] {
+            return Ok(false);
+        }
+        let mut slots = start[446..510].as_chunks::<16>().0.iter();
+        if slots.any(|slot| slot[4] == EFI && u32_at(slot, 12) != 0) {
+            return Ok(true);
+        }
+        let header = &start[512..];
+        if &header[..8] != b"EFI PART" {
+            return Ok(false);
+        }
+        let first = u64::from(u32_at(header, 72)); // Real tables start early.
+        let (count, size) = (u32_at(header, 80) as usize, u32_at(header, 84) as usize);
+        ensure!(
+            u32_at(header, 76) == 0 && (1..=1024).contains(&count) && (128..=1024).contains(&size),
+            "invalid partition table on the ISO"
+        );
+        let entries = read(self.file, first * 512, count * size)?;
+        Ok(entries.chunks(size).any(|entry| entry[..16] == EFI_GUID))
+    }
+
     /// Join the Rock Ridge `NM` fields of one directory record.
     fn long_name(&self, rec: &[u8]) -> Result<Option<Vec<u8>>> {
         let name_len = rec[32] as usize;
@@ -340,6 +374,57 @@ pub(crate) mod tests {
             f.write_all(&data)?;
         }
         Ok(f)
+    }
+
+    /// Write an MBR with a partition of this type, and a GPT if there is one.
+    pub(crate) fn partition(mut f: &File, mbr: u8, gpt: Option<[u8; 16]>) -> Result<()> {
+        let mut start = vec![0; 3 * 512];
+        start[450] = mbr;
+        start[458] = 8;
+        start[510..512].copy_from_slice(&[0x55, 0xaa]);
+        if let Some(kind) = gpt {
+            start[512..520].copy_from_slice(b"EFI PART");
+            for (at, value) in [(72, 2u32), (80, 4), (84, 128)] {
+                start[512 + at..516 + at].copy_from_slice(&value.to_le_bytes());
+            }
+            start.resize(1024 + 4 * 128, 0);
+            start[1024 + 128..1024 + 144].copy_from_slice(&kind);
+        }
+        f.rewind()?;
+        Ok(f.write_all(&start)?)
+    }
+
+    #[test]
+    fn efi_boot_loaders() -> Result<()> {
+        let f = image("Test", &[("/a", b"x")])?;
+        assert!(!Iso::open(&f)?.has_efi_partition()?);
+        let esp = *b"\x28\x73\x2a\xc1\x1f\xf8\xd2\x11\xba\x4b\x00\xa0\xc9\x3e\xc9\x3b";
+        for (mbr, gpt, expected) in [
+            (0x17, None, false),
+            (0xef, None, true),
+            (0xee, None, false),
+            (0xee, Some(esp), true),
+            (0xee, Some([7; 16]), false),
+            (0xef, Some([7; 16]), true),
+        ] {
+            partition(&f, mbr, gpt)?;
+            assert_eq!(
+                Iso::open(&f)?.has_efi_partition()?,
+                expected,
+                "{mbr:#x} {gpt:?}"
+            );
+        }
+        // Damaged tables end the search instead of reading far too much.
+        for (at, value) in [(72, u32::MAX), (76, 1), (80, 0), (80, 1 << 20), (84, 16)] {
+            partition(&f, 0xee, Some(esp))?;
+            (&f).seek(SeekFrom::Start(512 + at))?;
+            (&f).write_all(&value.to_le_bytes())?;
+            assert!(
+                Iso::open(&f)?.has_efi_partition().is_err(),
+                "{at} {value:#x}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

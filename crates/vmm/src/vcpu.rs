@@ -1,5 +1,6 @@
 //! Save and restore of WHP virtual processors. Partition time must be frozen
 //! and no vCPU may be running. The order follows OpenVMM's `virt_whp`.
+use crate::topology::Clocks;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use whp::{Partition, Processor, ProcessorFeatures, RegisterValue, abi::*, capabilities as caps};
@@ -274,6 +275,13 @@ impl Host {
             tsc_hz: caps::processor_clock_frequency()?,
             apic_hz: caps::interrupt_clock_frequency()?,
         })
+    }
+
+    pub fn clocks(&self) -> Clocks {
+        Clocks {
+            tsc_hz: self.tsc_hz,
+            apic_hz: self.apic_hz,
+        }
     }
 
     /// Windows measures the TSC again at every boot, so allow a small error.

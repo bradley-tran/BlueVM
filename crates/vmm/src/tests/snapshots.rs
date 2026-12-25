@@ -17,16 +17,28 @@ mkdir running || exit
 trap 'touch /mnt/shared/work/finished' EXIT
 exec > output 2>&1
 set -ex
+# With UEFI firmware, a variable has to go along with the memory and the disk.
+var=/sys/firmware/efi/efivars/Round-0f8c2f0a-5d0e-4c42-9d2c-3f1f6a3b7c11
+variable() {
+    [ -d /sys/firmware/efi/efivars ] || return 0
+    if [ -e $var ]; then
+        chattr -i $var
+        [ "$(cat $var | tail -c +5)" = "round $1" ]
+    fi
+    printf '\7\0\0\0round %s' $2 > $var
+}
 mkfs.ext4 -qF /dev/vda
 mount /dev/vda /media
 last=start
 for ((i = 1; ; i++)); do
+    variable $((i - 1)) $i
     n=$((i % 6))
     head -c 32M /dev/urandom > /media/$n
     (cd /media && sha256sum $n > $n.sum)
     fstrim /media
-    echo $i > round
     request=$(cat request)
+    # From here on, the guest answers a new request in a later round.
+    echo $i > round
     if [ "$request" != "$last" ]; then
         last=$request
         sync
@@ -350,6 +362,8 @@ fn live_snapshots() -> Result<()> {
         }
         let layers = files(&lib.dir(id), "layer-").len();
         ensure!(files(&lib.dir(id), "memory-").is_empty() && layers == lib.get(id)?.depth());
+        let vars = usize::from(firmware() == Firmware::Uefi);
+        ensure!(files(&lib.dir(id), "vars-").len() == vars);
         Ok(())
     })
 }

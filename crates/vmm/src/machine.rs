@@ -1,9 +1,14 @@
+use crate::{
+    flash, tables,
+    topology::Clocks,
+    video::{Picture, VRAM},
+};
 use anyhow::{Context, Result, bail, ensure};
 use bluevm_core::Resolution;
 use std::{
     ptr::NonNull,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering},
     },
 };
@@ -40,6 +45,15 @@ impl Framebuffer {
             mapped_len: (width * height * 4).next_multiple_of(65536),
         }
     }
+    pub fn picture(&self) -> Picture {
+        Picture {
+            width: self.width,
+            height: self.height,
+            offset: 0,
+            stride: 4 * self.width,
+            big_endian: false,
+        }
+    }
 }
 
 pub fn doctor() -> Result<()> {
@@ -49,11 +63,11 @@ pub fn doctor() -> Result<()> {
         )?,
         "Enable CPU virtualization in firmware and Windows Hypervisor Platform in optionalfeatures.exe, then reboot"
     );
-    let _ = partition(1, None)?;
+    let _ = partition(1, None, false)?;
     Ok(())
 }
 
-fn partition(cpus: u32, features: Option<ProcessorFeatures>) -> Result<Partition> {
+fn partition(cpus: u32, features: Option<ProcessorFeatures>, uefi: bool) -> Result<Partition> {
     ensure!(
         (1..=bluevm_core::MAX_CPUS).contains(&cpus),
         "invalid CPU count"
@@ -67,16 +81,21 @@ fn partition(cpus: u32, features: Option<ProcessorFeatures>) -> Result<Partition
     config.set_property(PartitionProperty::LocalApicEmulationMode(
         WHvX64LocalApicEmulationModeXApic,
     ))?;
-    config.set_property(PartitionProperty::ExtendedVmExits(
-        WHV_EXTENDED_VM_EXITS::X64CpuidExit,
-    ))?;
+    let mut exits = WHV_EXTENDED_VM_EXITS::X64CpuidExit;
+    if uefi {
+        exits |= WHV_EXTENDED_VM_EXITS::X64MsrExit;
+        config.set_property(PartitionProperty::X64MsrExitBitmap(
+            WHV_X64_MSR_EXIT_BITMAP::UnhandledMsrs,
+        ))?;
+    }
+    config.set_property(PartitionProperty::ExtendedVmExits(exits))?;
     if let Some(features) = features {
         config
             .set_property(PartitionProperty::ProcessorFeatures(features))
             .context("limit the processor features to those that the guest knows")?;
     }
-    let leaves = crate::topology::leaves(whp::capabilities::processor_vendor()?);
-    config.set_property(PartitionProperty::CpuidExitList(leaves))?;
+    let leaves = crate::topology::leaves(whp::capabilities::processor_vendor()?, uefi);
+    config.set_property(PartitionProperty::CpuidExitList(&leaves))?;
     let p = config.create().context("set up WHP partition")?;
     for i in 0..cpus {
         p.create_vp(i)
@@ -89,10 +108,14 @@ fn partition(cpus: u32, features: Option<ProcessorFeatures>) -> Result<Partition
 /// Guest addresses are always translated and range checked before copying.
 /// Guest RAM `[0..self.len]` host accesses are serialized by `Mutex<Board>`.
 /// `Ram::frame()` reads only the disjoint framebuffer region above `self.len`.
+/// With UEFI firmware, that region is the memory of `Video` instead. The FCH
+/// page and the flash chip follow it.
 pub struct Ram {
     base: NonNull<u8>,
     pub len: usize,
     pub display: Framebuffer,
+    /// Size of the flash chip, if there is one.
+    flash: usize,
 }
 // SAFETY: Backing storage is allocated once with VirtualAlloc and freed only on
 // Drop after the WHP partition and all vCPU threads have stopped. All guest RAM
@@ -102,16 +125,19 @@ unsafe impl Sync for Ram {}
 impl Ram {
     #[cfg(test)]
     pub(crate) fn new(len: usize) -> Result<Self> {
-        Self::with_display(len, Resolution::default())
+        Self::with_display(len, Resolution::default(), flash::SIZE)
     }
-    fn with_display(len: usize, mode: Resolution) -> Result<Self> {
-        let display = Framebuffer::new(mode);
+    fn with_display(len: usize, mode: Resolution, flash: usize) -> Result<Self> {
+        let mut display = Framebuffer::new(mode);
+        if flash != 0 {
+            display.mapped_len = VRAM;
+        }
         ensure!(len.is_multiple_of(4096), "RAM length must be page aligned");
         // SAFETY: Windows returns a private, zeroed, page-aligned allocation.
         let ptr = unsafe {
             VirtualAlloc(
                 std::ptr::null(),
-                len + display.mapped_len + FCH_LEN,
+                len + display.mapped_len + FCH_LEN + flash,
                 MEM_RESERVE | MEM_COMMIT,
                 PAGE_READWRITE,
             )
@@ -120,28 +146,70 @@ impl Ram {
             base: NonNull::new(ptr.cast()).context("insufficient memory for VM")?,
             len,
             display,
+            flash,
         })
+    }
+    fn flash_offset(&self) -> usize {
+        self.len + self.display.mapped_len + FCH_LEN
     }
     fn map(&self, p: &Partition) -> Result<()> {
         let low = self.len.min(LOW_LIMIT);
-        for (offset, addr, size, access) in [
-            (0, 0, low, 7),
-            (low, HIGH_BASE, self.len - low, 7),
-            (self.len, FB_BASE, self.display.mapped_len, 3),
-            (self.len + self.display.mapped_len, FCH_BASE, FCH_LEN, 3),
-        ] {
-            if size != 0 {
-                // SAFETY: Machine drops the partition before freeing the backing storage.
-                unsafe {
-                    p.map_range(
-                        None,
-                        self.base.as_ptr().add(offset),
-                        size,
-                        addr as u64,
-                        WHV_MAP_GPA_RANGE_FLAGS(access),
-                    )?;
-                }
+        self.map_part(p, 0, 0, low, 7)?;
+        self.map_part(p, low, HIGH_BASE, self.len - low, 7)?;
+        let fch = self.len + self.display.mapped_len;
+        self.map_part(p, fch, FCH_BASE, FCH_LEN, 3)?;
+        if self.flash == 0 {
+            return self.map_part(p, self.len, FB_BASE, self.display.mapped_len, 3);
+        }
+        // `Machine::remap` takes care of the variables and the video memory.
+        let code = self.flash_offset() + flash::VARS;
+        let addr = flash::BASE as usize + flash::VARS;
+        self.map_part(p, code, addr, self.flash - flash::VARS, 5)
+    }
+    /// Show a part of the allocation to the guest. `access` has 1 for read, 2
+    /// for write and 4 for execute.
+    fn map_part(
+        &self,
+        p: &Partition,
+        offset: usize,
+        addr: usize,
+        size: usize,
+        access: u32,
+    ) -> Result<()> {
+        if size != 0 {
+            // SAFETY: Machine drops the partition before freeing the backing storage.
+            unsafe {
+                p.map_range(
+                    None,
+                    self.base.as_ptr().add(offset),
+                    size,
+                    addr as u64,
+                    WHV_MAP_GPA_RANGE_FLAGS(access),
+                )?;
             }
+        }
+        Ok(())
+    }
+    fn flash_bytes(&self, at: usize, len: usize) -> Result<&[AtomicU8]> {
+        ensure!(
+            at <= self.flash && len <= self.flash - at,
+            "bad flash range {at:#x} + {len:#x}"
+        );
+        // SAFETY: the checked region is initialized, writable and remains
+        // mapped for this borrow. No ordinary references into it exist.
+        Ok(unsafe {
+            std::slice::from_raw_parts(self.base.as_ptr().add(self.flash_offset() + at).cast(), len)
+        })
+    }
+    pub fn put_flash(&self, at: usize, data: &[u8]) -> Result<()> {
+        for (dst, &src) in self.flash_bytes(at, data.len())?.iter().zip(data) {
+            dst.store(src, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+    pub fn get_flash(&self, at: usize, data: &mut [u8]) -> Result<()> {
+        for (src, dst) in self.flash_bytes(at, data.len())?.iter().zip(data) {
+            *dst = src.load(Ordering::Relaxed);
         }
         Ok(())
     }
@@ -231,16 +299,33 @@ impl Ram {
         self.get(addr, &mut bytes)?;
         Ok(bytes)
     }
-    pub fn frame(&self, frame: &mut Vec<u8>) {
-        let count = self.display.width * self.display.height;
-        // SAFETY: the page-aligned framebuffer follows RAM in the allocation.
-        let pixels = unsafe {
-            std::slice::from_raw_parts(self.base.as_ptr().add(self.len).cast::<AtomicU32>(), count)
-        };
-        frame.resize(count * 4, 0);
-        for (px, src) in frame.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
-            let [b, g, r, _] = src.load(Ordering::Relaxed).to_le_bytes();
-            *px = [r, g, b, 255];
+    /// Copy this picture from the framebuffer.
+    pub fn frame(&self, picture: Picture, frame: &mut Vec<u8>) {
+        let Picture {
+            width,
+            height,
+            offset,
+            stride,
+            big_endian,
+        } = picture;
+        assert!(picture.end() <= self.display.mapped_len && offset.is_multiple_of(4));
+        frame.resize(width * height * 4, 0);
+        for (y, line) in frame.chunks_exact_mut(width * 4).enumerate() {
+            let start = self.len + offset + y * stride;
+            // SAFETY: the page-aligned framebuffer follows RAM in the
+            // allocation, and the picture is inside it.
+            let pixels = unsafe {
+                std::slice::from_raw_parts(self.base.as_ptr().add(start).cast::<AtomicU32>(), width)
+            };
+            for (px, src) in line.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+                let pixel = src.load(Ordering::Relaxed);
+                let [b, g, r, _] = if big_endian {
+                    pixel.to_be_bytes()
+                } else {
+                    pixel.to_le_bytes()
+                };
+                *px = [r, g, b, 255];
+            }
         }
     }
 }
@@ -253,10 +338,22 @@ impl Drop for Ram {
     }
 }
 
+/// Memory that the guest can hide or move.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Mappings {
+    /// The variables in the flash chip.
+    pub vars: bool,
+    /// Where the memory of `Video` is.
+    pub video: Option<u64>,
+}
+
 pub struct Machine {
     pub partition: Arc<Partition>,
     pub ram: Ram,
     pub cpus: u32,
+    /// Only for UEFI firmware, which cannot measure them.
+    pub clocks: Option<Clocks>,
+    mappings: Mutex<Mappings>,
 }
 impl Drop for Machine {
     fn drop(&mut self) {
@@ -269,17 +366,19 @@ impl Drop for Machine {
 }
 impl Machine {
     pub fn new(mib: u32, cpus: u32, mode: Resolution) -> Result<Self> {
-        Self::with_features(mib, cpus, mode, None)
+        Self::with_features(mib, cpus, mode, None, None)
     }
     pub fn with_features(
         mib: u32,
         cpus: u32,
         mode: Resolution,
         features: Option<ProcessorFeatures>,
+        clocks: Option<Clocks>,
     ) -> Result<Self> {
         ensure!((8..=16384).contains(&mib), "invalid RAM size");
-        let ram = Ram::with_display((mib as usize) << 20, mode)?;
-        let partition = partition(cpus, features).with_context(|| {
+        let flash = if clocks.is_some() { flash::SIZE } else { 0 };
+        let ram = Ram::with_display((mib as usize) << 20, mode, flash)?;
+        let partition = partition(cpus, features, clocks.is_some()).with_context(|| {
             format!("WHP could not configure {cpus} vCPU(s). Check virtualization support or try fewer vCPUs")
         })?;
         ram.map(&partition)?;
@@ -287,15 +386,64 @@ impl Machine {
             partition: Arc::new(partition),
             ram,
             cpus,
+            clocks,
+            mappings: Default::default(),
         })
+    }
+    /// Show the guest these parts of memory from now on.
+    pub fn remap(&self, wanted: Mappings) -> Result<()> {
+        let mut now = self.mappings.lock().unwrap_or_else(PoisonError::into_inner);
+        if now.vars != wanted.vars {
+            if wanted.vars {
+                let (offset, addr) = (self.ram.flash_offset(), flash::BASE as usize);
+                self.ram
+                    .map_part(&self.partition, offset, addr, flash::VARS, 1)?;
+            } else {
+                self.partition
+                    .unmap_range(flash::BASE, flash::VARS as u64)?;
+            }
+        }
+        now.vars = wanted.vars;
+        let window = tables::pci_window(self.ram.len);
+        let fits = |&at: &u64| window.contains(&at) && window.contains(&(at + VRAM as u64 - 1));
+        let video = wanted.video.filter(fits);
+        if now.video != video {
+            if let Some(addr) = now.video.take() {
+                self.partition.unmap_range(addr, VRAM as u64)?;
+            }
+            if let Some(addr) = video {
+                self.ram
+                    .map_part(&self.partition, self.ram.len, addr as usize, VRAM, 3)?;
+            }
+            now.video = video;
+        }
+        Ok(())
     }
     /// All memory of the VM, including the framebuffer. vCPU threads borrow the
     /// machine, so none can run while this exclusive borrow lasts.
     pub fn image(&mut self) -> &mut [u8] {
-        let len = self.ram.len + self.ram.display.mapped_len + FCH_LEN;
+        let len = self.ram.flash_offset() + self.ram.flash;
         // SAFETY: the allocation is initialized and exactly this long. Nothing
         // else accesses it while `self` is borrowed exclusively.
         unsafe { std::slice::from_raw_parts_mut(self.ram.base.as_ptr(), len) }
+    }
+    /// Start in real mode with the last 16 bytes below 4 GiB, like a processor
+    /// after a reset.
+    pub fn enter_firmware(&self) -> Result<()> {
+        let vp = self.partition.vp(0);
+        vp.set_register(
+            S::Cs,
+            WHV_X64_SEGMENT_REGISTER {
+                Base: 0xffff_0000,
+                Limit: 0xffff,
+                Selector: 0xf000,
+                Attributes: 0x9b,
+            },
+        )?;
+        for (r, v) in [(R::Rip, 0xfff0), (R::Rflags, 2), (R::Cr0, 0x6000_0010)] {
+            vp.set_register(r, v)?;
+        }
+        Ok(())
     }
     pub fn enter(&self, entry: u64, params: u64) -> Result<()> {
         let vp = self.partition.vp(0);
@@ -429,7 +577,7 @@ mod tests {
     fn framebuffer_snapshot() {
         let mut frame = Vec::new();
         for mode in Resolution::ALL {
-            let ram = Ram::with_display(8 << 20, mode).unwrap();
+            let ram = Ram::with_display(8 << 20, mode, 0).unwrap();
             let (w, h) = mode.dimensions();
             assert_eq!(ram.display.mapped_len, (w * h * 4).next_multiple_of(65536));
             assert!(ram.read::<1>(FB_BASE as u64).is_err());
@@ -439,10 +587,16 @@ mod tests {
             // SAFETY: the final visible pixel is inside this test allocation.
             unsafe { AtomicU32::from_ptr(ram.base.as_ptr().add(ram.len + w * h * 4 - 4).cast()) }
                 .store(0x00abcdef, Ordering::Relaxed);
-            ram.frame(&mut frame);
+            ram.frame(ram.display.picture(), &mut frame);
             assert_eq!(frame.len(), w * h * 4);
             assert_eq!(&frame[frame.len() - 4..], &[0xab, 0xcd, 0xef, 255]);
             assert_eq!(&frame[..8], &[0x23, 0x45, 0x67, 255, 0, 0, 0, 255]);
+            let picture = Picture {
+                big_endian: true,
+                ..ram.display.picture()
+            };
+            ram.frame(picture, &mut frame);
+            assert_eq!(&frame[frame.len() - 4..], &[0xcd, 0xab, 0, 255]);
         }
     }
 }

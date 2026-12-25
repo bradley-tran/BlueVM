@@ -554,6 +554,7 @@ fn close_drains_full_worker_without_polling() -> Result<()> {
             len: 512,
             span: 0,
             status: 0,
+            more: false,
         });
         backend.submit(batch)?;
     }
@@ -585,6 +586,7 @@ fn only_the_installer_policy_defers_a_flush() -> Result<()> {
             len: 0,
             span: 0,
             status: 0,
+            more: false,
         });
         batch.execute(&disk, false, policy, &mut stats);
         assert_eq!(batch.requests[0].status, 0);
@@ -761,4 +763,99 @@ fn disk_can_be_exchanged_between_requests() -> Result<()> {
             .is_err()
     );
     dev.close()
+}
+
+/// Announce the descriptors of slot 0 as the next request of queue 0.
+fn large_request(ram: &Ram, op: u32, sector: u64, payload: &[(u64, usize)]) -> Result<()> {
+    let base = 0x10000;
+    let count = payload.len() as u16;
+    ram.put(0x3000, &op.to_le_bytes())?;
+    ram.put(0x3008, &sector.to_le_bytes())?;
+    ram.put(0x5000, &[0xff])?;
+    put_desc(ram, base, 0, 0x3000, 16, 1, 1)?;
+    for (i, &(addr, len)) in (1..).zip(payload) {
+        let flags = if op == 0 { 3 } else { 1 };
+        put_desc(ram, base, i, addr, len as u32, flags, i + 1)?;
+    }
+    put_desc(ram, base, count + 1, 0x5000, 1, 2, 0)?;
+    let index = ram.load_index(base + 0x1002)?;
+    ram.put(base + 0x1004 + 2 * u64::from(index), &0u16.to_le_bytes())?;
+    ram.store_index(base + 0x1002, index + 1)
+}
+
+#[test]
+fn large_requests_are_split() -> Result<()> {
+    const LEN: usize = 2 * MAX_IO + 4096;
+    let file = tempfile::tempfile()?;
+    file.set_len(16 << 20)?;
+    let ram = Ram::new(32 << 20)?;
+    let sink = TestSink::new();
+    let mut dev = Block::new_sync(1, Disk::raw(file)?, false, 1);
+    setup_blk(&mut dev, &ram, &sink, 1, false);
+    // The descriptors do not end where the parts do.
+    let first = MAX_IO + 700;
+    let data: Vec<u8> = (0..LEN / 4)
+        .flat_map(|i| (i as u32).wrapping_mul(0x9e37_79b9).to_le_bytes())
+        .collect();
+    ram.put(0x10_0000, &data[..first])?;
+    ram.put(0xc0_0000, &data[first..])?;
+    large_request(&ram, 1, 5, &[(0x10_0000, first), (0xc0_0000, LEN - first)])?;
+    dev.io(&ram, NOTIFY, 2, Some(0), &sink);
+    assert_eq!(ram.read::<1>(0x5000)?, [0]);
+    assert_eq!(ram.load_index(0x12002)?, 1);
+    assert_eq!(ram.read::<4>(0x12008)?, 1u32.to_le_bytes());
+
+    large_request(&ram, 0, 5, &[(0x120_0000, 900), (0x130_0000, LEN - 900)])?;
+    dev.io(&ram, NOTIFY, 2, Some(0), &sink);
+    assert_eq!(ram.read::<1>(0x5000)?, [0]);
+    assert_eq!(ram.load_index(0x12002)?, 2);
+    assert_eq!(ram.read::<4>(0x12010)?, (LEN as u32 + 1).to_le_bytes());
+    let mut copy = vec![0; LEN];
+    ram.get(0x120_0000, &mut copy[..900])?;
+    ram.get(0x130_0000, &mut copy[900..])?;
+    assert!(copy == data);
+    assert!(dev.idle());
+    dev.close()
+}
+
+#[test]
+fn large_request_waits_for_all_parts_and_keeps_the_first_error() -> Result<()> {
+    let (mut dev, commands, completions) = paused_device(true);
+    let ram = Ram::new(32 << 20)?;
+    let sink = TestSink::new();
+    setup_blk(&mut dev, &ram, &sink, 1, false);
+    // 20 parts into the same memory: more than may be in flight.
+    large_request(&ram, 0, 0, &[(0x100_0000, 16 << 20); 5])?;
+    dev.io(&ram, NOTIFY, 2, Some(0), &sink);
+    assert_eq!(dev.state.payload_bytes, IN_FLIGHT_BYTES);
+    let mut parts = 0;
+    while let Ok(mut batch) = commands.try_recv() {
+        assert_eq!(batch.requests[0].offset, (parts * MAX_IO) as u64);
+        assert_eq!(batch.requests[0].more, parts < 19);
+        if parts == 3 {
+            batch.requests[0].status = S_IOERR;
+        }
+        assert!(!dev.idle());
+        assert_eq!(ram.load_index(0x12002)?, 0);
+        completions.try_send(batch).unwrap();
+        dev.poll(&ram, &sink);
+        parts += 1;
+    }
+    assert_eq!(parts, 20);
+    assert!(dev.idle());
+    assert_eq!(ram.load_index(0x12002)?, 1);
+    assert_eq!(ram.read::<1>(0x5000)?, [S_IOERR]);
+
+    // A reset forgets the parts that were not submitted, and later errors.
+    large_request(&ram, 0, 0, &[(0x100_0000, 16 << 20); 5])?;
+    dev.io(&ram, NOTIFY, 2, Some(0), &sink);
+    dev.io(&ram, 20, 1, Some(0), &sink);
+    setup_blk(&mut dev, &ram, &sink, 1, false);
+    while let Ok(batch) = commands.try_recv() {
+        completions.try_send(batch).unwrap();
+        dev.poll(&ram, &sink);
+    }
+    assert!(dev.idle() && dev.state.parts.is_empty());
+    assert_eq!(ram.load_index(0x12002)?, 1);
+    Ok(())
 }
