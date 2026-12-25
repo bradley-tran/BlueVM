@@ -1,6 +1,6 @@
 //! Offline installer catalog and unverified images. A size match is only a hint
 //! until the entire locked file has been hashed.
-use crate::{Firmware, bootcfg, iso::Iso};
+use crate::{Firmware, bootcfg, iso::Iso, windows};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,7 +20,7 @@ pub enum InstallerId {
     Ubuntu,
     #[serde(rename = "Fedora-Workstation-Live-45-1.4.x86_64")]
     Fedora,
-    /// Any other Linux image, described by the VM's `CustomIso`.
+    /// Any other image, described by the VM's `CustomIso`.
     #[serde(rename = "other")]
     Other,
 }
@@ -38,7 +38,7 @@ pub struct CustomIso {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Candidate {
     Catalog(InstallerId),
-    /// A bootable Linux image outside the catalog, with its volume label.
+    /// A bootable image outside the catalog, with its volume label or name.
     Custom(String),
 }
 
@@ -50,6 +50,8 @@ pub struct Detected {
     pub direct: bool,
     /// It has a boot loader for UEFI firmware.
     pub uefi: bool,
+    /// It installs Windows.
+    pub windows: Option<windows::Media>,
 }
 
 impl Detected {
@@ -58,6 +60,7 @@ impl Detected {
             image: Candidate::Catalog(id),
             direct: true,
             uefi: true,
+            windows: None,
         }
     }
 
@@ -189,6 +192,19 @@ fn verify(mut file: File, image: &Installer) -> Result<File> {
     Ok(file)
 }
 
+/// Open the ISO with the drivers for Windows.
+pub fn open_drivers(path: &Path) -> Result<File> {
+    let image = &windows::DRIVERS;
+    let file = lock(path).with_context(|| format!("{} is missing", image.short_name))?;
+    ensure!(
+        file.metadata()?.len() == image.size_bytes,
+        "This is not the file {}. Download it from {}",
+        image.filename,
+        image.download_url
+    );
+    verify(file, image)
+}
+
 fn candidate(path: &Path, file: &File) -> Result<Detected> {
     if let Some(id) = InstallerId::candidate(file.metadata()?.len()) {
         return Ok(Detected::catalog(id));
@@ -204,7 +220,15 @@ fn candidate(path: &Path, file: &File) -> Result<Detected> {
             image.filename
         );
     }
-    let iso = Iso::open(file).context("This file is not a Linux installation ISO")?;
+    if let Some(media) = windows::detect(file)? {
+        return Ok(Detected {
+            image: Candidate::Custom(media.name.into()),
+            direct: false,
+            uefi: true,
+            windows: Some(media),
+        });
+    }
+    let iso = Iso::open(file).context("This file is not an installation ISO")?;
     iso.check_complete()?;
     let uefi = iso.has_efi_partition().unwrap_or_else(|error| {
         tracing::warn!(%error, "ignoring the partitions of an ISO");
@@ -230,6 +254,7 @@ fn candidate(path: &Path, file: &File) -> Result<Detected> {
         image: Candidate::Custom(label.into_owned()),
         direct,
         uefi,
+        windows: None,
     })
 }
 
@@ -239,16 +264,19 @@ pub fn detect_iso(path: &Path) -> Result<Detected> {
 }
 
 /// Identify and hash an image for a new VM. A file that looks like a catalog
-/// image must match its checksum, even if unverified images are allowed.
+/// image must match its checksum, even if unverified images are allowed. The
+/// last value tells whether it installs Windows.
 pub fn identify_iso(
     path: &Path,
     allow_unverified: bool,
     firmware: Firmware,
-) -> Result<(InstallerId, Option<CustomIso>)> {
+) -> Result<(InstallerId, Option<CustomIso>, bool)> {
     let mut file = lock(path)?;
     let detected = candidate(path, &file)?;
+    let windows = detected.windows.is_some();
     if !detected.supports(firmware) {
         match firmware {
+            Firmware::Direct if windows => bail!(windows::NEEDS_UEFI),
             Firmware::Direct => bail!("{NEEDS_UEFI} Use --firmware uefi for it."),
             Firmware::Uefi => bail!(NEEDS_DIRECT),
         }
@@ -256,7 +284,7 @@ pub fn identify_iso(
     match detected.image {
         Candidate::Catalog(id) => {
             verify(file, id.image().unwrap())?;
-            Ok((id, None))
+            Ok((id, None, false))
         }
         Candidate::Custom(label) => {
             ensure!(
@@ -268,7 +296,7 @@ pub fn identify_iso(
                 size_bytes: file.metadata()?.len(),
                 sha256: digest(&mut file)?,
             };
-            Ok((InstallerId::Other, Some(custom)))
+            Ok((InstallerId::Other, Some(custom), windows))
         }
     }
 }
@@ -376,6 +404,7 @@ mod tests {
             image: Candidate::Custom("Example 1.0".into()),
             direct: true,
             uefi: false,
+            windows: None,
         };
         assert_eq!(detect_iso(&path)?, expected);
         let error = identify_iso(&path, true, Firmware::Uefi).unwrap_err();
@@ -388,7 +417,7 @@ mod tests {
         let error = identify_iso(&path, false, Firmware::Direct).unwrap_err();
         let error = error.to_string();
         assert!(error.contains("--allow-unverified"), "{error}");
-        let (id, custom) = identify_iso(&path, true, Firmware::Direct)?;
+        let (id, custom, _) = identify_iso(&path, true, Firmware::Direct)?;
         let custom = custom.unwrap();
         assert_eq!((id, custom.sha256.len()), (InstallerId::Other, 64));
         assert_eq!(custom.size_bytes, std::fs::metadata(&path)?.len());
@@ -422,6 +451,19 @@ mod tests {
         identify_iso(&moved, true, Firmware::Uefi)?;
         let error = identify_iso(&moved, true, Firmware::Direct).unwrap_err();
         assert!(error.to_string().contains("--firmware uefi"), "{error}");
+
+        // Windows only starts with UEFI firmware.
+        std::fs::write(&moved, windows::tests::image(9, 26100, "Client"))?;
+        let found = detect_iso(&moved)?;
+        assert_eq!(found.firmware(), Firmware::Uefi);
+        assert!(found.windows.is_some() && !found.supports(Firmware::Direct));
+        let (id, custom, windows) = identify_iso(&moved, true, Firmware::Uefi)?;
+        assert_eq!((id, windows), (InstallerId::Other, true));
+        assert_eq!(custom.unwrap().label, "Windows 11");
+        let error = identify_iso(&moved, true, Firmware::Direct).unwrap_err();
+        assert_eq!(error.to_string(), windows::NEEDS_UEFI);
+        assert!(open_drivers(&moved).is_err());
+
         std::fs::write(&moved, b"text")?;
         for firmware in Firmware::ALL {
             assert!(identify_iso(&moved, true, firmware).is_err());

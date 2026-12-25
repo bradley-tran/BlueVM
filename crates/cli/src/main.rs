@@ -2,9 +2,9 @@ use anyhow::{Result, ensure};
 use bluevm_core::{
     AudioMode, ClipboardMode, DEFAULT_CPUS, DISCARD_WARNING, DisplayMode, ERROR, Edit, Firmware,
     Forward, GUEST_SHARE_ROOT, INSTALLERS, Library, MAX_CPUS, Network, NetworkMode, Resolution,
-    Resources, SharedFolder, UEFI_WARNING, UNVERIFIED_WARNING, Vm,
+    Resources, SharedFolder, UEFI_WARNING, Vm,
     control::{self, Action, Applied},
-    cpu_warning, size_label,
+    cpu_warning, detect_iso, size_label, windows,
 };
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -35,7 +35,7 @@ enum Command {
     Snapshot(snapshot::Command),
     /// Copy a stopped installation or snapshot to an independent VM.
     Clone(cloning::Args),
-    /// Manage host–guest shared folders (mounted at /mnt/shared).
+    /// Manage host–guest shared folders (mounted at /mnt/shared in Linux guests).
     #[command(subcommand)]
     Share(share::Command),
     /// Manage port forwards from 127.0.0.1 to the guest.
@@ -48,16 +48,19 @@ enum Command {
         name: String,
         #[arg(long)]
         iso: PathBuf,
-        /// Use a Linux ISO that is not listed by `images`.
+        /// ISO with the drivers for a Windows guest. `images` has its download link.
+        #[arg(long, value_name = "ISO")]
+        drivers: Option<PathBuf>,
+        /// Use a Windows or Linux ISO that BlueVM cannot verify.
         #[arg(long)]
         allow_unverified: bool,
-        /// Start Linux directly, or let UEFI firmware start what the disk has. Cannot change later.
-        #[arg(long, default_value = "direct", value_name = "direct|uefi")]
-        firmware: Firmware,
-        /// Number of virtual CPUs (1–8).
-        #[arg(long, default_value_t = DEFAULT_CPUS, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
-        cpus: u32,
-        /// RAM in MiB (defaults to 6144 for Ubuntu, 4096 for other guests).
+        /// Start Linux directly, or let UEFI firmware start what the disk has. Cannot change later. [default: uefi for Windows, direct for other guests]
+        #[arg(long, value_name = "direct|uefi")]
+        firmware: Option<Firmware>,
+        /// Number of virtual CPUs (1–8). [default: 4 for Windows, 2 for other guests]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
+        cpus: Option<u32>,
+        /// RAM in MiB. [default: 6144 for Windows and Ubuntu, 4096 for other guests]
         #[arg(long)]
         memory: Option<u32>,
         /// Virtual display adapter (gpu or framebuffer).
@@ -76,9 +79,9 @@ enum Command {
             value_name = "bidirectional|host-to-guest|guest-to-host|off"
         )]
         clipboard: ClipboardMode,
-        /// Sparse disk capacity in GiB.
-        #[arg(long, default_value_t = 32)]
-        disk: u32,
+        /// Sparse disk capacity in GiB. [default: 64 for Windows, 32 for other guests]
+        #[arg(long)]
+        disk: Option<u32>,
         /// Use user-mode IPv4 NAT or leave the VM offline.
         #[arg(long, default_value = "nat", value_name = "nat|off")]
         network: NetworkMode,
@@ -193,10 +196,8 @@ async fn details(lib: &Library, vm: &Vm) -> serde_json::Value {
 fn warn_resources(vm: &Vm, json: bool) {
     for warning in [
         cpu_warning(vm.cpus),
-        vm.installer_id
-            .warning(vm.cpus, vm.memory_mib, vm.disk_gib)
-            .map(str::to_owned),
-        (vm.custom_iso.is_some() && !vm.installed).then(|| UNVERIFIED_WARNING.to_owned()),
+        vm.resource_warning().map(str::to_owned),
+        vm.image_warning().map(str::to_owned),
     ]
     .into_iter()
     .flatten()
@@ -241,6 +242,9 @@ async fn show(lib: &Library, vm: &Vm, json: bool) {
         lib.dir(vm.id).display(),
         vm.iso.display()
     );
+    if let Some(windows) = vm.windows.as_ref().filter(|w| !w.ready) {
+        println!("Drivers    {}", windows.drivers.display());
+    }
     println!("Guest      {}", vm.guest_name());
     if let Some(custom) = &vm.custom_iso {
         println!("SHA-256    {}  (unverified)", custom.sha256);
@@ -271,11 +275,15 @@ async fn show(lib: &Library, vm: &Vm, json: bool) {
         println!("Shares     None");
     } else {
         println!(
-            "Shares     {} configured  ({GUEST_SHARE_ROOT})",
-            vm.shares.len()
+            "Shares     {} configured  ({})",
+            vm.shares.len(),
+            match vm.windows {
+                Some(_) => "needs WinFsp in the guest",
+                None => GUEST_SHARE_ROOT,
+            }
         );
         for share in &vm.shares {
-            println!("Share      {share}");
+            println!("Share      {}", share::line(vm, share));
         }
     }
     if let Some(saved) = &vm.suspended {
@@ -299,24 +307,37 @@ fn confirm(name: &str, canceled: &'static str) -> Result<()> {
 async fn execute(args: Args) -> Result<()> {
     let json = args.json;
     if matches!(args.command, Command::Doctor) {
-        control::doctor()?;
+        let missing = control::doctor()?;
         if json {
-            println!("{}", json!({"whp":true,"guest_serial":true}))
+            let windows = missing.is_none();
+            println!(
+                "{}",
+                json!({"whp":true,"guest_serial":true,"windows_guests":windows})
+            )
         } else {
-            println!("Windows Hypervisor Platform ready. Serial guest test passed.")
+            println!("Windows Hypervisor Platform ready. Serial guest test passed.");
+            println!(
+                "{}",
+                missing.as_deref().unwrap_or("Windows guests can run.")
+            );
         }
         return Ok(());
     }
     if matches!(args.command, Command::Images) {
         if json {
-            println!("{}", json!(INSTALLERS));
+            let images: Vec<_> = INSTALLERS.iter().chain([&windows::DRIVERS]).collect();
+            println!("{}", json!(images));
         } else {
-            for i in &INSTALLERS {
+            for i in INSTALLERS.iter().chain([&windows::DRIVERS]) {
                 println!(
                     "{}\n  {} ({} bytes)\n  SHA-256  {}\n  {}",
                     i.name, i.filename, i.size_bytes, i.sha256, i.download_url
                 );
             }
+            println!(
+                "Windows 11\n  Download the x64 ISO from Microsoft, and the drivers above.\n  {}",
+                windows::DOWNLOAD_PAGE
+            );
         }
         return Ok(());
     }
@@ -333,6 +354,7 @@ async fn execute(args: Args) -> Result<()> {
         Command::Create {
             name,
             iso,
+            drivers,
             allow_unverified,
             firmware,
             cpus,
@@ -354,23 +376,35 @@ async fn execute(args: Args) -> Result<()> {
             for spec in share_rw {
                 shares.push(SharedFolder::parse_spec(&spec, false)?);
             }
-            if firmware == Firmware::Uefi {
+            // `create` reports what is wrong with a file.
+            let is_windows = detect_iso(&iso).is_ok_and(|image| image.windows.is_some());
+            let (default_firmware, default_cpus, default_disk) = if is_windows {
+                let (cpus, disk) = (windows::DEFAULT_CPUS, windows::DEFAULT_DISK_GIB);
+                (Firmware::Uefi, cpus, disk)
+            } else {
+                (Firmware::Direct, DEFAULT_CPUS, 32)
+            };
+            let firmware = firmware.unwrap_or(default_firmware);
+            if is_windows {
+                warn(windows::LICENSE_NOTE, json);
+            } else if firmware == Firmware::Uefi {
                 warn(UEFI_WARNING, json);
             }
             let vm = lib.create(
                 name,
                 iso,
+                drivers,
                 allow_unverified,
                 firmware,
                 Resources {
-                    cpus,
+                    cpus: cpus.unwrap_or(default_cpus),
                     memory_mib: memory,
                     display,
                     resolution,
                     audio,
                     clipboard,
                 },
-                disk,
+                disk.unwrap_or(default_disk),
                 Network {
                     mode: network,
                     forwards: forward,
@@ -642,6 +676,17 @@ mod tests {
     }
 
     #[test]
+    fn windows_arguments() {
+        let args = "bluevm create vm --iso win.iso --drivers virtio-win.iso --firmware uefi";
+        let args = Args::try_parse_from(args.split(' ')).unwrap();
+        assert!(matches!(
+            args.command,
+            Command::Create { drivers: Some(path), firmware: Some(Firmware::Uefi), .. }
+                if path.as_os_str() == "virtio-win.iso"
+        ));
+    }
+
+    #[test]
     fn resource_arguments() {
         let parse = |args: &[&str]| {
             Args::try_parse_from(["bluevm"].into_iter().chain(args.iter().copied()))
@@ -649,7 +694,10 @@ mod tests {
         assert!(matches!(
             parse(&["create", "vm", "--iso", "x"]).unwrap().command,
             Command::Create {
-                cpus: 2,
+                cpus: None,
+                drivers: None,
+                firmware: None,
+                disk: None,
                 memory: None,
                 display: DisplayMode::Gpu,
                 audio: AudioMode::On,
@@ -732,7 +780,7 @@ mod tests {
             parse(&["create", "vm", "--iso", "x", "--cpus", "8"])
                 .unwrap()
                 .command,
-            Command::Create { cpus: 8, .. }
+            Command::Create { cpus: Some(8), .. }
         ));
         assert!(matches!(
             parse(&["set", "vm", "--cpus", "3"]).unwrap().command,

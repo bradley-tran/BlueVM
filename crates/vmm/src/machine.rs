@@ -1,6 +1,6 @@
 use crate::{
     flash, tables,
-    topology::Clocks,
+    topology::Platform,
     video::{Picture, VRAM},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -14,7 +14,7 @@ use std::{
 };
 use whp::{
     ExitReason, Partition, PartitionConfig, PartitionProperty, ProcessorFeatures, Register64 as R,
-    RegisterSegment as S, RegisterTable, abi::*,
+    RegisterSegment as S, RegisterTable, SyntheticProcessorFeatures, abi::*,
 };
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
@@ -63,11 +63,48 @@ pub fn doctor() -> Result<()> {
         )?,
         "Enable CPU virtualization in firmware and Windows Hypervisor Platform in optionalfeatures.exe, then reboot"
     );
-    let _ = partition(1, None, false)?;
+    let _ = partition(1, None, Platform::Direct)?;
     Ok(())
 }
 
-fn partition(cpus: u32, features: Option<ProcessorFeatures>, uefi: bool) -> Result<Partition> {
+/// Hyper-V features that Windows needs, or that OVMF needs to accept them.
+///
+/// Returns the first bank of `SyntheticProcessorFeatures`. There is no other.
+pub fn hyper_v_features() -> Result<u64> {
+    use WHV_SYNTHETIC_PROCESSOR_FEATURES as F;
+    let offered = whp::capabilities::synthetic_processor_features()?.bank0;
+    let required = F::HypervisorPresent
+        | F::Hv1
+        | F::AccessPartitionReferenceCounter
+        | F::AccessPartitionReferenceTsc
+        | F::AccessHypercallRegs
+        | F::AccessVpIndex
+        | F::AccessSynicRegs
+        | F::AccessSyntheticTimerRegs
+        | F::AccessIntrCtrlRegs
+        | F::AccessFrequencyRegs;
+    ensure!(
+        offered.0 & required.0 == required.0,
+        "This version of Windows does not offer the Hyper-V features that Windows guests need."
+    );
+    let useful = F::AccessVpRunTimeReg
+        | F::AccessGuestIdleReg
+        | F::FastHypercallOutput
+        | F::ExtendedProcessorMasks
+        | F::SyntheticClusterIpi
+        | F::NotifyLongSpinWait
+        | F::QueryNumaDistance
+        | F::TbFlushHypercalls
+        | F::EnableExtendedGvaRangesForFlushVirtualAddressList
+        | F::DirectSyntheticTimers;
+    Ok(required.0 | useful.0 & offered.0)
+}
+
+fn partition(
+    cpus: u32,
+    features: Option<ProcessorFeatures>,
+    platform: Platform,
+) -> Result<Partition> {
     ensure!(
         (1..=bluevm_core::MAX_CPUS).contains(&cpus),
         "invalid CPU count"
@@ -82,7 +119,7 @@ fn partition(cpus: u32, features: Option<ProcessorFeatures>, uefi: bool) -> Resu
         WHvX64LocalApicEmulationModeXApic,
     ))?;
     let mut exits = WHV_EXTENDED_VM_EXITS::X64CpuidExit;
-    if uefi {
+    if platform != Platform::Direct {
         exits |= WHV_EXTENDED_VM_EXITS::X64MsrExit;
         config.set_property(PartitionProperty::X64MsrExitBitmap(
             WHV_X64_MSR_EXIT_BITMAP::UnhandledMsrs,
@@ -94,7 +131,14 @@ fn partition(cpus: u32, features: Option<ProcessorFeatures>, uefi: bool) -> Resu
             .set_property(PartitionProperty::ProcessorFeatures(features))
             .context("limit the processor features to those that the guest knows")?;
     }
-    let leaves = crate::topology::leaves(whp::capabilities::processor_vendor()?, uefi);
+    if let Platform::HyperV(bank) = platform {
+        let mut features = SyntheticProcessorFeatures::default();
+        features.bank0.0 = bank;
+        config
+            .set_property(PartitionProperty::SyntheticProcessorFeatures(features))
+            .context("turn on the Hyper-V features")?;
+    }
+    let leaves = crate::topology::leaves(whp::capabilities::processor_vendor()?, platform);
     config.set_property(PartitionProperty::CpuidExitList(&leaves))?;
     let p = config.create().context("set up WHP partition")?;
     for i in 0..cpus {
@@ -351,8 +395,7 @@ pub struct Machine {
     pub partition: Arc<Partition>,
     pub ram: Ram,
     pub cpus: u32,
-    /// Only for UEFI firmware, which cannot measure them.
-    pub clocks: Option<Clocks>,
+    pub platform: Platform,
     mappings: Mutex<Mappings>,
 }
 impl Drop for Machine {
@@ -366,19 +409,22 @@ impl Drop for Machine {
 }
 impl Machine {
     pub fn new(mib: u32, cpus: u32, mode: Resolution) -> Result<Self> {
-        Self::with_features(mib, cpus, mode, None, None)
+        Self::with_features(mib, cpus, mode, None, Platform::Direct)
     }
     pub fn with_features(
         mib: u32,
         cpus: u32,
         mode: Resolution,
         features: Option<ProcessorFeatures>,
-        clocks: Option<Clocks>,
+        platform: Platform,
     ) -> Result<Self> {
         ensure!((8..=16384).contains(&mib), "invalid RAM size");
-        let flash = if clocks.is_some() { flash::SIZE } else { 0 };
+        let flash = match platform {
+            Platform::Direct => 0,
+            Platform::Uefi(_) | Platform::HyperV(_) => flash::SIZE,
+        };
         let ram = Ram::with_display((mib as usize) << 20, mode, flash)?;
-        let partition = partition(cpus, features, clocks.is_some()).with_context(|| {
+        let partition = partition(cpus, features, platform).with_context(|| {
             format!("WHP could not configure {cpus} vCPU(s). Check virtualization support or try fewer vCPUs")
         })?;
         ram.map(&partition)?;
@@ -386,7 +432,7 @@ impl Machine {
             partition: Arc::new(partition),
             ram,
             cpus,
-            clocks,
+            platform,
             mappings: Default::default(),
         })
     }

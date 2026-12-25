@@ -94,15 +94,14 @@ impl fmt::Display for SharedFolder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}  ({})  {} → {}",
+            "{}  ({})  {}",
             self.name,
             if self.read_only {
                 "read-only"
             } else {
                 "read-write"
             },
-            self.path.display(),
-            self.guest_path()
+            self.path.display()
         )
     }
 }

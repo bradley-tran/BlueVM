@@ -373,7 +373,7 @@ mod tests {
                 .err(),
             lib.set_resources(id, None, None, None, None, None, None, Some(32))
                 .err(),
-            lib.settings(id, resources, 32, None, vm.network.clone(), vec![])
+            lib.settings(id, resources, 32, None, None, vm.network.clone(), vec![])
                 .err(),
             lib.apply(id, Edit::AddShare(share)).err(),
             lib.apply(id, Edit::RemoveShare("x".into())).err(),

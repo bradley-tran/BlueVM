@@ -1,5 +1,18 @@
 # Revision history of BlueVM
 
+## 0.22.0 -- 2026-12-25
+
+- **Install and run Windows 11.** Choose its ISO in **New VM**, together with the ISO that has the drivers for BlueVM's devices. BlueVM recognizes Windows, suggests suitable settings, and installs the drivers and guest tools during the installation. See [Windows 11 guests](README.md#windows-11-guests).
+- Windows guests have the same functions as Linux guests: port forwards, resizing, the seamless pointer, clipboard, sound, suspend, snapshots, clones and **Reclaim space**. Shared folders need WinFsp in the guest.
+- **There is no TPM and no Secure Boot. BlueVM skips Setup's check for them, and Microsoft does not support such installations.** You need your own Windows license. Leave BitLocker off, because saved memory would contain the key.
+- Pass the drivers to `bluevm create` with `--drivers <iso>`. For a Windows ISO, `--firmware`, `--cpus`, `--memory` and `--disk` have their own defaults. `bluevm images` lists the drivers, and `bluevm doctor` says whether the PC can run Windows guests.
+- **Start Debian directly in about 9 seconds instead of 19**, until it answers over the network. The verified Debian image drew its first messages without a cache, which took most of that time. Its text consoles are now also visible with **Virtio GPU**.
+- Fix images that arrive in the guest shifted by three pixels, with three colored ones in the lower left corner. This concerned images that a Windows program copies in an older format.
+- Fix a VM that stops with `MMIO decode failed` and `truncated MMIO instruction`. The guest had an instruction for a device that began at the end of one memory page and continued on the next. Whether a guest has one depends on its kernel and drivers, so an update could bring it.
+- Fix the clock chip of VMs with UEFI firmware, which reported an empty battery. The firmware's time service failed because of that.
+- **v0.21 and older stop listing the whole library once it contains a VM with Windows.** Without such a VM, you can still go back to v0.21.
+- VMs that you suspended with v0.16 or newer resume in v0.22. Existing VMs need no changes.
+
 ## 0.21.0 -- 2026-12-25
 
 - **Start VMs with UEFI firmware.** Choose **UEFI** under **Firmware** in **New VM**, or pass `--firmware uefi` to `bluevm create`. The guest then shows its own boot menu, for example to go back to an older kernel. The console passes keys to it without a click. See [UEFI firmware](README.md#uefi-firmware).

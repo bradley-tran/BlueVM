@@ -32,11 +32,16 @@ pub struct SavedFirmware {
 impl Firmware {
     /// Prepare the machine to start with these variables. The guest finds
     /// `strings` in its SMBIOS tables.
-    pub fn start(m: &Machine, vars: &Path, strings: &[String]) -> Result<Self> {
+    pub fn start(
+        m: &Machine,
+        vars: &Path,
+        windows: Option<[u8; 16]>,
+        strings: &[String],
+    ) -> Result<Self> {
         let flash = Flash::load(&m.ram, CODE, vars)?;
         m.enter_firmware()?;
         Ok(Self {
-            config: config(m, strings),
+            config: config(m, windows, strings),
             flash,
         })
     }
@@ -83,7 +88,7 @@ pub fn prepare(vars: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn config(m: &Machine, strings: &[String]) -> FwCfg {
+fn config(m: &Machine, windows: Option<[u8; 16]>, strings: &[String]) -> FwCfg {
     let low = m.ram.len.min(LOW_LIMIT);
     let mut e820 = Vec::new();
     for (address, len, kind) in [
@@ -98,13 +103,18 @@ fn config(m: &Machine, strings: &[String]) -> FwCfg {
         }
     }
     // The system disk comes before the installation ISO.
-    let order = b"/pci@i0cf8/scsi@1/disk@0,0\n/pci@i0cf8/scsi@2/disk@0,0\n\0";
+    let order: &[u8] = match windows {
+        Some(_) => {
+            b"/pci@i0cf8/pci8086,2922@1/drive@0/disk@0\n/pci@i0cf8/pci8086,2922@1/drive@1/disk@0\n\0"
+        }
+        None => b"/pci@i0cf8/scsi@1/disk@0,0\n/pci@i0cf8/scsi@2/disk@0,0\n\0",
+    };
     let mut files = vec![
         ("etc/e820", e820),
         ("etc/boot-menu-wait", MENU_WAIT_MS.to_le_bytes().to_vec()),
         ("bootorder", order.to_vec()),
     ];
-    files.extend(tables::files(m.ram.len, m.cpus, strings));
+    files.extend(tables::files(m.ram.len, m.cpus, windows, strings));
     FwCfg::new(m.cpus, files)
 }
 

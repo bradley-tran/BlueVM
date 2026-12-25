@@ -174,7 +174,7 @@ fn word(m: &Machine, addr: u64) -> u32 {
 fn board(m: &Machine) -> Result<Board> {
     let pci = pci::Pci::new(
         bluevm_core::Disk::raw(tempfile::tempfile()?)?,
-        None,
+        crate::pci::Drives::Virtio(None),
         None,
         None,
         None,
@@ -273,7 +273,7 @@ fn whp_save_restore() -> Result<()> {
             let (exit, old) = run_until(&m, board(&m)?, true)?;
             assert_eq!(exit, Exit::Suspended);
             m.partition.suspend_time()?;
-            let saved = vcpu::save(&m.partition, cpus)?;
+            let saved = vcpu::save(&m.partition, cpus, None)?;
             let json = serde_json::to_string(&saved)?;
             eprintln!("{} bytes of vCPU state", json.len());
             let mut memory = vec![0; m.ram.len];
@@ -317,7 +317,7 @@ fn whp_save_restore() -> Result<()> {
                 cpus,
                 &serde_json::from_str::<Vec<_>>(&json)?,
             )?;
-            let again = vcpu::save(&new.partition, cpus)?;
+            let again = vcpu::save(&new.partition, cpus, None)?;
             for (a, b) in saved.iter().zip(&again) {
                 for line in a.diff(b) {
                     eprintln!("restored difference: {line}");
@@ -633,6 +633,7 @@ pub(super) fn live_vm(
     let vm = lib.create(
         "Work".into(),
         iso.into(),
+        None,
         false,
         firmware(),
         bluevm_core::Resources {
@@ -839,6 +840,7 @@ fn live_busy_host() -> Result<()> {
         let vm = lib.create(
             "Busy".into(),
             iso.into(),
+            None,
             true,
             bluevm_core::Firmware::Direct,
             bluevm_core::Resources {

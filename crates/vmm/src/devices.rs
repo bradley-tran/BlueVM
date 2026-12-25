@@ -20,6 +20,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 
 /// Time since the VM started, without the time it was suspended. Unlike an
 /// `Instant` it can continue after the host has restarted.
@@ -331,6 +332,8 @@ pub struct Board {
     speaker: u8,
     ps: Ps2,
     clock: Clock,
+    /// The clock chip shows local time, as Windows expects it.
+    pub local_time: bool,
     pm_status: u16,
     pm_enable: u16,
     pub exit: Option<Exit>,
@@ -365,7 +368,6 @@ impl Board {
         let mut rtc = [0; 128];
         rtc[0xa] = 0x26;
         rtc[0xb] = 2;
-        rtc[0xd] = 128;
         rtc[0x14] = 2;
         Self {
             pci,
@@ -389,6 +391,7 @@ impl Board {
                 base: Duration::ZERO,
                 since: Some(Instant::now()),
             },
+            local_time: false,
             pm_status: 0,
             pm_enable: 0,
             exit: None,
@@ -579,8 +582,14 @@ impl Board {
 
     fn rtc_read(&self) -> u8 {
         let mut now = windows_sys::Win32::Foundation::SYSTEMTIME::default();
-        // SAFETY: GetSystemTime fills one writable SYSTEMTIME.
-        unsafe { windows_sys::Win32::System::SystemInformation::GetSystemTime(&mut now) };
+        // SAFETY: both functions fill one writable SYSTEMTIME.
+        unsafe {
+            if self.local_time {
+                GetLocalTime(&mut now);
+            } else {
+                GetSystemTime(&mut now);
+            }
+        }
         let v = match self.cmos {
             0 => now.wSecond,
             2 => now.wMinute,
@@ -590,6 +599,12 @@ impl Board {
             8 => now.wMonth,
             9 => now.wYear % 100,
             0x32 => now.wYear / 100,
+            // Nobody can change these on a real chip: no update is in progress,
+            // no alarm is waiting, and the battery is good. UEFI firmware
+            // writes to all of them, and does not tell the time without them.
+            0xa => return self.rtc[0xa] & 0x7f,
+            0xc => return 0,
+            0xd => return 0x80,
             n => return self.rtc[n as usize],
         } as u8;
         if self.rtc[0xb] & 4 == 0 {
@@ -765,19 +780,35 @@ mod tests {
     use super::*;
 
     fn new_board(cpus: u32) -> Result<Board> {
+        board_with(cpus, None)
+    }
+
+    fn board_with(cpus: u32, gpu: Option<crate::gpu::Gpu>) -> Result<Board> {
         let pci = Pci::new(
             bluevm_core::Disk::raw(tempfile::tempfile()?)?,
+            crate::pci::Drives::Virtio(None),
             None,
             None,
             None,
-            None,
-            None,
+            gpu,
             crate::serial::Serial::new(None, Default::default()),
             cpus,
             Arc::new(|| {}),
         )?;
         let sink = Arc::new(crate::ioapic::TestSink::new());
         Ok(Board::new(pci, tempfile::tempfile()?, sink))
+    }
+
+    #[test]
+    fn the_clock_chip_stays_valid() -> Result<()> {
+        let ram = Ram::new(8 << 20)?;
+        let mut board = new_board(1)?;
+        for (register, value) in [(0xa, 0x26), (0xc, 0), (0xd, 0x80)] {
+            board.io(&ram, 0x70, 1, Some(register))?;
+            board.io(&ram, 0x71, 1, Some(value ^ 0x80))?;
+            assert_eq!(board.io(&ram, 0x71, 1, None)?, value);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1024,6 +1055,110 @@ mod tests {
         // A VM keeps its kind of firmware.
         let saved = serde_json::from_slice(&saved)?;
         assert!(direct.restore(saved, Vec::new(), &ram).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn one_display_has_a_framebuffer_and_a_virtio_adapter() -> Result<()> {
+        use crate::{firmware::prepare, gpu::Gpu};
+        let ram = Ram::new(1 << 20)?;
+        let dir = tempfile::tempdir()?;
+        let vars = dir.path().join("vars.fd");
+        prepare(&vars)?;
+        ram.put_flash(0, &std::fs::read(&vars)?)?;
+        let new = || -> Result<Board> {
+            let gpu = Gpu::new(Default::default(), 96, false).with_framebuffer();
+            let mut board = board_with(1, Some(gpu))?;
+            let video = Some(Video::new(Default::default()));
+            board.use_firmware(Firmware::resume(&ram, &vars)?, video, &ram);
+            Ok(board)
+        };
+        let mut board = new()?;
+        let mut get = |at: u32| register(&mut board, &ram, 7, at, None);
+        // A VGA adapter with the IDs of a virtio display.
+        assert_eq!(get(0), 0x1050_1af4);
+        assert_eq!(get(8) >> 8, 0x03_0000);
+        assert_eq!(get(0x2c) & 0xffff, 0x1af4);
+        // The virtio registers and MSI-X are in the fifth window.
+        let mut at = get(0x34) & 0xff;
+        let mut kinds = Vec::new();
+        while at != 0 {
+            let capability = get(at);
+            match capability & 0xff {
+                9 => {
+                    kinds.push(capability >> 24);
+                    assert_eq!(get(at + 4) & 0xff, 4);
+                    assert_eq!(get(at + 8) & !0xff, 0x400);
+                }
+                0x11 => assert_eq!((get(at + 4) & 7, get(at + 8) & 7), (4, 4)),
+                other => panic!("capability {other:#x}"),
+            }
+            at = capability >> 8 & 0xff;
+        }
+        kinds.sort();
+        assert_eq!(kinds, [1, 2, 3, 4, 5]);
+
+        // The sizes of the windows, and then their places.
+        let windows = [
+            (0x10, 0xff00_0008, 0xc100_0000),
+            (0x14, 0, 0),
+            (0x18, 0xffff_f000, 0xc200_0000),
+            (0x1c, 0, 0),
+            (0x20, 0xffff_f000, 0xc200_1000),
+            (0x24, 0, 0),
+        ];
+        for (at, size, address) in windows {
+            assert_eq!(register(&mut board, &ram, 7, at, None) & !15, 0, "{at:#x}");
+            let probed = register(&mut board, &ram, 7, at, Some(u32::MAX));
+            assert_eq!(probed, size, "{at:#x}");
+            register(&mut board, &ram, 7, at, Some(address));
+            let flags = size & 15;
+            assert_eq!(register(&mut board, &ram, 7, at, None), address | flags);
+        }
+        assert!(board.mappings().unwrap().video.is_none());
+        register(&mut board, &ram, 7, 4, Some(7));
+        assert_eq!(register(&mut board, &ram, 7, 4, None) & 7, 7);
+        assert_eq!(board.mappings().unwrap().video, Some(0xc100_0000));
+
+        // Each window answers, and only as itself.
+        let mut word = [0; 2];
+        assert!(board.mmio(&ram, 0xc200_0500, &mut word, false).is_ok());
+        assert_eq!(u16::from_le_bytes(word) & 0xfff0, 0xb0c0);
+        board.mmio(&ram, 0xc200_1000, &mut 0xfee0_0000u32.to_le_bytes(), true)?;
+        let mut entry = [0; 4];
+        board.mmio(&ram, 0xc200_1000, &mut entry, false)?;
+        assert_eq!(u32::from_le_bytes(entry), 0xfee0_0000);
+        // The driver finds the display in the same window, and next to the
+        // interrupts.
+        board.mmio(&ram, 0xc200_1414, &mut [1], true)?;
+        let status = |board: &mut Board| -> Result<u8> {
+            let mut byte = [0];
+            board.mmio(&ram, 0xc200_1414, &mut byte, false)?;
+            Ok(byte[0])
+        };
+        assert_eq!(status(&mut board)?, 1);
+
+        // Both halves survive a suspend.
+        for (index, value) in [(1, 800u16), (2, 600), (3, 32), (4, 0x41)] {
+            let at = 0xc200_0500 + 2 * index;
+            board.mmio(&ram, at, &mut value.to_le_bytes(), true)?;
+        }
+        board.pause_time();
+        board.quiesce(&ram)?;
+        let saved = serde_json::to_vec(&board.save()?)?;
+        let blobs = |board: &Board| board.pci.blobs().iter().map(|b| b.to_vec()).collect();
+        let pixels: Vec<_> = blobs(&board);
+        let mut board = new()?;
+        board.restore(serde_json::from_slice(&saved)?, pixels.clone(), &ram)?;
+        let picture = board.pci.video.as_ref().and_then(Video::picture).unwrap();
+        assert_eq!((picture.width, picture.height), (800, 600));
+        assert_eq!(board.mappings().unwrap().video, Some(0xc100_0000));
+        assert_eq!(status(&mut board)?, 1);
+        // A display without the framebuffer is another device.
+        let mut other = board_with(1, Some(Gpu::new(Default::default(), 96, false)))?;
+        other.use_firmware(Firmware::resume(&ram, &vars)?, None, &ram);
+        let saved = serde_json::from_slice(&saved)?;
+        assert!(other.restore(saved, pixels, &ram).is_err());
         Ok(())
     }
 }

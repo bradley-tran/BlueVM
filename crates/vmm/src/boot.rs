@@ -386,9 +386,11 @@ const CMD: u64 = 0x20000;
 fn cmdline(installer: InstallerId, _cpus: u32, display: DisplayMode, boot_args: &str) -> String {
     // Virtio GPU requires kernel mode setting on every guest (omitting nomodeset).
     // In software framebuffer mode, Debian keeps vesafb while the others use simpledrm.
+    // By default vesafb does not cache its writes at all, and then every scrolled
+    // line of text takes 65 ms.
     let graphics = match (display, installer) {
         (DisplayMode::Gpu, _) => "",
-        (DisplayMode::Framebuffer, InstallerId::Debian) => "nomodeset ",
+        (DisplayMode::Framebuffer, InstallerId::Debian) => "nomodeset video=vesafb:mtrr:3 ",
         (DisplayMode::Framebuffer, _) => "",
     };
     // Also without folders, so that the running guest can get some later.
@@ -515,9 +517,11 @@ pub fn load(m: &Machine, boot: &Boot, display: DisplayMode, dpi: u32) -> Result<
     ] {
         p[off..off + 4].copy_from_slice(&v.to_le_bytes());
     }
-    // Outside Debian, simpledrm keeps the VESA framebuffer as a second monitor
-    // alongside our non-VGA virtio GPU. GNOME can put the dock there.
-    if display == DisplayMode::Framebuffer || boot.installer == InstallerId::Debian {
+    // With our non-VGA virtio GPU, Linux would keep this framebuffer as a second
+    // monitor, where GNOME can put the dock. On Debian the text consoles would
+    // stay on it.
+    let reserve_fb = display == DisplayMode::Framebuffer;
+    if reserve_fb {
         // Linux screen_info: VESA linear XRGB8888 framebuffer.
         let fb = m.ram.display;
         p[15] = 0x23;
@@ -533,7 +537,6 @@ pub fn load(m: &Machine, boot: &Boot, display: DisplayMode, dpi: u32) -> Result<
         p[28..32].copy_from_slice(&((fb.mapped_len / 65536) as u32).to_le_bytes());
         p[38..46].copy_from_slice(&[8, 16, 8, 8, 8, 0, 8, 24]);
     }
-    let reserve_fb = display == DisplayMode::Framebuffer || boot.installer == InstallerId::Debian;
     let mut e820 = vec![
         (0usize, 0x9f000, 1u32),
         (0x9f000, 0x61000, 2),
@@ -572,7 +575,7 @@ mod tests {
     fn cmdline_follows_the_display_and_mounts_shares() {
         for (display, nomodeset) in [(DisplayMode::Framebuffer, true), (DisplayMode::Gpu, false)] {
             let cmd = cmdline(InstallerId::Debian, 2, display, "root=UUID=abc ro rootwait");
-            assert_eq!(cmd.contains("nomodeset "), nomodeset);
+            assert_eq!(cmd.contains("nomodeset video=vesafb:mtrr:3 "), nomodeset);
             assert!(
                 cmd.contains("systemd.mount-extra=bluevm:/mnt/shared:virtiofs:defaults,nofail ")
             );

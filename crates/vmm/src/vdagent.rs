@@ -789,6 +789,13 @@ fn parse_dib_header(dib: &[u8]) -> Result<DibHeader> {
             if bi_size >= 56 {
                 a_mask = u32_at(dib, 52);
             }
+            // Windows writes the masks again after the header if it derives
+            // this format from another one.
+            let pixels = u64::from(width) * u64::from(height) * 4;
+            let rest = &dib[bi_size..];
+            if rest.starts_with(&dib[40..52]) && rest.len() as u64 >= pixels + 12 {
+                pixel_offset += 12;
+            }
         } else {
             ensure!(dib.len() >= bi_size + 12, "truncated BI_BITFIELDS masks");
             r_mask = u32_at(dib, bi_size);
@@ -1358,6 +1365,23 @@ mod tests {
         let mut px = vec![0u8; 3];
         r.next_frame(&mut px)?;
         assert_eq!(px, [12, 34, 56]);
+
+        // Windows repeats the masks after a longer header, but others do not.
+        dib_bf[40..44].copy_from_slice(&0x00ff_0000u32.to_le_bytes());
+        dib_bf[48..52].copy_from_slice(&0x0000_00ffu32.to_le_bytes());
+        let mut dib_v5 = dib_bf[..52].to_vec();
+        dib_v5[0..4].copy_from_slice(&124u32.to_le_bytes());
+        dib_v5.resize(124, 0);
+        let mut repeated = dib_v5.clone();
+        repeated.extend_from_slice(&dib_bf[40..52]);
+        // This pixel looks like the first mask.
+        for dib in [&mut dib_v5, &mut repeated] {
+            dib.extend_from_slice(&[0, 0, 255, 0]);
+            let png = dib_to_png(dib)?;
+            let mut r = png::Decoder::new(Cursor::new(&png)).read_info()?;
+            r.next_frame(&mut px)?;
+            assert_eq!(px, [255, 0, 0]);
+        }
 
         // Oversized dimensions rejected.
         let mut bad = vec![0u8; 40];

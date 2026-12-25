@@ -1277,12 +1277,30 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new(initial: Resolution, dpi: u32, replug: bool) -> Self {
-        let pci = PciCore::new(DeviceSpec {
+        Self {
+            pci: PciCore::new(Self::spec(0x80)),
+            state: Transport::new(initial, dpi, replug),
+        }
+    }
+
+    /// Leave room for the windows of `Video` in the same device, and look like
+    /// a VGA adapter, as QEMU's `virtio-vga` does. Firmware and Windows Setup
+    /// use the framebuffer, and the virtio driver takes over from it. The one
+    /// for Windows does not look at I/O windows.
+    pub fn with_framebuffer(self) -> Self {
+        Self {
+            pci: PciCore::in_memory(Self::spec(0), 4),
+            ..self
+        }
+    }
+
+    fn spec(subclass: u8) -> DeviceSpec {
+        DeviceSpec {
             slot: SLOT,
             device_id: 0x1050,
             subsystem_id: 0x0010,
             class: 3,
-            subclass: 0x80,
+            subclass,
             notify_off: NOTIFY,
             notify_len: 4,
             isr_off: ISR,
@@ -1290,10 +1308,6 @@ impl Gpu {
             device_len: DEVICE_LEN as u8,
             num_queues: NUM_QUEUES,
             num_vectors: 1 + NUM_QUEUES,
-        });
-        Self {
-            pci,
-            state: Transport::new(initial, dpi, replug),
         }
     }
 
@@ -1491,8 +1505,26 @@ impl Gpu {
         self.pci.bar1_offset(gpa, len)
     }
 
-    pub fn mmio(&mut self, offset: u64, data: &mut [u8], write: bool, sink: &dyn InterruptSink) {
-        self.pci.mmio(offset, data, write, sink);
+    pub fn mmio(
+        &mut self,
+        ram: &Ram,
+        offset: u64,
+        data: &mut [u8],
+        write: bool,
+        sink: &dyn InterruptSink,
+    ) {
+        let Some(first) = self.pci.register(offset) else {
+            return self.pci.mmio(offset, data, write, sink);
+        };
+        for (i, part) in data.chunks_mut(4).enumerate() {
+            let mut value = [0; 4];
+            value[..part.len()].copy_from_slice(part);
+            let write = write.then_some(u32::from_le_bytes(value));
+            let value = self.access(ram, first + 4 * i, part.len() as u8, write, sink);
+            if write.is_none() {
+                part.copy_from_slice(&value.to_le_bytes()[..part.len()]);
+            }
+        }
     }
 
     pub fn pci(
@@ -1506,7 +1538,7 @@ impl Gpu {
         match self.pci.pci_begin(off, width, write, sink) {
             PciStep::Done(v) => v,
             PciStep::Bar0 { offset, len, data } => {
-                let value = self.io(ram, offset, len, data, sink);
+                let value = self.access(ram, offset, len, data, sink);
                 self.pci.pci_finish(off, width, write.is_some(), value)
             }
         }
@@ -1523,6 +1555,17 @@ impl Gpu {
         if !self.pci.io_enabled() {
             return u32::MAX;
         }
+        self.access(ram, off, width, write, sink)
+    }
+
+    fn access(
+        &mut self,
+        ram: &Ram,
+        off: usize,
+        width: u8,
+        write: Option<u32>,
+        sink: &dyn InterruptSink,
+    ) -> u32 {
         match self
             .state
             .access(&mut self.pci, ram, off, width, write, sink)

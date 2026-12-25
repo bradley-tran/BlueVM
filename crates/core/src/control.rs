@@ -394,7 +394,9 @@ fn runner() -> Result<Command> {
 
 /// Only the runner imports WinHvPlatform.dll. The manager and CLI must still
 /// start and show actionable diagnostics when the optional feature is absent.
-pub fn doctor() -> Result<()> {
+///
+/// Returns why this PC cannot run Windows guests, if so.
+pub fn doctor() -> Result<Option<String>> {
     let output = runner()?.arg("--doctor").output()?;
     ensure!(
         output.status.success(),
@@ -402,7 +404,8 @@ pub fn doctor() -> Result<()> {
         output.status,
         String::from_utf8_lossy(&output.stderr).trim()
     );
-    Ok(())
+    let note = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok((!note.is_empty()).then_some(note))
 }
 
 pub async fn start(lib: &Library, id: Uuid) -> Result<()> {

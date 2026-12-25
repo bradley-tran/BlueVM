@@ -15,7 +15,7 @@ cargo test --workspace --locked
 
 The GUI and CLI start the `bluevm-runner.exe` beside them. After changing VM code, run `cargo build --workspace --locked` and start the VM again. Running `cargo run -p bluevm-gui` alone can leave an older runner in place. The debug profile optimizes the virtual machine monitor while keeping debug assertions enabled.
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.21.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.22.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
 ## UEFI firmware
 
@@ -43,6 +43,30 @@ Without firmware, BlueVM passes kernel arguments. UEFI guests get the same infor
 | `systemd.mount-extra`, `tmpfiles.extra`, `systemd-growfs-root.service` | systemd credentials in SMBIOS strings of type 11 |
 
 The chipset looks like Intel's Q35 to the firmware, but only has what OVMF needs: the flash chip, `fw_cfg`, PCI configuration in memory and the power management registers. The **Software framebuffer** is QEMU's `bochs-display` in these VMs.
+
+## Windows guests
+
+A VM with Windows differs from one with Linux and UEFI firmware in these ways. The tables and devices of Linux VMs do not change, which two tests in `tables.rs` check against older versions.
+
+| Part | In Windows VMs |
+| --- | --- |
+| Hypervisor | CPUID and the synthetic registers of Hyper-V, passed on from Windows Hypervisor Platform (`SyntheticProcessorFeatures`): the reference clock, synthetic timers, the synthetic interrupt controller and the local APIC registers. |
+| Disk and ISOs | One AHCI controller (`ahci.rs`) in slot 1, because Windows has a driver for it. `storage.rs` has the workers, layers and flush policy that it shares with `virtio-blk`. |
+| Display | One device that is a VGA adapter with a framebuffer and `virtio-gpu`, like QEMU's `virtio-vga`. Its virtio registers are in a memory window, because the Windows driver ignores I/O windows. |
+| Sound | Intel HD Audio (`hda.rs`) in slot 5, playback only |
+| Clock chip | Local time instead of UTC |
+
+`windows::detect` recognizes an ISO by its files, which it reads from UDF (`udf.rs`), and by the description of the editions in `install.wim`. Setup asks for a key press before it starts from a CD. Its ISO also has a boot image without that question, `efisys_noprompt.bin`, and the emulated CD shows this one at the place of the other. The file on Windows does not change.
+
+`setup_cd.rs` generates a small CD from the files in `crates/vmm/src/windows`. `Autounattend.xml` sets the two `LabConfig` values that skip the checks for a TPM and Secure Boot, and starts the scripts that install the drivers and tools. In the guest, both write to `C:\Windows\Temp\bluevm.log`, which only administrators can read.
+
+**Synthetic timers and halted processors:** WHP does not wake a halted virtual processor for a synthetic timer that expired while its thread was outside `run`. `cpu.rs` looks for such pending interrupts and wakes the processor.
+
+**Synthetic timers and saved state:** A timer can also expire after the virtual processors have stopped and before the guest's time stops. WHP then reports it as expired, but shows no message and no interrupt for it. If this was the timer that drives the clock of Windows, the guest stood still after a resume, within three suspends under load. `vcpu::renew_timers` therefore starts timers again that expired in the last second before the save.
+
+**Clock:** Windows reads local time from the clock chip, and reads it as the time of its own time zone. The guest agent sets the clock once after each start, so it is also right if the zones differ. The script for the tools sets the time zone of the host as its last step, because Windows sets its own guess a second after the first login. `Serial::agent_answered` only counts an answer, because UEFI firmware opens the agent's port as well.
+
+**Shared folders:** The client in `virtio-win` opens the root of its drive by a lookup of `.`, which the `fuse` crate refuses. `share.rs` answers it before the crate sees it. The root also reports the size of the folder with the most free space, because Windows checks it before it copies.
 
 ## Measuring RAW write performance
 
@@ -172,6 +196,16 @@ The boot checks stop at systemd. For release validation, complete each graphical
 Install Fedora with its default layout and confirm that BlueVM boots it from the separate ext4 `/boot`. Update the kernel, reboot and check `uname -r`. Then choose the older kernel with `sudo grubby --set-default` and confirm that BlueVM follows it. Install Linux Mint and Fedora KDE with `--allow-unverified`. Leave a disk with only a Btrfs partition and confirm that the installer starts again and that `last-error.txt` and the manager explain why. On an installed Fedora and Ubuntu desktop, choose **Shut down** in the manager and confirm that GNOME powers off instead of suspending.
 
 For UEFI firmware, install Debian, Fedora, Ubuntu and a Btrfs distribution with `--firmware uefi`, and Arch Linux with systemd-boot. Start each a second time without its ISO: the firmware then connects all devices, also the shared folder. In a clone of the Arch system, replace the boot loader with a unified kernel image and an entry from `efibootmgr`. In the console, press Esc for the firmware menu, choose an older kernel in GRUB, and suspend and resume in both. Start several VMs while all processors of the host are busy, and check that `current_clocksource` in `/sys/devices/system/clocksource/clocksource0` is `tsc` in each. Fill the variables until `/sys/firmware/efi/efivars` is full, and check after a restart that the firmware cleaned them up and kept the contents. Take a live snapshot, change the boot order and restore the snapshot.
+
+For Windows guests, install Windows 11 with the defaults of `bluevm create`, or in **New VM**. Setup has to start without a key press. After the first login and a restart, check in the guest:
+
+- No device has a problem (`Get-PnpDevice -PresentOnly | ? Status -ne OK`), and the VM has no DVD drives left.
+- The time zone is that of the host, and the clock is right after a start, a resume and a restored snapshot.
+- The desktop follows the size of the console and fullscreen, the pointer is seamless, and text and images can be copied both ways.
+- After the installation of WinFsp and a restart, Explorer shows the shared folders and copies files to them.
+- **Reclaim space**, **Shut down** and a port forward work.
+
+Then test starts with 1, 2, 4, 6 and 8 vCPUs, and on a busy host. Suspend and resume 20 times while a script writes files and compares their checksums, take live snapshots, restore them in mixed order, and finish with `chkdsk C: /scan`. Suspend while sound plays. Windows opens its recovery after several forced stops during the start. Press Enter there and choose **Continue**. For quick checks, add OpenSSH Server under **Optional features** in the guest, and forward a port to it.
 
 Install AlmaLinux, openSUSE Tumbleweed, Arch Linux (`archinstall` with Btrfs), CachyOS, MX Linux and Debian from the network installer with their default partitions, and Ubuntu with LVM. They cover `/boot` on XFS, Btrfs, FAT and ext4, roots on LVM, and GRUB, Limine and Boot Loader Specification menus. For each of them:
 

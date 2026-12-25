@@ -834,6 +834,7 @@ mod tests {
             iso: "unused.iso".into(),
             installed: true,
             uefi: None,
+            windows: None,
             storage: None,
             network: Network::offline(),
             shares,
@@ -899,7 +900,7 @@ mod tests {
         let file = tempfile::tempfile()?;
         let mut no_fs = Pci::new(
             bluevm_core::Disk::raw(file.try_clone()?)?,
-            None,
+            crate::pci::Drives::Virtio(None),
             None,
             None,
             None,
@@ -916,7 +917,7 @@ mod tests {
 
         let mut with_fs = Pci::new(
             bluevm_core::Disk::raw(file)?,
-            None,
+            crate::pci::Drives::Virtio(None),
             None,
             None,
             Some(fs),
@@ -1590,6 +1591,52 @@ mod tests {
         req.extend_from_slice(&size.to_le_bytes());
         req.resize(40, 0);
         req
+    }
+
+    #[test]
+    fn the_drive_of_windows_has_a_size() -> Result<()> {
+        let host = tempfile::tempdir()?;
+        let size = |windows: bool, shares: &[SharedFolder]| {
+            let mut vm = make_vm(shares.to_vec());
+            vm.windows = windows.then(|| bluevm_core::Windows::new("drivers.iso".into()));
+            let device = ShareSession::new(&vm)?.device(Arc::new(|| {}))?;
+            let stat = Guest::new(device)?.ok(FUSE_STATFS, 1, &[]);
+            anyhow::Ok((number(&stat), number(&stat[16..])))
+        };
+        let share = SharedFolder {
+            name: "folder".into(),
+            path: host.path().into(),
+            read_only: false,
+        };
+        assert_eq!(size(false, std::slice::from_ref(&share))?, (0, 0));
+        assert_eq!(size(true, &[])?, (1, 0));
+        let (total, free) = size(true, &[share])?;
+        assert!(0 < free && free < total, "{free} of {total}");
+        Ok(())
+    }
+
+    /// The client of Windows looks up this name to open the root of its drive.
+    #[test]
+    fn a_folder_can_be_looked_up_in_itself() -> Result<()> {
+        let host = tempfile::tempdir()?;
+        fs::create_dir(host.path().join("sub"))?;
+        let share = SharedFolder {
+            name: "folder".into(),
+            path: host.path().into(),
+            read_only: false,
+        };
+        let session = ShareSession::new(&make_vm(vec![share]))?;
+        let mut guest = Guest::new(session.device(Arc::new(|| {}))?)?;
+        assert_eq!(guest.lookup(1, "."), 1);
+        let folder = guest.lookup(1, "folder");
+        assert_eq!(guest.lookup(folder, "."), folder);
+        let sub = guest.lookup(folder, "sub");
+        assert_eq!(guest.lookup(sub, "."), sub);
+        // The parent of a folder stays out of reach.
+        for node in [1, folder, sub] {
+            assert_ne!(guest.call(FUSE_LOOKUP, node, b"..\0").0, 0);
+        }
+        Ok(())
     }
 
     #[test]
