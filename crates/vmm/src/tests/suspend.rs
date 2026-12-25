@@ -371,9 +371,20 @@ mkdir running || exit
 trap 'touch /mnt/shared/work/finished' EXIT
 exec > output 2>&1
 set -ex
+# With UEFI firmware, a variable has to go along with the memory and the disk.
+var=/sys/firmware/efi/efivars/Round-0f8c2f0a-5d0e-4c42-9d2c-3f1f6a3b7c11
+variable() {
+    [ -d /sys/firmware/efi/efivars ] || return 0
+    if [ -e $var ]; then
+        chattr -i $var
+        [ "$(cat $var | tail -c +5)" = "round $1" ]
+    fi
+    printf '\7\0\0\0round %s' $2 > $var
+}
 mkfs.ext4 -qF /dev/vda
 mount /dev/vda /media
 for ((i = 1; ; i++)); do
+    variable $((i - 1)) $i
     n=$((i % 6))
     head -c 48M /dev/urandom > /media/$n
     (cd /media && sha256sum $n > $n.sum)
@@ -431,6 +442,13 @@ pub(super) fn wait(what: &str, seconds: u64, mut done: impl FnMut() -> bool) -> 
 
 /// Open a console in the live guest and run `go` from the shared folder.
 pub(super) fn start_script(tx: &Sender<Input>, work: &Path) -> Result<()> {
+    if firmware() == Firmware::Uefi {
+        // Debian's own boot menu waits until somebody makes a choice.
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_secs(2));
+            press(tx, &[0x1c]);
+        }
+    }
     let mut attempt = Instant::now();
     wait("the guest did not start the workload", 150, || {
         if attempt.elapsed() > Duration::from_secs(12) {
@@ -611,10 +629,12 @@ pub(super) fn live_vm(
     work: &Path,
 ) -> Result<bluevm_core::Uuid> {
     let iso = std::env::var_os("BLUEVM_TEST_ISO").context("BLUEVM_TEST_ISO")?;
+    STRINGS.set(kernel_log());
     let vm = lib.create(
         "Work".into(),
         iso.into(),
         false,
+        firmware(),
         bluevm_core::Resources {
             cpus,
             memory_mib: None,
@@ -820,6 +840,7 @@ fn live_busy_host() -> Result<()> {
             "Busy".into(),
             iso.into(),
             true,
+            bluevm_core::Firmware::Direct,
             bluevm_core::Resources {
                 cpus,
                 memory_mib: None,

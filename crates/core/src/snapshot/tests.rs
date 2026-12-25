@@ -29,6 +29,7 @@ fn setup() -> Result<(tempfile::TempDir, Library, Uuid)> {
         shares: Vec::new(),
         suspended: None,
         expand: false,
+        uefi: None,
         storage: None,
     })?;
     Ok((temp, lib, id))
@@ -364,7 +365,7 @@ fn depth_limit_and_missing_parent() -> Result<()> {
     let vm = lib.get(id)?;
     let mut broken = vm.storage.clone().unwrap();
     broken.active.push(broken.active[0]);
-    assert!(broken.validate().is_err());
+    assert!(broken.validate(None).is_err());
     let path = lib.dir(id).join(disk::filename(vm.active()[0]));
     fs::remove_file(&path)?;
     assert!(lib.acquire(id)?.disk().is_err());
@@ -612,6 +613,146 @@ fn restored_memory_is_used_once_per_restore() -> Result<()> {
     assert_eq!(resume(&lib, id)?, None);
     lib.restore_snapshot(id, snapshot.id, false)?;
     assert!(resume(&lib, id)?.is_some());
+    Ok(())
+}
+
+/// Give the VM UEFI firmware with these variables.
+fn use_uefi(lib: &Library, id: Uuid, vars: &str) -> Result<()> {
+    let mut lease = lib.acquire(id)?;
+    let uefi = Uefi::new();
+    fs::write(lease.dir.join(uefi.file()), vars)?;
+    lease.vm.uefi = Some(uefi);
+    lease.vm.version = 3;
+    lease.save()
+}
+fn vars(lib: &Library, id: Uuid) -> Result<String> {
+    let path = lib.acquire(id)?.vars().context("no UEFI firmware")?;
+    Ok(fs::read_to_string(path)?)
+}
+fn set_vars(lib: &Library, id: Uuid, vars: &str) -> Result<()> {
+    let path = lib.acquire(id)?.vars().context("no UEFI firmware")?;
+    Ok(fs::write(path, vars)?)
+}
+
+#[test]
+fn uefi_variables_go_along_with_the_disk() -> Result<()> {
+    let (_temp, lib, id) = setup()?;
+    use_uefi(&lib, id, "one")?;
+    write(&lib, id, 1)?;
+    check_files(&lib, id)?;
+    let one = lib.create_snapshot(id, "one".into())?;
+    assert_eq!(lib.get(id)?.version, 3);
+    assert_eq!(vars(&lib, id)?, "one");
+    set_vars(&lib, id, "two")?;
+    write(&lib, id, 2)?;
+    suspend(&lib, id, "memory")?;
+    let two = lib.create_snapshot(id, "two".into())?;
+    set_vars(&lib, id, "three")?;
+    check_files(&lib, id)?;
+    for (snapshot, value, content) in [(&two, 2, "two"), (&one, 1, "one"), (&two, 2, "two")] {
+        lib.restore_snapshot(id, snapshot.id, false)?;
+        assert_eq!(vars(&lib, id)?, content);
+        assert_eq!(resume(&lib, id)?.is_some(), value == 2);
+        check(&lib, id, value)?;
+        set_vars(&lib, id, "changed")?;
+        check_files(&lib, id)?;
+    }
+
+    // Consolidating changes neither the variables nor their file.
+    let file = lib.acquire(id)?.vars();
+    lib.compact(id)?;
+    assert_eq!(lib.acquire(id)?.vars(), file);
+    assert_eq!(vars(&lib, id)?, "changed");
+    check_files(&lib, id)?;
+
+    let copy = lib.clone_vm(id, options("Copy", None), proceed)?;
+    let old = lib.clone_vm(id, options("Old", Some(two.id)), proceed)?;
+    for (vm, content) in [(&copy, "changed"), (&old, "two")] {
+        assert_eq!((vm.version, vm.firmware()), (3, crate::Firmware::Uefi));
+        assert_eq!(vars(&lib, vm.id)?, content);
+        check_files(&lib, vm.id)?;
+    }
+    set_vars(&lib, copy.id, "own")?;
+    assert_eq!(vars(&lib, id)?, "changed");
+    lib.delete(copy.id)?;
+    lib.delete_snapshot(id, one.id)?;
+    check_files(&lib, id)?;
+    lib.delete(id)
+}
+
+#[test]
+fn failures_leave_no_uefi_variables_behind() -> Result<()> {
+    let (temp, lib, id) = setup()?;
+    use_uefi(&lib, id, "vars")?;
+    let one = lib.create_snapshot(id, "one".into())?;
+    let block = lib.dir(id).join("vm.tmp");
+    fs::create_dir(&block)?;
+    assert!(lib.create_snapshot(id, "two".into()).is_err());
+    assert!(lib.restore_snapshot(id, one.id, true).is_err());
+    fs::remove_dir(&block)?;
+    check_files(&lib, id)?;
+    let last = |p: CloneProgress| {
+        if p.processed == p.total {
+            Break(())
+        } else {
+            Continue(())
+        }
+    };
+    assert!(lib.clone_vm(id, options("Copy", None), last).is_err());
+    let entries = fs::read_dir(temp.path())?.map(|e| Ok(e?.file_name()));
+    let mut entries = entries.collect::<Result<Vec<_>>>()?;
+    entries.sort();
+    assert_eq!(entries, [id.to_string().as_str(), "inventory.lock"]);
+
+    // Without the file, only the disk is left of the VM.
+    fs::remove_file(lib.acquire(id)?.vars().unwrap())?;
+    for result in [
+        lib.create_snapshot(id, "two".into()).map(drop),
+        lib.clone_vm(id, options("Copy", None), proceed).map(drop),
+    ] {
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("UEFI variables"), "{error}");
+    }
+    lib.restore_snapshot(id, one.id, false)?;
+    assert_eq!(vars(&lib, id)?, "vars");
+    lib.delete(id)
+}
+
+/// Version 0.20 and older must not start such a VM without its firmware.
+#[test]
+fn configuration_version_belongs_to_the_firmware() -> Result<()> {
+    let (_temp, lib, id) = setup()?;
+    lib.create_snapshot(id, "direct".into())?;
+    let direct = lib.get(id)?;
+    let uefi = |vm: &Vm| {
+        let mut vm = vm.clone();
+        vm.uefi = Some(Uefi::new());
+        vm
+    };
+    assert!(uefi(&direct).validate().is_err());
+    let mut mixed = uefi(&direct);
+    mixed.version = 3;
+    assert!(mixed.validate().is_err());
+    let snapshot = |vm: &mut Vm, uefi| vm.storage.as_mut().unwrap().snapshots[0].uefi = uefi;
+    let own = mixed.uefi;
+    snapshot(&mut mixed, own);
+    assert!(mixed.validate().is_err());
+    snapshot(&mut mixed, Some(Uefi::new()));
+    mixed.validate()?;
+    mixed.storage = None;
+    mixed.validate()?;
+    let json = serde_json::to_value(&mixed)?;
+    assert_eq!(
+        json["uefi"],
+        serde_json::json!({"vars": mixed.uefi.unwrap().vars})
+    );
+    for version in [1, 2, 4] {
+        mixed.version = version;
+        assert!(mixed.validate().is_err());
+    }
+    let mut old = direct.clone();
+    old.version = 3;
+    assert!(old.validate().is_err());
     Ok(())
 }
 

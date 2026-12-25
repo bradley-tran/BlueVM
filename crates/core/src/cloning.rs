@@ -1,7 +1,7 @@
-//! A clone is a new version 1 VM. Only the final directory rename makes it visible.
+//! A clone is a new VM without snapshots. Only the final directory rename makes it visible.
 use crate::{
     AudioMode, ClipboardMode, DISK, Disk, DisplayMode, InventoryError, Lease, Library, Network,
-    NetworkMode, Resolution, Uuid, Vm, lock,
+    NetworkMode, Resolution, Uefi, Uuid, Vm, lock,
 };
 use anyhow::{Context, Result, ensure};
 use std::{fs, ops::ControlFlow};
@@ -43,15 +43,15 @@ impl Library {
             original.installed,
             "boot the installed system once and shut down before cloning"
         );
-        let (chain, expand) = match options.snapshot {
-            None => (original.active(), original.expand),
+        let (chain, expand, uefi) = match options.snapshot {
+            None => (original.active(), original.expand, original.uefi),
             Some(id) => {
                 let snapshot = original
                     .snapshots()
                     .iter()
                     .find(|s| s.id == id)
                     .context("snapshot no longer exists")?;
-                (snapshot.chain.as_slice(), snapshot.expand)
+                (snapshot.chain.as_slice(), snapshot.expand, snapshot.uefi)
             }
         };
         let mut vm = Vm {
@@ -59,6 +59,7 @@ impl Library {
             id: Uuid::new_v4(),
             name: options.name,
             installed: true,
+            uefi: uefi.map(|_| Uefi::new()),
             storage: None,
             disk_gib: original.disk_gib,
             iso: original.iso.clone(),
@@ -78,6 +79,7 @@ impl Library {
             suspended: None,
             expand,
         };
+        vm.version = vm.needed_version();
         vm.validate()?;
         self.check_new_name(&vm)?;
         // A normal boot can replay the leaf's log. Cloning must never do so.
@@ -112,6 +114,9 @@ impl Library {
             let dest = Disk::create_sparse(&stage, vm.disk_gib)?;
             disk.flatten(&dest, &mut report)?;
             dest.close().context("flush cloned disk")?;
+            if let (Some(source), Some(copy)) = (uefi, &vm.uefi) {
+                source.copy(&lease.dir, copy, &stage)?;
+            }
             Lease {
                 vm: vm.clone(),
                 dir: stage.clone(),
@@ -127,7 +132,9 @@ impl Library {
         })();
         if let Err(e) = result {
             // Only remove known staging files. Never sweep abandoned jobs.
-            for file in [DISK, "run.lock", "vm.tmp", "vm.json"] {
+            let vars = vm.uefi.map(|uefi| uefi.file());
+            let files = [DISK, "run.lock", "vm.tmp", "vm.json"];
+            for file in files.into_iter().chain(vars.as_deref()) {
                 let path = stage.join(file);
                 if crate::disk::regular(&path).is_ok() {
                     let _ = fs::remove_file(path);

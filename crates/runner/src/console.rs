@@ -316,6 +316,9 @@ struct Console {
     edge: Option<Instant>,
     manual: bool,
     seamless: bool,
+    /// Whether Windows sends the keyboard to this window.
+    active: bool,
+    /// Whether the guest gets the keyboard.
     focused: bool,
     host_key: bool,
     keys: HashSet<u16>,
@@ -351,6 +354,7 @@ impl Console {
             edge: None,
             manual: false,
             seamless: false,
+            active: false,
             focused: false,
             host_key: false,
             keys: HashSet::new(),
@@ -487,6 +491,13 @@ impl Console {
             }
         }
     }
+    /// Boot menus wait only a few seconds. With UEFI firmware, they get the
+    /// keyboard without a click, until the guest has a driver for the tablet.
+    fn focus_boot_menu(&mut self) {
+        if self.active && self.shared.uefi && !self.seamless && !self.manual {
+            self.focused = true;
+        }
+    }
     fn can_resize(&self) -> bool {
         self.auto_resize
             && self.shared.ready.load(Ordering::Acquire)
@@ -509,8 +520,9 @@ impl Console {
         }
         let boot = self.shared.boot.load(Ordering::Acquire);
         let ready = self.shared.ready.load(Ordering::Acquire);
+        let started = boot != self.boot;
         // A VM that is being suspended keeps its last picture.
-        if boot != self.boot || !(ready || self.shared.suspending.load(Ordering::Acquire)) {
+        if started || !(ready || self.shared.suspending.load(Ordering::Acquire)) {
             // A resumed guest keeps the size that it had.
             let size = self.shared.frame.lock().unwrap().as_ref().map_or_else(
                 || {
@@ -534,6 +546,9 @@ impl Console {
             self.boot = boot;
         }
         self.sync_mode();
+        if started {
+            self.focus_boot_menu();
+        }
         let latest = self.shared.frame.lock().unwrap().clone();
         if let Some(f) = latest {
             self.frame_size = (f.width, f.height);
@@ -745,6 +760,7 @@ impl Console {
             }
             Msg::Event(Event::Window(window::Event::Closed)) => {
                 self.release();
+                self.active = false;
                 self.host_key = false;
                 self.pointer = None;
                 self.edge = None;
@@ -755,8 +771,13 @@ impl Console {
                 self.frame = None;
                 self.shared.display.visible.store(false, Ordering::Release);
             }
+            Msg::Event(Event::Window(window::Event::Focused)) => {
+                self.active = true;
+                self.focus_boot_menu();
+            }
             Msg::Event(Event::Window(window::Event::Unfocused)) => {
                 self.release();
+                self.active = false;
                 self.edge = None;
                 self.host_key = false;
             }
@@ -1554,6 +1575,51 @@ mod tests {
         ui.click(mouse::Button::Left, true);
         assert!(!ui.focused);
         assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn boot_menus_get_the_keyboard_without_a_click() {
+        for uefi in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let shared = Shared {
+                uefi,
+                ..Shared::sample(tx)
+            };
+            let (mut ui, _) = Console::new(Arc::new(shared));
+            let press = |ui: &mut Console| {
+                drop(ui.shortcut(Code::Escape, true, false));
+                drop(ui.shortcut(Code::Escape, false, false));
+                let keys: Vec<_> = rx.try_iter().collect();
+                let sent = matches!(keys[..], [Input::Key(1), Input::Key(129)]);
+                assert!(sent || keys.is_empty());
+                sent
+            };
+            let window = |event| Msg::Event(Event::Window(event));
+            assert!(!press(&mut ui));
+            drop(ui.update(window(window::Event::Focused)));
+            assert_eq!(press(&mut ui), uefi);
+            drop(ui.shortcut(Code::ControlRight, true, false));
+            drop(ui.shortcut(Code::ControlRight, false, false));
+            assert!(!press(&mut ui));
+            // The next start has a boot menu again.
+            ui.shared.boot.store(1, Ordering::Release);
+            drop(ui.tick());
+            assert_eq!(press(&mut ui), uefi);
+            drop(ui.tick());
+            drop(ui.update(window(window::Event::Unfocused)));
+            assert!(!press(&mut ui));
+            ui.shared.boot.store(2, Ordering::Release);
+            drop(ui.tick());
+            assert!(!press(&mut ui));
+            drop(ui.update(window(window::Event::Focused)));
+            assert_eq!(press(&mut ui), uefi);
+            // The desktop needs a click, as in every other VM.
+            let tablet = &ui.shared.display.tablet_ready;
+            tablet.store(true, Ordering::Release);
+            drop(ui.tick());
+            assert!(!press(&mut ui));
+            drop(ui.update(window(window::Event::Focused)));
+            assert!(!press(&mut ui));
+        }
     }
     #[test]
     fn scroll_mode_toggle_reboot_and_fullscreen() {

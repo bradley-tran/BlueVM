@@ -11,7 +11,7 @@ use crate::{
     vcpu::{self, Host, Vcpu},
 };
 use anyhow::{Context, Result};
-use bluevm_core::{Lease, Snapshot};
+use bluevm_core::{Firmware, Lease, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::{fs, sync::Arc, time::Instant};
 
@@ -136,7 +136,12 @@ impl Saver<'_> {
             vcpus: vcpu::save(&machine.partition, machine.cpus)?,
             board: board.save()?,
         };
-        let result = state::write(&path, machine.image(), &board.pci.blobs(), saved, progress)
+        let format = match lease.vm.firmware() {
+            Firmware::Direct => state::DIRECT,
+            Firmware::Uefi => state::UEFI,
+        };
+        let blobs = board.pci.blobs();
+        let result = state::write(&path, format, machine.image(), &blobs, saved, progress)
             .and_then(|bytes| {
                 // Find out now whether the configuration can still be written,
                 // while the disk is open.
@@ -163,6 +168,9 @@ impl Saver<'_> {
     /// fails, and then the VM is suspended.
     fn run_on(&mut self, bytes: u64) -> Result<Option<anyhow::Error>> {
         let result = (|| {
+            if let Some(vars) = self.lease.vars() {
+                self.board.move_vars(&vars)?;
+            }
             let disk = self.lease.disk()?;
             self.board.pci.attach_disk(disk, self.wake.clone())?;
             if self.lease.vm.suspended.is_some() {
@@ -207,6 +215,9 @@ pub fn restore(
     blobs: Vec<Vec<u8>>,
 ) -> Result<Origin> {
     board.restore(saved.board, blobs, &machine.ram)?;
+    if let Some(mappings) = board.mappings() {
+        machine.remap(mappings)?;
+    }
     vcpu::restore(&machine.partition, machine.cpus, &saved.vcpus)?;
     lease.use_state()?;
     // The guest knows what time it was. Its agent can tell it what time it is.

@@ -14,6 +14,26 @@ mod suspend;
 thread_local! {
     /// More kernel arguments for VMs that this thread boots.
     pub static ARGS: std::cell::RefCell<String> = Default::default();
+    /// The same for VMs with UEFI firmware: strings in their SMBIOS tables.
+    pub static STRINGS: std::cell::RefCell<Vec<String>> = Default::default();
+}
+
+/// How the VMs of the live tests start: `BLUEVM_TEST_FIRMWARE=uefi`.
+fn firmware() -> Firmware {
+    std::env::var("BLUEVM_TEST_FIRMWARE").map_or(Firmware::Direct, |name| name.parse().unwrap())
+}
+
+/// Lets a guest with UEFI firmware write its kernel's messages to the serial
+/// port, where other guests have them.
+fn kernel_log() -> Vec<String> {
+    let unit = "[Unit]\nDefaultDependencies=no\nAfter=systemd-journald.service\n[Service]\nStandardOutput=file:/dev/ttyS0\nExecStart=journalctl -kf -n all -o cat\n";
+    vec![
+        crate::firmware::credential("systemd.extra-unit.bluevm-log.service", unit),
+        crate::firmware::credential(
+            "systemd.unit-dropin.sysinit.target",
+            "[Unit]\nWants=bluevm-log.service\n",
+        ),
+    ]
 }
 
 #[test]
@@ -638,12 +658,17 @@ fn check_boot(
         // Arch Linux hides the messages that this test looks for.
         ARGS.set("loglevel=7".into());
     }
+    let uefi = firmware() == Firmware::Uefi;
+    if uefi {
+        STRINGS.set(kernel_log());
+    }
     let resolution = bluevm_core::Resolution::ALL[(cpus as usize - 1) % 3];
     let (width, height) = resolution.dimensions();
     let vm = lib.create(
         "Live".into(),
         iso.into(),
         installer == InstallerId::Other,
+        firmware(),
         bluevm_core::Resources {
             cpus,
             memory_mib: None,
@@ -664,9 +689,14 @@ fn check_boot(
     let mut check = Instant::now();
     let log = lib.dir(vm.id).join(LOG);
     // Suspend early in the kernel, in the initramfs, and in the final system.
+    // With UEFI firmware, the first is in the firmware or the boot menu.
     let mut moments: std::collections::VecDeque<fn(&str) -> bool> = if suspend {
         [
-            (|log| log.contains("smp: Brought up")) as fn(&str) -> bool,
+            if uefi {
+                |log: &str| log.contains("BdsDxe: starting")
+            } else {
+                |log: &str| log.contains("smp: Brought up")
+            },
             |log| log.contains("Run /init"),
             system_started,
         ]
@@ -677,6 +707,7 @@ fn check_boot(
     let suspends = moments.len();
     let mut resumed = 0;
     let mut resumed_at = Instant::now();
+    let mut enter = Instant::now();
     let result = loop {
         // Like a new runner process, start over with everything on the host.
         let lease = lib.acquire(vm.id)?;
@@ -702,7 +733,7 @@ fn check_boot(
             &rx,
             &DisplayState::default(),
             |w, h, _, data| {
-                if !expect_gpu {
+                if !expect_gpu && !uefi {
                     assert_eq!((w as usize, h as usize), (width, height));
                 }
                 assert_eq!(data.len(), w as usize * h as usize * 4);
@@ -725,6 +756,12 @@ fn check_boot(
                 if output.contains("Kernel panic") {
                     tx.send(Input::Force).unwrap();
                     return;
+                }
+                // Some boot menus wait for a choice.
+                if uefi && !output.contains("Run /init") && enter.elapsed().as_secs() >= 2 {
+                    enter = Instant::now();
+                    tx.send(Input::Key(0x1c)).unwrap();
+                    tx.send(Input::Key(0x9c)).unwrap();
                 }
                 if let Some(moment) = moments.front() {
                     if moment(&output) {
@@ -790,6 +827,7 @@ fn check_boot(
             } else {
                 !output.contains("[1af4:1050]")
                     && match installer {
+                        _ if uefi => output.contains("[1234:1111]"),
                         InstallerId::Debian => {
                             output.contains(&format!("vesafb: mode is {width}x{height}x32"))
                         }
@@ -814,7 +852,11 @@ fn check_boot(
             && output.contains("[vdb]")
             && output.contains("virtio_net") == expect_nic
             && output.contains("[1af4:1041]") == expect_nic
-            && output.contains("Detected virtualization vm-other")
+            && output.contains(if uefi {
+                "Detected virtualization kvm"
+            } else {
+                "Detected virtualization vm-other"
+            })
             && system_started(&output)
             && !kernel_problem(&output),
         "{installer:?} live boot failed. Guest serial output follows\n{output}"

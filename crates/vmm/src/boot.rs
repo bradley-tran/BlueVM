@@ -2,6 +2,7 @@
 use crate::{
     machine::*,
     partition::{partitions, u32_at},
+    tables,
     volume::{BootVolume, Kind, Volume},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -245,6 +246,34 @@ fn guard<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
         .unwrap_or_else(|_| bail!("the reader stopped unexpectedly"))
 }
 
+/// Whether UEFI firmware finds a boot loader on this disk. Its installer writes
+/// one, and until then the ISO has to start.
+pub fn has_efi_loader(disk: &Arc<Disk>) -> Result<bool> {
+    let loader = |name: &String| name.to_ascii_lowercase().ends_with(".efi");
+    for partition in partitions(disk)? {
+        let volume = Volume::new(disk, &partition);
+        if volume.kind()? != Some(Kind::Fat) {
+            continue;
+        }
+        let found = guard(|| {
+            for fs in volume.trees(Kind::Fat)? {
+                for vendor in fs.list("/EFI")? {
+                    if fs.list(&format!("/EFI/{vendor}"))?.iter().any(loader) {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        });
+        match found {
+            Ok(true) => return Ok(true),
+            Ok(false) => (),
+            Err(e) => tracing::warn!("skipping {partition:?}: {e:#}"),
+        }
+    }
+    Ok(false)
+}
+
 pub fn installed(disk: &Arc<Disk>, installer: InstallerId) -> Result<Installed> {
     let partitions = partitions(disk)?;
     let mut skipped = Vec::new();
@@ -393,7 +422,7 @@ pub(crate) fn base64(data: &[u8]) -> String {
 /// Xfce ignores the monitor's DPI, so its defaults have to name it. These lines
 /// for systemd-tmpfiles put them in `/run`, where they end with this boot. What
 /// the user chose in Xfce still comes first.
-fn xfce_defaults(dpi: u32) -> String {
+pub(crate) fn xfce_defaults(dpi: u32) -> String {
     // Xfce scales whole windows only by 2. The font DPI covers the rest.
     let (dpi, windows) = if dpi < 192 {
         (dpi, "")
@@ -527,8 +556,7 @@ pub fn load(m: &Machine, boot: &Boot, display: DisplayMode, dpi: u32) -> Result<
         p[i + 16..i + 20].copy_from_slice(&kind.to_le_bytes());
         p[0x1e8] += 1;
     }
-    acpi(&m.ram, m.cpus)?;
-    smbios(&m.ram)?;
+    tables::place(&m.ram, m.cpus)?;
     p[0x70..0x78].copy_from_slice(&0xe0000u64.to_le_bytes());
     m.ram.put(PARAMS, &p)?;
     m.ram.put(CMD, cmd.as_bytes())?;
@@ -537,164 +565,6 @@ pub fn load(m: &Machine, boot: &Boot, display: DisplayMode, dpi: u32) -> Result<
     m.enter(KERNEL, PARAMS)
 }
 
-fn checksum(t: &[u8]) -> u8 {
-    t.iter().fold(0u8, |c, x| c.wrapping_sub(*x))
-}
-fn table(sig: &[u8], mut data: Vec<u8>) -> Vec<u8> {
-    let n = data.len() as u32;
-    data[..4].copy_from_slice(sig);
-    data[4..8].copy_from_slice(&n.to_le_bytes());
-    data[8] = 1;
-    data[10..16].copy_from_slice(b"BLUEVM");
-    data[16..24].copy_from_slice(b"BLUEVM01");
-    data[28..32].copy_from_slice(b"BLUE");
-    data[9] = checksum(&data);
-    data
-}
-fn aml_pkg_len(body_len: usize) -> Vec<u8> {
-    if body_len < 63 {
-        vec![(body_len + 1) as u8]
-    } else {
-        let total = body_len + 2;
-        assert!(total <= 0x0fff);
-        vec![0x40 | (total & 0x0f) as u8, (total >> 4) as u8]
-    }
-}
-
-/// Names the computer, as firmware does. Without a chassis type, for example, the
-/// installer of CachyOS stops.
-fn smbios(r: &Ram) -> Result<()> {
-    const BASE: u64 = 0xf0000; // where Linux looks for it
-    let mut bios = [0; 0x18];
-    bios[4..6].copy_from_slice(&[1, 2]); // vendor, version
-    bios[8] = 3; // date
-    bios[10] = 1 << 3; // no characteristics
-    bios[19] = 1 << 4; // a virtual machine
-    bios[20..].copy_from_slice(&[1, 0, 255, 255]); // release, no embedded controller
-    let mut system = [0; 0x1b]; // without serial number and UUID
-    system[4..6].copy_from_slice(&[1, 2]); // manufacturer, product
-    system[24] = 6; // started by the power switch
-    let mut chassis = [0; 0x15];
-    chassis[4..6].copy_from_slice(&[1, 1]); // manufacturer, type "other"
-    chassis[9..13].copy_from_slice(&[3, 3, 3, 2]); // states: safe, security unknown
-
-    let mut tables = Vec::new();
-    let structures: [(u8, &mut [u8], &[&str]); 4] = [
-        (0, &mut bios, &["BlueVM", "1.0", "01/01/2026"]),
-        (1, &mut system, &["BlueVM", "BlueVM Virtual Machine"]),
-        (3, &mut chassis, &["BlueVM"]),
-        (127, &mut [0; 4], &[]), // the end
-    ];
-    for (kind, data, strings) in structures {
-        let len = data.len() as u8;
-        data[..4].copy_from_slice(&[kind, len, kind, 0]);
-        tables.extend_from_slice(data);
-        for string in strings {
-            tables.extend_from_slice(string.as_bytes());
-            tables.push(0);
-        }
-        tables.push(0);
-        if strings.is_empty() {
-            tables.push(0);
-        }
-    }
-
-    let mut entry = *b"_SM3_\0\x18\x03\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0";
-    entry[12..16].copy_from_slice(&(tables.len() as u32).to_le_bytes());
-    entry[16..].copy_from_slice(&(BASE + 0x20).to_le_bytes());
-    entry[5] = checksum(&entry);
-    r.put(BASE, &entry)?;
-    r.put(BASE + 0x20, &tables)
-}
-
-fn acpi(r: &Ram, cpus: u32) -> Result<()> {
-    // ACPI 1.0 with MADT (Local APIC + 24-pin I/O APIC) and DSDT PCI0._PRT.
-    let mut rsdp = *b"RSD PTR \0BLUEVM\0\0\0\0\0";
-    rsdp[16..20].copy_from_slice(&0xe0100u32.to_le_bytes());
-    rsdp[8] = checksum(&rsdp);
-    r.put(0xe0000, &rsdp)?;
-
-    let mut rsdt = vec![0; 36];
-    rsdt.extend_from_slice(&0xe0200u32.to_le_bytes()); // FACP
-    rsdt.extend_from_slice(&0xe0400u32.to_le_bytes()); // APIC (MADT)
-    r.put(0xe0100, &table(b"RSDT", rsdt))?;
-
-    let mut fadt = vec![0; 116];
-    fadt[46] = 9;
-    for (i, v) in [
-        (36, 0xe0300u32), // FACS
-        (40, 0xe0600),    // DSDT
-        (56, 0x600),
-        (64, 0x604),
-        (76, 0x608),
-    ] {
-        fadt[i..i + 4].copy_from_slice(&v.to_le_bytes());
-    }
-    fadt[88] = 4;
-    fadt[89] = 2;
-    fadt[91] = 4;
-    fadt[96..100].fill(255);
-    r.put(0xe0200, &table(b"FACP", fadt))?;
-    r.put(0xe0300, b"FACS\x40\0\0\0")?;
-
-    // MADT at 0xe0400 for all CPU counts (1..=8).
-    let mut madt = vec![0; 36];
-    madt.extend_from_slice(&0xfee0_0000u32.to_le_bytes());
-    madt.extend_from_slice(&1u32.to_le_bytes()); // PCAT_COMPAT
-    for id in 0..cpus as u8 {
-        madt.extend_from_slice(&[0, 8, id, id, 1, 0, 0, 0]);
-    }
-    // Type 1: I/O APIC (id=8, addr=0xfec0_0000, gsi_base=0)
-    madt.extend_from_slice(&[1, 12, crate::ioapic::IO_APIC_ID, 0]);
-    madt.extend_from_slice(&(crate::ioapic::BASE as u32).to_le_bytes());
-    madt.extend_from_slice(&0u32.to_le_bytes());
-    // Type 2: ISO IRQ 0 -> GSI 2 (edge, default polarity)
-    madt.extend_from_slice(&[2, 10, 0, 0, 2, 0, 0, 0, 0, 0]);
-    // Type 2: ISO IRQ 9 -> GSI 9 (active-high, level-triggered ACPI SCI)
-    madt.extend_from_slice(&[2, 10, 0, 9, 9, 0, 0, 0, 0x0d, 0x00]);
-    r.put(0xe0400, &table(b"APIC", madt))?;
-
-    // DSDT at 0xe0600 with _S5_, _PIC, and \_SB.PCI0._PRT (slots 1..=31 -> GSIs 16..=23).
-    let mut dsdt = vec![0u8; 36];
-    dsdt.extend_from_slice(b"\x08_S5_\x12\x06\x02\x0a\x05\x0a\x05");
-    // Method (_PIC, 1) {}
-    dsdt.extend_from_slice(&[0x14, 0x06, b'_', b'P', b'I', b'C', 0x01]);
-
-    // Build _PRT Package (31)
-    let mut prt_elems = Vec::new();
-    for slot in 1..=31u32 {
-        let gsi = 16 + ((slot - 1) & 7) as u8;
-        let addr = (slot << 16) | 0xffff;
-        let mut entry = Vec::with_capacity(11);
-        entry.push(4); // element count
-        entry.push(0x0c); // DWordPrefix
-        entry.extend_from_slice(&addr.to_le_bytes());
-        entry.push(0x00); // pin 0 (INTA#)
-        entry.push(0x00); // source 0 (hardwired GSI)
-        entry.push(0x0a); // BytePrefix
-        entry.push(gsi);
-        prt_elems.push(0x12); // PackageOp
-        prt_elems.extend_from_slice(&aml_pkg_len(entry.len()));
-        prt_elems.extend_from_slice(&entry);
-    }
-    let mut prt_pkg = Vec::with_capacity(1 + prt_elems.len());
-    prt_pkg.push(31);
-    prt_pkg.extend_from_slice(&prt_elems);
-
-    let mut pci_body = b"PCI0\x08_HID\x0dPNP0A03\0\x08_ADR\0\x08_BBN\0\x08_UID\0".to_vec();
-    pci_body.extend_from_slice(b"\x08_PRT\x12");
-    pci_body.extend_from_slice(&aml_pkg_len(prt_pkg.len()));
-    pci_body.extend_from_slice(&prt_pkg);
-
-    let mut scope_body = b"\\_SB_\x5b\x82".to_vec();
-    scope_body.extend_from_slice(&aml_pkg_len(pci_body.len()));
-    scope_body.extend_from_slice(&pci_body);
-
-    dsdt.push(0x10); // ScopeOp
-    dsdt.extend_from_slice(&aml_pkg_len(scope_body.len()));
-    dsdt.extend_from_slice(&scope_body);
-    r.put(0xe0600, &table(b"DSDT", dsdt))
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -952,103 +822,5 @@ mod tests {
         entry.initrds.push("/gone".into());
         assert!(Boot::from_entry(&Media, entry, InstallerId::Other).is_err());
         Ok(())
-    }
-
-    #[test]
-    fn smbios_describes_a_virtual_machine() {
-        let r = Ram::new(8 << 20).unwrap();
-        smbios(&r).unwrap();
-        let entry = r.read::<24>(0xf0000).unwrap();
-        assert_eq!((&entry[..5], checksum(&entry)), (&b"_SM3_"[..], 0));
-        let mut tables = vec![0; u32_at(&entry, 12) as usize];
-        let start = u32_at(&entry, 16) as u64;
-        r.get(start, &mut tables).unwrap();
-        // Walk the structures as Linux does.
-        let mut at = 0;
-        let mut found = Vec::new();
-        while at < tables.len() {
-            let (kind, len) = (tables[at], tables[at + 1] as usize);
-            let end = at
-                + len
-                + tables[at + len..]
-                    .windows(2)
-                    .position(|w| w == [0; 2])
-                    .unwrap();
-            let strings = std::str::from_utf8(&tables[at + len..end]).unwrap();
-            found.push((kind, strings.split('\0').collect::<Vec<_>>()));
-            if kind == 3 {
-                assert_eq!(tables[at + 5], 1);
-            }
-            at = end + 2;
-        }
-        assert_eq!(at, tables.len());
-        assert_eq!(
-            found,
-            [
-                (0, vec!["BlueVM", "1.0", "01/01/2026"]),
-                (1, vec!["BlueVM", "BlueVM Virtual Machine"]),
-                (3, vec!["BlueVM"]),
-                (127, vec![""]),
-            ]
-        );
-    }
-
-    #[test]
-    fn acpi_checksums() {
-        let r = Ram::new(8 << 20).unwrap();
-        for n in 1..=bluevm_core::MAX_CPUS {
-            acpi(&r, n).unwrap();
-            assert_eq!(checksum(&r.read::<20>(0xe0000).unwrap()), 0);
-            let rsdt = r.read::<44>(0xe0100).unwrap();
-            assert_eq!(u32_at(&rsdt, 4), 44);
-            assert_eq!(checksum(&rsdt), 0);
-            assert_eq!(u32_at(&rsdt, 36), 0xe0200);
-            assert_eq!(u32_at(&rsdt, 40), 0xe0400);
-
-            let fadt = r.read::<116>(0xe0200).unwrap();
-            assert_eq!(checksum(&fadt), 0);
-            assert_eq!(u32_at(&fadt, 40), 0xe0600);
-
-            let madt_len = 44 + n as usize * 8 + 12 + 10 + 10;
-            let mut madt = vec![0; madt_len];
-            r.get(0xe0400, &mut madt).unwrap();
-            assert_eq!(&madt[..4], b"APIC");
-            assert_eq!(u32_at(&madt, 4) as usize, madt.len());
-            assert_eq!(checksum(&madt), 0);
-            assert_eq!(u32_at(&madt, 36), 0xfee0_0000);
-            assert_eq!(u32_at(&madt, 40), 1);
-            for (id, entry) in madt[44..44 + n as usize * 8]
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .enumerate()
-            {
-                assert_eq!(*entry, [0, 8, id as u8, id as u8, 1, 0, 0, 0]);
-            }
-            let ioapic_off = 44 + n as usize * 8;
-            assert_eq!(madt[ioapic_off], 1);
-            assert_eq!(madt[ioapic_off + 2], crate::ioapic::IO_APIC_ID);
-            assert_eq!(u32_at(&madt, ioapic_off + 4), crate::ioapic::BASE as u32);
-            // ISO IRQ0 -> GSI2 and IRQ9 -> GSI9 level active-high.
-            assert_eq!(
-                &madt[ioapic_off + 12..ioapic_off + 22],
-                &[2, 10, 0, 0, 2, 0, 0, 0, 0, 0]
-            );
-            assert_eq!(
-                &madt[ioapic_off + 22..ioapic_off + 32],
-                &[2, 10, 0, 9, 9, 0, 0, 0, 0x0d, 0x00]
-            );
-
-            // DSDT checksum and no overlap with MADT.
-            let dsdt_hdr = r.read::<8>(0xe0600).unwrap();
-            assert_eq!(&dsdt_hdr[..4], b"DSDT");
-            let dsdt_len = u32_at(&dsdt_hdr, 4) as usize;
-            let mut dsdt = vec![0; dsdt_len];
-            r.get(0xe0600, &mut dsdt).unwrap();
-            assert_eq!(checksum(&dsdt), 0);
-            assert!(0xe0400 + madt_len <= 0xe0600);
-            assert!(dsdt.windows(4).any(|w| w == b"_PRT"));
-            assert!(dsdt.windows(4).any(|w| w == b"_PIC"));
-        }
     }
 }

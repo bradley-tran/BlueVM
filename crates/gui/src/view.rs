@@ -532,6 +532,7 @@ impl App {
                     format!("{} vCPU{}", vm.cpus, if vm.cpus == 1 { "" } else { "s" })
                 ),
                 value("Memory", format!("{} MiB", vm.memory_mib)),
+                value("Firmware", vm.firmware().to_string()),
                 rule::horizontal(1),
                 value("Display", format!("{w} × {h}    ·    {}", vm.display)),
                 value(
@@ -947,6 +948,51 @@ impl App {
         }
         container(content).center(Fill).into()
     }
+    /// How a new VM starts, and whether its image can start that way.
+    fn firmware(&self) -> (Ui<'_>, bool) {
+        let f = &self.form;
+        let detected = f.detected();
+        let usable = detected.is_none_or(|d| d.supports(f.firmware));
+        let about = match f.firmware {
+            Firmware::Direct => {
+                "BlueVM starts the Linux kernel itself, without a boot menu. This is right for most systems."
+            }
+            Firmware::Uefi => {
+                "Starts the system like a PC, with its own boot menu. Without Secure Boot and TPM."
+            }
+        };
+        let mut content = column![
+            row![
+                column![label("Firmware"), hint(about)]
+                    .spacing(5)
+                    .width(Fill),
+                pick_list(Firmware::ALL, Some(f.firmware), Msg::Firmware)
+                    .width(145)
+                    .padding(8)
+                    .text_size(15)
+            ]
+            .align_y(Center)
+            .spacing(12)
+        ]
+        .spacing(8);
+        if !usable {
+            let reason = match f.firmware {
+                Firmware::Direct => bluevm_core::NEEDS_UEFI,
+                Firmware::Uefi => bluevm_core::NEEDS_DIRECT,
+            };
+            content = content.push(text(reason).size(13).style(text::danger));
+        } else if f.firmware == Firmware::Uefi {
+            if detected.is_some_and(|d| !d.direct) {
+                content = content.push(hint(bluevm_core::NEEDS_UEFI));
+            }
+            content = content.push(
+                text(bluevm_core::UEFI_WARNING)
+                    .size(13)
+                    .style(text::warning),
+            );
+        }
+        (content.into(), usable)
+    }
     fn form_view(&self) -> Ui<'_> {
         let f = &self.form;
         let creating = self.page == Page::Create;
@@ -1024,7 +1070,11 @@ impl App {
                 ]
                 .spacing(10),
             );
-            match &f.image {
+            let image = f
+                .image
+                .as_ref()
+                .map(|image| image.as_ref().map(|d| &d.image));
+            match image {
                 Some(Err(e)) => {
                     valid = false;
                     general = general.push(text(e).size(13).style(text::danger));
@@ -1064,7 +1114,11 @@ impl App {
                 }
             }
             if creating {
+                let (firmware, usable) = self.firmware();
+                valid &= usable;
                 general = general
+                    .push(rule::horizontal(1))
+                    .push(firmware)
                     .push(rule::horizontal(1))
                     .push(label("Supported installers"))
                     .push(
@@ -1082,6 +1136,9 @@ impl App {
                 "Boot source",
                 format!("Installed {}", f.guest_name()),
             ))
+        }
+        if !creating && !running {
+            general = general.push(value("Firmware", f.firmware.to_string()));
         }
         let mut fields = row![
             column![

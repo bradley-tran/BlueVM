@@ -3,7 +3,8 @@ mod console;
 mod session;
 use anyhow::{Context, Result, bail, ensure};
 use bluevm_core::{
-    AudioMode, ClipboardMode, Desktop, DisplayMode, ERROR, Edit, Lease, Library, Resolution, Uuid,
+    AudioMode, ClipboardMode, Desktop, DisplayMode, ERROR, Edit, Firmware, Lease, Library,
+    Resolution, Uuid,
     control::{self, Action, Request},
 };
 use bluevm_vmm::{CursorUpdate, DisplayState, Exit, Input, LiveSnapshot, Reclaim, Rect, Started};
@@ -106,6 +107,7 @@ const RECLAIM_HELP: &str = "The guest needs the package qemu-guest-agent. You ca
 struct Shared {
     name: Mutex<String>,
     desktop: Option<Desktop>,
+    uefi: bool,
     display_mode: DisplayMode,
     resolution: Resolution,
     audio: AudioMode,
@@ -309,6 +311,7 @@ fn run() -> Result<()> {
     let state = Arc::new(Shared {
         name: lease.vm.name.clone().into(),
         desktop: lease.vm.desktop(),
+        uefi: lease.vm.firmware() == Firmware::Uefi,
         display_mode: lease.vm.display,
         resolution: lease.vm.resolution,
         audio: lease.vm.audio,
@@ -509,6 +512,7 @@ mod tests {
             Self {
                 name: Mutex::new("Debian".into()),
                 desktop: None,
+                uefi: false,
                 display_mode: DisplayMode::Gpu,
                 resolution: Resolution::HdPlus,
                 audio: AudioMode::On,

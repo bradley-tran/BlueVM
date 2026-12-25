@@ -400,13 +400,9 @@ fn starting_a_grown_vm_extends_it_or_says_why_not() -> Result<()> {
         let mut lease = lib.acquire(id)?;
         let disk = lease.disk()?;
         prepare(&disk)?;
-        let mut args = ARGS.to_owned();
-        crate::expand(&mut lease, &disk, &mut args)?;
+        let asked = crate::expand(&mut lease, &disk, Ok(ARGS))?;
         disk.close()?;
-        Ok((
-            args.ends_with(" systemd.wants=systemd-growfs-root.service"),
-            std::fs::read_to_string(&note).unwrap_or_default(),
-        ))
+        Ok((asked, std::fs::read_to_string(&note).unwrap_or_default()))
     };
     let pending = || -> Result<bool> { Ok(lib.get(id)?.expand) };
 

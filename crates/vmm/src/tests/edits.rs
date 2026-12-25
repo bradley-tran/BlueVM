@@ -357,6 +357,7 @@ fn live_edit() -> Result<()> {
             "Edit".into(),
             iso.into(),
             false,
+            Firmware::Direct,
             bluevm_core::Resources {
                 cpus,
                 memory_mib: None,

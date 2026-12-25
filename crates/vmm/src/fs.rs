@@ -32,8 +32,6 @@ const FAILED: u8 = 128;
 const MAX_QUEUE: u16 = 128;
 const MAX_INDIRECT: usize = 512;
 const NUM_QUEUES: usize = 2;
-const HIPRIOQ: usize = 0;
-const REQUESTQ: usize = 1;
 const MAX_PENDING: usize = 2 * MAX_QUEUE as usize;
 
 const MAX_READ: usize = 2 << 20;
@@ -316,7 +314,6 @@ impl Transport {
 
     fn enabled(&self) -> bool {
         self.status & (DRIVER_OK | FEATURES_OK | NEEDS_RESET | FAILED) == DRIVER_OK | FEATURES_OK
-            && self.queues.iter().all(|q| q.enabled)
     }
 
     fn device_config(&self) -> [u8; DEVICE_LEN] {
@@ -415,13 +412,11 @@ impl Transport {
     }
 
     fn process(&mut self, ram: &Ram, index: usize) -> Result<()> {
-        if !self.enabled() || index >= NUM_QUEUES {
+        // The driver of the UEFI firmware only uses the request queue.
+        if !self.enabled() || !self.queues.get(index).is_some_and(|q| q.enabled) {
             return Ok(());
         }
-        match index {
-            HIPRIOQ | REQUESTQ => self.handle_queue(ram, index),
-            _ => Ok(()),
-        }
+        self.handle_queue(ram, index)
     }
 
     fn access(
@@ -664,6 +659,8 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    const HIPRIOQ: usize = 0;
+    const REQUESTQ: usize = 1;
     const Q_SIZE: u16 = 8;
 
     fn q_base(idx: usize) -> u64 {
@@ -671,6 +668,10 @@ mod tests {
     }
 
     fn configure_device(fs: &mut Fs, ram: &Ram, features: u64) {
+        configure_queues(fs, ram, features, 0..NUM_QUEUES);
+    }
+
+    fn configure_queues(fs: &mut Fs, ram: &Ram, features: u64, queues: std::ops::Range<usize>) {
         let sink = crate::ioapic::TestSink::new();
         fs.io(ram, 20, 1, Some(0), &sink); // reset
         fs.io(ram, 8, 4, Some(0), &sink);
@@ -679,7 +680,7 @@ mod tests {
         fs.io(ram, 12, 4, Some((features >> 32) as u32), &sink);
         fs.io(ram, 20, 1, Some(u32::from(FEATURES_OK)), &sink);
         assert_ne!(fs.io(ram, 20, 1, None, &sink) as u8 & FEATURES_OK, 0);
-        for idx in 0..NUM_QUEUES {
+        for idx in queues {
             let base = q_base(idx);
             fs.io(ram, 22, 2, Some(idx as u32), &sink);
             fs.io(ram, 24, 2, Some(u32::from(Q_SIZE)), &sink);
@@ -832,6 +833,7 @@ mod tests {
             custom_iso: None,
             iso: "unused.iso".into(),
             installed: true,
+            uefi: None,
             storage: None,
             network: Network::offline(),
             shares,
@@ -962,6 +964,26 @@ mod tests {
         assert!(fs.intx_asserted());
         assert_ne!(fs.io(&ram, 20, 1, None, &sink) as u8 & NEEDS_RESET, 0);
         assert_eq!(fs.io(&ram, ISR, 1, None, &sink), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_driver_can_leave_out_the_priority_queue() -> Result<()> {
+        // The driver of the UEFI firmware waited forever for its first reply.
+        let ram = Ram::new(8 << 20)?;
+        let root = tempfile::tempdir()?;
+        let session = ShareSession::new(&make_vm(vec![SharedFolder {
+            name: "work".into(),
+            path: root.path().into(),
+            read_only: false,
+        }]))?;
+        let mut dev = session.device(Arc::new(|| {}))?;
+        configure_queues(&mut dev, &ram, VERSION_1, REQUESTQ..NUM_QUEUES);
+        let sink = crate::ioapic::TestSink::new();
+        dev.io(&ram, NOTIFY, 2, Some(HIPRIOQ as u32), &sink);
+        assert_eq!(dev.state.status & NEEDS_RESET, 0);
+        let (reply, _) = roundtrip(&mut dev, &ram, REQUESTQ, &fuse_init_msg(1), 256, false);
+        assert_eq!(fuse_error(&reply), 0);
         Ok(())
     }
 

@@ -3,7 +3,7 @@
 //! without interrupting CPU 0.
 use crate::{
     CursorUpdate, DisplayState, Exit, Input, devices::Board, gpu::Rect, machine::Machine, mmio,
-    topology,
+    pci::Pci, topology,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -16,7 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 use whp::{
-    ExitReason, Processor, Register64 as R, Register128, RegisterName, RegisterValue, get_registers,
+    ExitReason, Processor, Register64 as R, Register128, RegisterName, RegisterValue,
+    abi::{WHV_VP_EXIT_CONTEXT, WHV_X64_IO_PORT_ACCESS_CONTEXT, WHvTranslateGvaFlagValidateWrite},
+    get_registers,
 };
 
 /// When the next frame may be shown. Deadlines follow each other at a fixed
@@ -154,6 +156,8 @@ fn primary(
         let now = Instant::now();
         let mut pending_frame: Option<(u32, u32, Option<Rect>)> = None;
         let mut pending_cursor: Option<CursorUpdate> = None;
+        // Where that frame is, unless it comes from the virtio display.
+        let mut picture = None;
         let pending_pic_irq: Option<u8>;
         {
             let mut b = board.lock().unwrap();
@@ -208,15 +212,24 @@ fn primary(
                 if (active && !visible) || pace.due(now) {
                     pace.shown(now, interval);
                     let mode = m.ram.display;
-                    pending_frame = Some((mode.width as u32, mode.height as u32, None));
+                    picture = match &b.pci.video {
+                        Some(video) => video.picture(),
+                        None => Some(mode.picture()),
+                    };
+                    let size = picture.map_or((mode.width, mode.height), |p| (p.width, p.height));
+                    pending_frame = Some((size.0 as u32, size.1 as u32, None));
                 }
             }
         }
         visible = active;
 
         if let Some((w, h, changed)) = pending_frame {
-            if !display.gpu_ready.load(Ordering::Relaxed) {
-                m.ram.frame(&mut frame);
+            if let Some(picture) = picture {
+                m.ram.frame(picture, &mut frame);
+            } else if changed.is_none() {
+                frame.clear();
+                let pixels = w as usize * h as usize;
+                frame.extend(std::iter::repeat_n([0, 0, 0, 255], pixels).flatten());
             }
             tracing::trace!(visible = active, width = w, height = h, "presenting frame");
             present(w, h, changed, &mut frame);
@@ -270,6 +283,49 @@ fn primary(
     Ok(board.lock().unwrap().exit.unwrap_or(Exit::Off))
 }
 
+/// `rep insb`, with which UEFI firmware reads its configuration. Handles one
+/// page and leaves the rest to the next exit.
+fn read_string(
+    vp: &Processor<'_>,
+    m: &Machine,
+    board: &Mutex<Board>,
+    context: &WHV_VP_EXIT_CONTEXT,
+    io: &WHV_X64_IO_PORT_ACCESS_CONTEXT,
+    next: u64,
+) -> Result<()> {
+    let a = io.AccessInfo;
+    let long_mode = context.ExecutionState.EferLma() && context.Cs.Attributes & (1 << 13) != 0;
+    let backwards = context.Rflags & (1 << 10) != 0;
+    let gva = io.Rdi;
+    let count = if a.RepPrefix() { io.Rcx } else { 1 };
+    let mut buffer = [0; 4096];
+    let len = count.min(4096 - gva % 4096);
+    let data = &mut buffer[..len as usize];
+    ensure!(
+        a.AccessSize() == 1
+            && !a.IsWrite()
+            && long_mode
+            && !backwards
+            && board.lock().unwrap().read_string(io.PortNumber, data),
+        "unsupported I/O instruction on {:#x}",
+        io.PortNumber
+    );
+    if len > 0 {
+        let gpa = vp
+            .translate_gva(gva, WHvTranslateGvaFlagValidateWrite)?
+            .map_err(|code| anyhow::anyhow!("no memory at {gva:#x}: {code:?}"))?;
+        m.ram.put(gpa, data)?;
+    }
+    vp.set_register(R::Rdi, gva + len)?;
+    if a.RepPrefix() {
+        vp.set_register(R::Rcx, count - len)?;
+    }
+    if len == count {
+        vp.set_register(R::Rip, next)?;
+    }
+    Ok(())
+}
+
 fn emulate(
     vp: &Processor<'_>,
     m: &Machine,
@@ -282,8 +338,12 @@ fn emulate(
     match exit.reason {
         ExitReason::IoPortAccess(io) => {
             let a = io.AccessInfo;
+            if a.StringOp() {
+                read_string(vp, m, board, context, io, next)?;
+                return Ok(false);
+            }
             ensure!(
-                !a.StringOp() && matches!(a.AccessSize(), 1 | 2 | 4),
+                matches!(a.AccessSize(), 1 | 2 | 4),
                 "unsupported I/O instruction on {:#x}",
                 io.PortNumber
             );
@@ -292,6 +352,12 @@ fn emulate(
             let (val, exiting) = {
                 let mut b = board.lock().unwrap();
                 let val = b.io(&m.ram, io.PortNumber, a.AccessSize(), write)?;
+                if a.IsWrite()
+                    && Pci::is_config(io.PortNumber)
+                    && let Some(mappings) = b.mappings()
+                {
+                    m.remap(mappings)?;
+                }
                 (val, b.exit.is_some())
             };
             if !a.IsWrite() {
@@ -310,7 +376,12 @@ fn emulate(
         }
         ExitReason::MemoryAccess(mem) => {
             mmio::emulate(vp, &m.ram, context, mem, |gpa, data, write| {
-                board.lock().unwrap().mmio(gpa, data, write)
+                let mut board = board.lock().unwrap();
+                board.mmio(&m.ram, gpa, data, write)?;
+                match board.mappings() {
+                    Some(mappings) if write => m.remap(mappings),
+                    _ => Ok(()),
+                }
             })?;
             if board.lock().unwrap().exit.is_some() {
                 stop.store(true, Ordering::Release);
@@ -321,7 +392,8 @@ fn emulate(
             // WHP has already advanced RIP past the APIC EOI write.
             board.lock().unwrap().eoi(eoi.InterruptVector);
         }
-        ExitReason::Cpuid(info) => topology::emulate(vp, m.cpus, info, next)?,
+        ExitReason::Cpuid(info) => topology::emulate(vp, m.cpus, m.clocks, info, next)?,
+        ExitReason::MsrAccess(info) => topology::emulate_msr(vp, info, next)?,
         ExitReason::Canceled | ExitReason::Halt => (),
         other => bail!("guest stopped at {:#x}: {other:?}", context.Rip),
     }

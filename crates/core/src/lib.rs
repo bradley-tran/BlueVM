@@ -7,6 +7,8 @@ mod disk;
 pub use disk::Disk;
 mod edit;
 pub use edit::Edit;
+mod firmware;
+pub use firmware::{Firmware, UEFI_WARNING, Uefi};
 mod grow;
 pub use grow::{host_bytes, size_label};
 mod snapshot;
@@ -18,7 +20,8 @@ mod share;
 mod suspend;
 use anyhow::{Context, Result, bail, ensure};
 pub use installer::{
-    Candidate, CustomIso, INSTALLERS, Installer, InstallerId, UNVERIFIED_WARNING, detect_iso,
+    Candidate, CustomIso, Detected, INSTALLERS, Installer, InstallerId, NEEDS_DIRECT, NEEDS_UEFI,
+    UNVERIFIED_WARNING, detect_iso,
 };
 pub use network::{Forward, Network, NetworkMode, Protocol};
 use serde::{Deserialize, Serialize};
@@ -279,6 +282,9 @@ pub struct Vm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_iso: Option<CustomIso>,
     pub installed: bool,
+    /// Without this, BlueVM starts the kernel itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uefi: Option<Uefi>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<Storage>,
     #[serde(default = "Network::offline")]
@@ -360,11 +366,23 @@ impl Vm {
     pub fn open_iso(&self, path: &Path) -> Result<File> {
         installer::open_iso(path, self.installer_id, self.custom_iso.as_ref())
     }
+    /// The oldest configuration version with everything that this VM uses.
+    fn needed_version(&self) -> u32 {
+        match (self.uefi, &self.storage) {
+            (Some(_), _) => 3,
+            (None, Some(_)) => 2,
+            (None, None) => 1,
+        }
+    }
     fn validate(&self) -> Result<()> {
-        match (self.version, &self.storage) {
-            (1, None) => (),
-            (2, Some(storage)) if self.installed => storage.validate()?,
-            _ => bail!("unsupported VM configuration version or missing storage metadata"),
+        // Older versions of BlueVM must not start a VM without its firmware.
+        ensure!(
+            self.version == self.needed_version(),
+            "unsupported VM configuration version or missing storage metadata"
+        );
+        if let Some(storage) = &self.storage {
+            ensure!(self.installed, "snapshots of a VM without a system");
+            storage.validate(self.uefi.as_ref())?;
         }
         ensure!(
             (self.installer_id == InstallerId::Other) == self.custom_iso.is_some(),
@@ -541,6 +559,7 @@ impl Library {
         name: String,
         iso: PathBuf,
         allow_unverified: bool,
+        firmware: Firmware,
         resources: Resources<impl Into<Option<u32>>>,
         disk_gib: u32,
         network: Network,
@@ -551,8 +570,8 @@ impl Library {
         validate_shares(&shares)?;
         let shares = share::resolve_all(shares, &vm_dir)?;
         let iso = iso.canonicalize().context("locate installation ISO")?;
-        let (installer_id, custom_iso) = installer::identify_iso(&iso, allow_unverified)?;
-        let vm = Vm {
+        let (installer_id, custom_iso) = installer::identify_iso(&iso, allow_unverified, firmware)?;
+        let mut vm = Vm {
             version: 1,
             id,
             name,
@@ -570,12 +589,14 @@ impl Library {
             installer_id,
             custom_iso,
             installed: false,
+            uefi: (firmware == Firmware::Uefi).then(Uefi::new),
             storage: None,
             network,
             shares,
             suspended: None,
             expand: false,
         };
+        vm.version = vm.needed_version();
         vm.validate()?;
         self.insert(vm)
     }
@@ -759,6 +780,7 @@ mod tests {
             custom_iso: None,
             iso: "missing.iso".into(),
             installed: false,
+            uefi: None,
             storage: None,
             network: Network::default(),
             shares: Vec::new(),
@@ -782,6 +804,7 @@ mod tests {
         assert_eq!(legacy["shares"], serde_json::json!([]));
         assert!(legacy.get("custom_iso").is_none());
         assert!(legacy.get("suspended").is_none());
+        assert!(legacy.get("uefi").is_none());
         // Only an image outside the catalog carries its own details.
         let mut custom = vm.clone();
         custom.installer_id = InstallerId::Other;

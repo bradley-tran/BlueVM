@@ -1,5 +1,17 @@
 # Revision history of BlueVM
 
+## 0.21.0 -- 2026-12-25
+
+- **Start VMs with UEFI firmware.** Choose **UEFI** under **Firmware** in **New VM**, or pass `--firmware uefi` to `bluevm create`. The guest then shows its own boot menu, for example to go back to an older kernel. The console passes keys to it without a click. See [UEFI firmware](README.md#uefi-firmware).
+- Start Linux systems that BlueVM cannot start directly, such as those with systemd-boot or a unified kernel image. For an ISO without a suitable menu entry, **New VM** suggests UEFI and says why.
+- Snapshots, restores and clones include the firmware's settings, such as the boot order. Suspend and resume also work in the firmware and in the boot menu.
+- Show the firmware of a VM in the manager, in `bluevm info` and as `firmware` with `--json`.
+- Direct start stays the default, and existing VMs do not change. You choose the firmware when you create a VM, and cannot change it later.
+- There is no Secure Boot and no TPM. **Leave disk encryption off**, because saved memory would contain the key.
+- **v0.20 and older stop listing the whole library once it contains a VM with UEFI firmware.** Without such a VM, you can still go back to v0.20.
+- Fix a guest clock that ran too fast until the next restart. In rare cases, a guest that started on a busy host measured the speed of the processor wrong.
+- VMs that you suspended with v0.16 or newer resume in v0.21. Existing VMs need no changes.
+
 ## 0.20.0 -- 2026-12-25
 
 - Start more Linux distributions after their default installation: AlmaLinux 10, openSUSE Tumbleweed, Arch Linux, CachyOS and MX Linux. The Debian network installer is now tested as well. All of them stay unverified images that you have to allow. See [Use another Linux ISO](README.md#use-another-linux-iso) for the tested versions.

@@ -1,6 +1,6 @@
 //! Offline installer catalog and unverified images. A size match is only a hint
 //! until the entire locked file has been hashed.
-use crate::{bootcfg, iso::Iso};
+use crate::{Firmware, bootcfg, iso::Iso};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -41,6 +41,46 @@ pub enum Candidate {
     /// A bootable Linux image outside the catalog, with its volume label.
     Custom(String),
 }
+
+/// How BlueVM can start an image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Detected {
+    pub image: Candidate,
+    /// Its boot menu names a kernel and an initrd.
+    pub direct: bool,
+    /// It has a boot loader for UEFI firmware.
+    pub uefi: bool,
+}
+
+impl Detected {
+    pub fn catalog(id: InstallerId) -> Self {
+        Self {
+            image: Candidate::Catalog(id),
+            direct: true,
+            uefi: true,
+        }
+    }
+
+    pub fn supports(&self, firmware: Firmware) -> bool {
+        match firmware {
+            Firmware::Direct => self.direct,
+            Firmware::Uefi => self.uefi,
+        }
+    }
+
+    /// What to choose unless somebody wants something else.
+    pub fn firmware(&self) -> Firmware {
+        if self.direct {
+            Firmware::Direct
+        } else {
+            Firmware::Uefi
+        }
+    }
+}
+
+pub const NEEDS_UEFI: &str = "BlueVM found no Linux kernel and initrd in this ISO's boot menu, so it cannot start it directly. The ISO has a boot loader for UEFI.";
+pub const NEEDS_DIRECT: &str =
+    "This ISO has no boot loader for UEFI. BlueVM can only start it directly.";
 
 pub const UNVERIFIED_WARNING: &str = "BlueVM cannot verify this image and has not tested it. Compare its SHA-256 with the publisher's before you install.";
 const DEFAULT_MEMORY_MIB: u32 = 4096;
@@ -149,9 +189,9 @@ fn verify(mut file: File, image: &Installer) -> Result<File> {
     Ok(file)
 }
 
-fn candidate(path: &Path, file: &File) -> Result<Candidate> {
+fn candidate(path: &Path, file: &File) -> Result<Detected> {
     if let Some(id) = InstallerId::candidate(file.metadata()?.len()) {
-        return Ok(Candidate::Catalog(id));
+        return Ok(Detected::catalog(id));
     }
     // A partial download of a known image must not pass as another image.
     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -166,18 +206,35 @@ fn candidate(path: &Path, file: &File) -> Result<Candidate> {
     }
     let iso = Iso::open(file).context("This file is not a Linux installation ISO")?;
     iso.check_complete()?;
-    bootcfg::media(&iso)?.context(
-        "BlueVM found no Linux kernel and initrd in this ISO's boot menu, so it cannot start it.",
-    )?;
+    let uefi = iso.has_efi_partition().unwrap_or_else(|error| {
+        tracing::warn!(%error, "ignoring the partitions of an ISO");
+        false
+    });
+    let direct = match bootcfg::media(&iso) {
+        Ok(entry) => entry.is_some(),
+        Err(error) if uefi => {
+            tracing::warn!(%error, "ignoring the boot menu of an ISO");
+            false
+        }
+        Err(error) => return Err(error),
+    };
+    ensure!(
+        direct || uefi,
+        "BlueVM found no Linux kernel and initrd in this ISO's boot menu, and no boot loader for UEFI, so it cannot start it."
+    );
     let label = match iso.label() {
         "" => path.file_stem().unwrap_or_default().to_string_lossy(),
         label => label.into(),
     };
-    Ok(Candidate::Custom(label.into_owned()))
+    Ok(Detected {
+        image: Candidate::Custom(label.into_owned()),
+        direct,
+        uefi,
+    })
 }
 
 /// Look at an image without hashing it.
-pub fn detect_iso(path: &Path) -> Result<Candidate> {
+pub fn detect_iso(path: &Path) -> Result<Detected> {
     candidate(path, &lock(path)?)
 }
 
@@ -186,9 +243,17 @@ pub fn detect_iso(path: &Path) -> Result<Candidate> {
 pub fn identify_iso(
     path: &Path,
     allow_unverified: bool,
+    firmware: Firmware,
 ) -> Result<(InstallerId, Option<CustomIso>)> {
     let mut file = lock(path)?;
-    match candidate(path, &file)? {
+    let detected = candidate(path, &file)?;
+    if !detected.supports(firmware) {
+        match firmware {
+            Firmware::Direct => bail!("{NEEDS_UEFI} Use --firmware uefi for it."),
+            Firmware::Uefi => bail!(NEEDS_DIRECT),
+        }
+    }
+    match detected.image {
         Candidate::Catalog(id) => {
             verify(file, id.image().unwrap())?;
             Ok((id, None))
@@ -270,7 +335,8 @@ mod tests {
         let path = dir.path().join(INSTALLERS[1].filename);
         std::fs::write(&path, b"abc")?;
         for allow in [false, true] {
-            let error = identify_iso(&path, allow).unwrap_err().to_string();
+            let error = identify_iso(&path, allow, Firmware::Direct).unwrap_err();
+            let error = error.to_string();
             assert!(error.contains("incomplete"), "{error}");
         }
         let mut image = INSTALLERS.into_iter().next().unwrap();
@@ -286,8 +352,11 @@ mod tests {
     const MENU: &[u8] =
         b"menuentry 'Live' {\n linux /live/vmlinuz root=live:X quiet\n initrd /live/initrd\n}";
 
-    fn save(path: &Path, files: &[(&str, &[u8])]) -> Result<()> {
+    fn save(path: &Path, files: &[(&str, &[u8])], uefi: bool) -> Result<()> {
         let mut image = crate::iso::tests::image("Example 1.0", files)?;
+        if uefi {
+            crate::iso::tests::partition(&image, 0xef, None)?;
+        }
         image.rewind()?;
         std::io::copy(&mut image, &mut File::create(path)?)?;
         Ok(())
@@ -302,11 +371,24 @@ mod tests {
             ("/live/vmlinuz", b"kernel"),
             ("/live/initrd", b"initrd"),
         ];
-        save(&path, &files)?;
-        assert_eq!(detect_iso(&path)?, Candidate::Custom("Example 1.0".into()));
-        let error = identify_iso(&path, false).unwrap_err().to_string();
+        save(&path, &files, false)?;
+        let mut expected = Detected {
+            image: Candidate::Custom("Example 1.0".into()),
+            direct: true,
+            uefi: false,
+        };
+        assert_eq!(detect_iso(&path)?, expected);
+        let error = identify_iso(&path, true, Firmware::Uefi).unwrap_err();
+        assert_eq!(error.to_string(), NEEDS_DIRECT);
+        save(&path, &files, true)?;
+        expected.uefi = true;
+        assert_eq!(detect_iso(&path)?, expected);
+        assert_eq!(expected.firmware(), Firmware::Direct);
+        identify_iso(&path, true, Firmware::Uefi)?;
+        let error = identify_iso(&path, false, Firmware::Direct).unwrap_err();
+        let error = error.to_string();
         assert!(error.contains("--allow-unverified"), "{error}");
-        let (id, custom) = identify_iso(&path, true)?;
+        let (id, custom) = identify_iso(&path, true, Firmware::Direct)?;
         let custom = custom.unwrap();
         assert_eq!((id, custom.sha256.len()), (InstallerId::Other, 64));
         assert_eq!(custom.size_bytes, std::fs::metadata(&path)?.len());
@@ -325,12 +407,25 @@ mod tests {
         // Partial, unbootable and unrelated files are refused with consent too.
         bytes.truncate(bytes.len() - 2048);
         std::fs::write(&moved, &bytes)?;
-        assert!(identify_iso(&moved, true).is_err());
-        save(&moved, &files[..2])?;
-        let error = identify_iso(&moved, true).unwrap_err().to_string();
-        assert!(error.contains("boot menu"), "{error}");
+        for firmware in Firmware::ALL {
+            assert!(identify_iso(&moved, true, firmware).is_err());
+        }
+        save(&moved, &files[..2], false)?;
+        for firmware in Firmware::ALL {
+            let error = identify_iso(&moved, true, firmware)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("boot menu, and no boot loader"), "{error}");
+        }
+        save(&moved, &files[..2], true)?;
+        assert_eq!(detect_iso(&moved)?.firmware(), Firmware::Uefi);
+        identify_iso(&moved, true, Firmware::Uefi)?;
+        let error = identify_iso(&moved, true, Firmware::Direct).unwrap_err();
+        assert!(error.to_string().contains("--firmware uefi"), "{error}");
         std::fs::write(&moved, b"text")?;
-        assert!(identify_iso(&moved, true).is_err());
+        for firmware in Firmware::ALL {
+            assert!(identify_iso(&moved, true, firmware).is_err());
+        }
         Ok(())
     }
 }

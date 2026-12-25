@@ -695,6 +695,27 @@ impl DescChain {
         Ok(())
     }
 
+    /// `len` bytes of the readable or writable descriptors, after `skip` bytes.
+    pub fn part(
+        &self,
+        write: bool,
+        mut skip: usize,
+        mut len: usize,
+    ) -> impl Iterator<Item = Desc> + '_ {
+        let descs = self.descs.iter().filter(move |d| d.write == write);
+        descs.filter_map(move |d| {
+            let start = skip.min(d.len);
+            let n = len.min(d.len - start);
+            skip -= start;
+            len -= n;
+            (n > 0).then_some(Desc {
+                addr: d.addr + start as u64,
+                len: n,
+                write,
+            })
+        })
+    }
+
     pub fn read_all(&self, ram: &Ram) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         for d in self.descs.iter().filter(|d| !d.write) {
