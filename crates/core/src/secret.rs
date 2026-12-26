@@ -1,6 +1,7 @@
 //! Encryption of files that contain secrets of a guest, such as its memory. Each
 //! file has a random key of its own. Windows protects that key, so that only the
-//! same user on the same PC can open the file.
+//! same user on the same PC can open the file. Exported VMs use a password
+//! instead.
 use anyhow::{Context, Result, ensure};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
@@ -14,7 +15,7 @@ use windows_sys::Win32::{
     },
 };
 
-const KEY: usize = 32;
+pub(crate) const KEY: usize = 32;
 /// Never use the same one twice with a key.
 pub type Nonce = [u8; 12];
 /// Proves that nobody changed the data.
@@ -49,6 +50,11 @@ pub struct Key {
 unsafe impl Send for Key {}
 
 impl Key {
+    /// A key that Windows does not protect.
+    pub(crate) fn new(bytes: &[u8; KEY]) -> Result<Self> {
+        Self::import(bytes, Vec::new())
+    }
+
     pub fn create() -> Result<Self> {
         let mut bytes = [0; KEY];
         random(&mut bytes)?;

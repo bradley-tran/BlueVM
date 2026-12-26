@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+argon2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -19,6 +20,7 @@ windows-sys.workspace = true
 vhdx.workspace = true
 guid.workspace = true
 pal_async.workspace = true
+zstd.workspace = true
 futures-executor = "0.3"
 
 [dev-dependencies]

@@ -307,6 +307,7 @@ struct Live {
     lease: Mutex<Lease>,
     network: bluevm_vmm::NetworkSession,
     shares: bluevm_vmm::ShareSession,
+    discs: bluevm_vmm::DiscSession,
 }
 
 fn run() -> Result<()> {
@@ -319,6 +320,9 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let id: Uuid = arg.parse()?;
+    let from_disc = std::env::args()
+        .nth(2)
+        .is_some_and(|a| a == control::FROM_DISC);
     let lib = Library::open()?;
     let lease = lib.acquire(id)?;
     let dir = lease.dir.clone();
@@ -377,7 +381,8 @@ fn run() -> Result<()> {
                     Edit::Rename(name) => Some(name.clone()),
                     _ => None,
                 };
-                let later = bluevm_vmm::edit(&live.lease, &live.network, &live.shares, edit)?;
+                let later =
+                    bluevm_vmm::edit(&live.lease, &live.network, &live.shares, &live.discs, edit)?;
                 if let Some(name) = name {
                     *handler.name.lock().unwrap() = name;
                     handler.news.notify_one();
@@ -411,6 +416,7 @@ fn run() -> Result<()> {
                 lease: Mutex::new(lease),
                 network,
                 shares,
+                discs: bluevm_vmm::DiscSession::new(from_disc),
             });
             let pool = Pool::new();
             loop {
@@ -419,6 +425,7 @@ fn run() -> Result<()> {
                     &live.network,
                     &audio,
                     &live.shares,
+                    &live.discs,
                     &clipboard,
                     &rx,
                     &worker.display,

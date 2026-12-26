@@ -15,7 +15,7 @@ cargo test --workspace --locked
 
 The GUI and CLI start the `bluevm-runner.exe` beside them. After changing VM code, run `cargo build --workspace --locked` and start the VM again. Running `cargo run -p bluevm-gui` alone can leave an older runner in place. The debug profile optimizes the virtual machine monitor while keeping debug assertions enabled.
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.23.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.24.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
 ## UEFI firmware
 
@@ -42,7 +42,7 @@ Without firmware, BlueVM passes kernel arguments. UEFI guests get the same infor
 | `i8042.nopnp`, `reboot=k` | The DSDT lists the PS/2 devices, and the FADT has a reset register. |
 | `systemd.mount-extra`, `tmpfiles.extra`, `systemd-growfs-root.service` | systemd credentials in SMBIOS strings of type 11 |
 
-The chipset looks like Intel's Q35 to the firmware, but only has what OVMF needs: the flash chip, `fw_cfg`, PCI configuration in memory and the power management registers. The **Software framebuffer** is QEMU's `bochs-display` in these VMs.
+The chipset looks like Intel's Q35 to the firmware, but only has what OVMF needs: the flash chip, `fw_cfg`, PCI configuration in memory and the power management registers. The **Software framebuffer** is QEMU's `bochs-display` in these VMs. Its memory stays in place while the guest has switched it off: Windows does that for a moment at its start, and draws at the same time with SSE instructions that `mmio.rs` does not emulate.
 
 ## TPM, Secure Boot and encryption
 
@@ -50,13 +50,40 @@ The chipset looks like Intel's Q35 to the firmware, but only has what OVMF needs
 
 The permanent memory of the TPM is in `tpm-<uuid>.bin`, in two encrypted copies. Each change replaces the older one before the guest gets its answer, so a power cut leaves one of them intact. The rest of the TPM's state is in the saved state of the VM, together with the tag of the file that belongs to it.
 
+**UEFI variables:** the firmware only marks a value as old when it writes a new one. Once less than about 33 KiB are free, it rewrites the whole store at its next start, byte by byte with two exits each, which takes 44 seconds. Windows leaves about 6 KiB of old values per start. `keys::tidy` removes them before a start if there are more than 64 KiB.
+
 **Secure Boot:** `keys.rs` writes Microsoft's keys into the file with the UEFI variables before a start, if the setting of the VM differs from the variables. They are the templates of Hyper-V, which OpenVMM includes: one for Windows, and one with the key for the boot loaders of Linux distributions. Existing variables stay as they are. After each run, BlueVM updates the setting from the variables, because the menu of the firmware can change it too. The variables are not protected by system management mode, so a program with full rights in the guest can change them.
 
 **Saved memory:** `state.rs` encrypts each chunk of 4 MiB and the header with AES-256-GCM. The file has its own random key, which Windows protects for the user's account (DPAPI, `secret.rs`). The number of a chunk is its nonce, so chunks cannot change places. Only the first page, with the protected key, is readable. BlueVM still reads the unencrypted formats of v0.16 to v0.22.
 
-**Configuration:** `vm.json` has version 5 if the VM or one of its snapshots has a TPM or Secure Boot, and the older version otherwise. `Library::list` returns VMs of newer versions and damaged ones separately, with the reason. Nothing changes or deletes them.
+**Configuration:** `vm.json` has version 6 if an imported VM has snapshots and a new ID. The link of its first disk layer then still names the ID from before, which is in `origin`. It has version 5 if the VM or one of its snapshots has a TPM or Secure Boot, and the older version otherwise. `Library::list` returns VMs of newer versions and damaged ones separately, with the reason. Nothing changes or deletes them.
 
 **Password questions:** some systems, such as Ubuntu 26.04, Pop!_OS and Debian from the network installer, load their driver for **Virtio GPU** only after they have unlocked the disk. Until then the display is black. With direct start, systemd asks on the serial port as well, and `question.rs` finds the question there: a line without an end, after which the guest is quiet for a second. Nothing arrives there from Debian, which only asks on its invisible console, or with UEFI firmware. The console then gives a general hint after five seconds without a picture. In both cases it passes the keyboard to the guest without a click.
+
+## Exported VMs
+
+`archive.rs` has the format, and `transfer.rs` decides what goes in and what an import accepts.
+
+- **Header:** 112 bytes with the format version, the salt and cost of Argon2id (256 MiB, 3 passes), the key of the file and a checksum. The password's key encrypts the file's key. Without a password, the file's key is in the header, so there is only one path through the code. Reading limits the cost, because a crafted file could ask for any amount of memory.
+- **Records:** first the manifest with the cleaned `vm.json` and the list of files, then up to 1 MiB of file data each, and at last the totals. Each is compressed with zstd and encrypted with AES-256-GCM. The number of a record is its nonce, so records cannot be left out, repeated or swapped. File and position are inside.
+- **Empty areas** of sparse files are left out. An import leaves them out as well, so the disk stays sparse.
+- **An import trusts nothing in the file**, because everybody can write one. File names come from the validated configuration, never from the file. Positions and sizes are checked, and the layers are opened before the VM appears in the library.
+- **The TPM's memory** is in the file as such, and the import protects it for the present Windows account.
+
+`pipeline.rs` runs the compression on several threads and keeps the order.
+
+## DVD drive
+
+`disc.rs` has the disc, its tray and the session of the runner that changes them. `cdrom.rs` answers the commands of the guest, for two kinds of drives:
+
+| Guest | Drive |
+| --- | --- |
+| Windows, and each installer with UEFI firmware | A port of the AHCI controller (`ahci.rs`) |
+| Installed Linux | `virtio-scsi` in slot 2 (`scsi.rs`) |
+
+An empty AHCI drive made Debian start 0.9 seconds later: Linux waits for the link, and its `libata` runs an error recovery after each command that fails, as they do without a disc. With `virtio-scsi`, there is no difference to v0.23. Windows, which keeps the AHCI drive, also starts as fast as before, with and without a disc. Its start times differ by 3 seconds from one start to the next, so compare several.
+
+If the guest has locked the tray, BlueVM asks it to eject and waits a few seconds. A saved state (format 7) contains the tray and identifies the disc by its path, size and time. After a resume with another disc, the guest gets the same message as after a change.
 
 ## Windows guests
 
@@ -213,7 +240,7 @@ For UEFI firmware, install Debian, Fedora, Ubuntu and a Btrfs distribution with 
 
 For Windows guests, install Windows 11 with the defaults of `bluevm create`, or in **New VM**. Setup has to start without a key press. Install it once with the TPM and Secure Boot, where Setup has to accept the VM by itself, and once without them. After the first login and a restart, check in the guest:
 
-- No device has a problem (`Get-PnpDevice -PresentOnly | ? Status -ne OK`), and the VM has no DVD drives left.
+- No device has a problem (`Get-PnpDevice -PresentOnly | ? Status -ne OK`), and the VM has one empty DVD drive left.
 - The time zone is that of the host, and the clock is right after a start, a resume and a restored snapshot.
 - The desktop follows the size of the console and fullscreen, the pointer is seamless, and text and images can be copied both ways.
 - After the installation of WinFsp and a restart, Explorer shows the shared folders and copies files to them.
@@ -253,6 +280,10 @@ Test an installed v0.4 Debian VM and a fresh Ubuntu VM. For each, create a snaps
 For each installed test guest, clone the current disk and an older snapshot without the ISO. Verify their different file contents and settings. Boot the source and clone together, check their MAC addresses and NAT connectivity, and make distinct persistent changes. Shut down and delete the disposable source and all its snapshots, then reboot the clones. Check cancellation in both clients and confirm the source still boots.
 
 For suspend and resume, use installed guests with the QEMU guest agent. Suspend during a compile job, during audio playback, with an SSH session open and during an installation. After each resume, check `date`, the clipboard, a new SSH connection through a forward, the pointer and a console resize. Then shut down the guest and run `e2fsck -fn` on its disk from another guest. Sign out of Windows, restart it and shut it down with one and with two running VMs, both with the console open and closed, and confirm that all of them resume. Fill the host drive until a suspend fails and confirm that the guest continues. Start a suspended VM with v0.14 and confirm that the current version refuses the outdated state.
+
+For exports, use Windows 11 with BitLocker, a TPM and snapshots, and a Linux guest with each kind of firmware. Export the VM, check the file, delete the VM and import it. Windows has to start without its recovery key and with the same hardware ID (`Get-CimInstance Win32_ComputerSystemProduct`), and each snapshot has to restore. Import a file beside its original, start both, and compare their network addresses. Then take, restore, consolidate and clone snapshots of the import. Cancel an export and an import in both clients, and confirm that no file and no folder is left. If you can, import on another PC and under another Windows account.
+
+For the DVD drive, insert, replace and eject discs in running guests of each distribution and Windows, from both clients and inside the guest, while the guest reads and while it does not. Compare the checksum of a whole ISO. Suspend while the guest reads from the disc, and resume with the same ISO, with another one and with none. Start from a disc with both kinds of firmware, restart, and confirm that the guest starts from its disk again. Compare the boot time and the idle CPU time of an empty drive with the version before.
 
 Run CPU-bound workers on all eight cores for 30 minutes while verifying disk writes and transferring checksummed data over SSH. Confirm that the workers execute concurrently and check for stalls, kernel errors or mismatched data. Run ten consecutive restarts, then verify graceful shutdown. Test force-off separately on a disposable VM.
 

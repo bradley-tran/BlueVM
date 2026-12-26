@@ -42,12 +42,13 @@ impl Firmware {
         vars: &Path,
         tpm: Option<&Path>,
         windows: Option<[u8; 16]>,
+        disc_first: bool,
         strings: &[String],
     ) -> Result<Self> {
         let flash = Flash::load(&m.ram, CODE, vars)?;
         m.enter_firmware()?;
         Ok(Self {
-            config: config(m, windows, tpm.is_some(), strings),
+            config: config(m, windows, tpm.is_some(), disc_first, strings),
             flash,
             tpm: tpm.map(Tpm::start).transpose()?,
         })
@@ -116,7 +117,13 @@ pub fn prepare(vars: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn config(m: &Machine, windows: Option<[u8; 16]>, tpm: bool, strings: &[String]) -> FwCfg {
+fn config(
+    m: &Machine,
+    windows: Option<[u8; 16]>,
+    tpm: bool,
+    disc_first: bool,
+    strings: &[String],
+) -> FwCfg {
     let low = m.ram.len.min(LOW_LIMIT);
     let mut e820 = Vec::new();
     for (address, len, kind) in [
@@ -130,17 +137,26 @@ fn config(m: &Machine, windows: Option<[u8; 16]>, tpm: bool, strings: &[String])
             e820.extend(kind.to_le_bytes());
         }
     }
-    // The system disk comes before the installation ISO.
-    let order: &[u8] = match windows {
-        Some(_) => {
-            b"/pci@i0cf8/pci8086,2922@1/drive@0/disk@0\n/pci@i0cf8/pci8086,2922@1/drive@1/disk@0\n\0"
-        }
-        None => b"/pci@i0cf8/scsi@1/disk@0,0\n/pci@i0cf8/scsi@2/disk@0,0\n\0",
+    // The disk, the installation ISO, and the DVD drive of an installed guest.
+    let mut order = match windows {
+        Some(_) => vec![
+            "/pci@i0cf8/pci8086,2922@1/drive@0/disk@0",
+            "/pci@i0cf8/pci8086,2922@1/drive@1/disk@0",
+        ],
+        None => vec![
+            "/pci@i0cf8/scsi@1/disk@0,0",
+            "/pci@i0cf8/scsi@2/disk@0,0",
+            "/pci@i0cf8/scsi@2/channel@0/disk@0,0",
+        ],
     };
+    if disc_first {
+        order.rotate_right(1);
+    }
+    let order = order.join("\n") + "\n\0";
     let mut files = vec![
         ("etc/e820", e820),
         ("etc/boot-menu-wait", MENU_WAIT_MS.to_le_bytes().to_vec()),
-        ("bootorder", order.to_vec()),
+        ("bootorder", order.into_bytes()),
     ];
     files.extend(tables::files(m.ram.len, m.cpus, windows, tpm, strings));
     FwCfg::new(m.cpus, files)

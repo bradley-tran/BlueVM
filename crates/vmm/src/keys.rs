@@ -163,6 +163,31 @@ fn write(file: &mut [u8], variables: &[Variable]) -> Result<()> {
     Ok(())
 }
 
+/// How much space old values may take. The firmware needs 33 KiB of free space.
+const OLD_VALUES: usize = 64 << 10;
+
+/// Remove the old values of variables if there are many. Returns whether that
+/// changed anything.
+///
+/// The firmware only marks a value as old when it writes a new one. Without
+/// enough free space, it writes the whole store again when it starts, byte by
+/// byte. That took 44 seconds, about every 30th time that Windows started.
+pub fn tidy(file: &mut Vec<u8>) -> Result<bool> {
+    let variables = parse(file)?;
+    let mut tidied = file.clone();
+    write(&mut tidied, &variables)?;
+    ensure!(parse(&tidied)? == variables, "the variables have changed");
+    let used = |file: &[u8]| -> Result<usize> {
+        let last = file[store(file)?].iter().rposition(|&byte| byte != 0xff);
+        Ok(last.map_or(0, |at| at + 1))
+    };
+    let changed = used(file)? > used(&tidied)? + OLD_VALUES;
+    if changed {
+        *file = tidied;
+    }
+    Ok(changed)
+}
+
 /// Whether the firmware checks signatures with these variables.
 pub fn is_on(file: &[u8]) -> Result<bool> {
     let variables = parse(file)?;
@@ -389,6 +414,43 @@ mod tests {
         assert!(switch(&mut file, true, false)?);
         let found = parse(&file)?;
         assert_eq!((found.len(), &found[0]), (5, &own));
+        Ok(())
+    }
+
+    #[test]
+    fn only_old_values_are_removed() -> Result<()> {
+        let mut file = EMPTY.to_vec();
+        let owned = Variable::new(GLOBAL, PLATFORM_KEY, 0x27, b"own key".to_vec());
+        let mut all = vec![owned.clone()];
+        all.extend((0..200u8).map(|i| variable("ConOut", &[i; 501])));
+        let last = variable("Lang", b"en");
+        all.push(last.clone());
+        write(&mut file, &all)?;
+        // The firmware has replaced all values of this variable but one.
+        let area = store(&file)?;
+        let at = |i: usize| {
+            let own = (HEADER + 6 + 7usize).next_multiple_of(4);
+            area.start + own + i * (HEADER + 14 + 501usize).next_multiple_of(4)
+        };
+        for i in 0..199 {
+            file[at(i) + 2] = 0x3c;
+        }
+        let wanted = [owned, variable("ConOut", &[199; 501]), last];
+        assert_eq!(parse(&file)?, wanted);
+        assert!(tidy(&mut file)?);
+        assert_eq!(parse(&file)?, wanted);
+        assert!(file[area.start + 1000..area.end].iter().all(|&b| b == 0xff));
+        assert!(file[..area.start] == EMPTY[..area.start]);
+        assert!(file[area.end..] == EMPTY[area.end..]);
+        // A few old ones do no harm, and neither do many that are in use.
+        assert!(!tidy(&mut file)?);
+        let used: Vec<_> = (0..200u8)
+            .map(|i| variable(&format!("Boot{i:04}"), &[i; 501]))
+            .collect();
+        write(&mut file, &used)?;
+        assert!(!tidy(&mut file)?);
+        assert_eq!(parse(&file)?, used);
+        assert!(tidy(&mut vec![0; VARS]).is_err());
         Ok(())
     }
 

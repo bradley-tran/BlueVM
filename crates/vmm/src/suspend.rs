@@ -49,6 +49,11 @@ impl Saved {
         self.hyper_v.as_ref().map(|h| h.features)
     }
 
+    /// Whether the guest has a drive whose disc can change.
+    pub fn has_tray(&self) -> bool {
+        self.board.pci.has_tray()
+    }
+
     /// Before v0.18 only VMs with shared folders had the device for them.
     pub fn has_shares(&self) -> bool {
         self.board.pci.fs.is_some()

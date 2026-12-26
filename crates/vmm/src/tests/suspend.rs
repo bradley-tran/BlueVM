@@ -510,6 +510,7 @@ pub(super) struct Live {
     pub lease: Mutex<Lease>,
     pub network: NetworkSession,
     pub shares: ShareSession,
+    pub discs: DiscSession,
 }
 
 pub(super) fn drive_and_change_vm(
@@ -525,7 +526,13 @@ pub(super) fn drive_and_change_vm(
             })?;
             let live = current.read().unwrap();
             let live = live.as_ref().context("the VM has stopped")?;
-            edit(&live.lease, &live.network, &live.shares, change)
+            edit(
+                &live.lease,
+                &live.network,
+                &live.shares,
+                &live.discs,
+                change,
+            )
         })
     };
     let again = |exit| Ok(exit == Exit::Suspended);
@@ -566,6 +573,7 @@ pub(super) fn drive_live(
                 lease: Mutex::new(lease),
                 network,
                 shares,
+                discs: DiscSession::new(false),
             });
             let live = current.read().unwrap();
             let sessions = live.as_ref().unwrap();
@@ -574,6 +582,7 @@ pub(super) fn drive_live(
                 &sessions.network,
                 &audio,
                 &sessions.shares,
+                &sessions.discs,
                 &clipboard,
                 &rx,
                 &display,
