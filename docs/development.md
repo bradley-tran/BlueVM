@@ -15,7 +15,7 @@ cargo test --workspace --locked
 
 The GUI and CLI start the `bluevm-runner.exe` beside them. After changing VM code, run `cargo build --workspace --locked` and start the VM again. Running `cargo run -p bluevm-gui` alone can leave an older runner in place. The debug profile optimizes the virtual machine monitor while keeping debug assertions enabled.
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.24.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.24.1-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
 ## UEFI firmware
 
@@ -219,7 +219,7 @@ The tests that end in `_suspend` cover suspend and resume. The boot tests suspen
 
 `live_frames` shows numbered frames at 60 Hz in a Debian live guest and checks that they arrive complete, in order and evenly spaced, with at most 12 of 1,200 missing. It takes about a minute.
 
-`live_edit` starts a Debian live guest without port forwards and shared folders, then adds, changes and removes them while it runs. It checks each step in the guest and on Windows, with TCP connections and files open, and again after a suspend and resume. It takes about a minute.
+`live_edit` starts a Debian live guest without port forwards and shared folders, then adds, changes and removes them while it runs. It checks each step in the guest and on Windows, with TCP connections and files open, and again after a suspend and resume. It also checks that the guest cannot use a forward to reach other programs on `127.0.0.1`. It takes about a minute.
 
 `live_busy_host` keeps every CPU of the host busy and starts the unverified ISO 20 times with 4 vCPUs. In v0.17, about half of these starts stopped with `IO-APIC + timer doesn't work!`, because the kernel's check of its timer missed ticks. BlueVM now passes `no_timer_check`. The test takes about four minutes.
 

@@ -1,5 +1,11 @@
 # Revision history of BlueVM
 
+## 0.24.1 -- 2026-12-26
+
+- **Security fix: a guest could reach programs on Windows that only listen on `127.0.0.1`.** This affects v0.2 to v0.24.0. Once a program on Windows had connected through a TCP forward, the guest saw it under the address `10.0.2.254`. Through this address, the guest could connect to any TCP or UDP port of `127.0.0.1`, for example a database or a development server. Without **NAT**, a VM was not affected.
+- **To get the fix, shut down or suspend each running VM, install v0.24.1 and start the VM again.** A running VM keeps the old version until then. The settings do not change, and forwards work as before.
+- VMs that you suspended with v0.16 or newer resume in v0.24.1.
+
 ## 0.24.0 -- 2026-12-26
 
 - **Back up a VM or move it to another PC in one file.** Choose **Export** and **Import** in the manager, or use `bluevm export` and `bluevm import`. The file contains the disk, all snapshots, the UEFI settings and the TPM, so Windows with BitLocker starts without its recovery key. See [Back up and move a VM](README.md#back-up-and-move-a-vm).

@@ -231,6 +231,34 @@ fn supported(frame: &[u8]) -> bool {
     }
 }
 
+const SUBNET: [u8; 3] = [10, 0, 2];
+const GATEWAY: u8 = 1;
+
+/// Whether the NAT may see a frame from the guest.
+///
+/// The NAT gives programs on Windows an address of the virtual network when
+/// they use a forward, and takes packets to this address back to 127.0.0.1,
+/// whatever their port. So the guest may answer there, but not ask.
+fn permitted(frame: &[u8]) -> bool {
+    const TCP: u8 = 6;
+    const SYN: u8 = 2;
+    const ACK: u8 = 16;
+    if frame.get(12..14) != Some(&[8, 0]) {
+        return true;
+    }
+    let Some(ip) = frame.get(14..).filter(|ip| ip.len() >= 20) else {
+        return false;
+    };
+    if ip[16..19] != SUBNET || ip[19] == GATEWAY {
+        return true;
+    }
+    let header = usize::from(ip[0] & 15) * 4;
+    ip[9] == TCP
+        && ip
+            .get(header + 13)
+            .is_some_and(|flags| flags & (SYN | ACK) != SYN)
+}
+
 impl Client for Host {
     fn driver(&self) -> &dyn Driver {
         &self.driver
@@ -299,6 +327,10 @@ impl Nat {
             match event {
                 Ok(Event::Packet(frame)) => {
                     if self.udp.send(&frame) {
+                        continue;
+                    }
+                    if !permitted(&frame) {
+                        tracing::debug!("dropped a packet to an address of the virtual network");
                         continue;
                     }
                     let mut stack = self.stack.access(&mut self.client);

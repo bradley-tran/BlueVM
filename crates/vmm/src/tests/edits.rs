@@ -168,6 +168,20 @@ for port in 7000, 7001:
     threading.Thread(target=udp, args=(port,)).start()
 "#;
 
+/// Tries to reach a TCP and a UDP port of Windows under the address that the
+/// guest sees for its clients there.
+const INTRUDER: &str = r#"
+import socket, subprocess, sys
+peers = subprocess.check_output(["ss", "-Htn", "state", "established", "sport = :7000"], text=True)
+address = peers.split()[3].rsplit(":", 1)[0]
+socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b"x", (address, int(sys.argv[2])))
+try:
+    socket.create_connection((address, int(sys.argv[1])), 3)
+    print(address, "answers")
+except OSError:
+    print(address, "does not answer")
+"#;
+
 /// Appends to a file that stays open, and reports the first error.
 const WRITER: &str = r#"
 exec 3>>$1 2>$2
@@ -273,6 +287,17 @@ fn change_everything(
     let mut open = dial(tcp_host)?;
     ensure!(ask_tcp(&mut open, "a")? == "7000:a");
     ensure!(ask_udp(udp_host, b"b")? == b"7000:b");
+    fs::write(work.join("intruder.py"), INTRUDER)?;
+    let (stream, datagrams) = (
+        TcpListener::bind("127.0.0.1:0")?,
+        UdpSocket::bind("127.0.0.1:0")?,
+    );
+    let ports = [stream.local_addr()?.port(), datagrams.local_addr()?.port()];
+    let result = guest.run(&format!("python3 intruder.py {} {}", ports[0], ports[1]))?;
+    datagrams.set_nonblocking(true)?;
+    let udp_arrived = datagrams.recv(&mut [0]).is_ok();
+    eprintln!("127.0.0.1 from the guest: {result}, UDP arrived: {udp_arrived}");
+    ensure!(result.ends_with("does not answer") && !udp_arrived);
     let large = [7; 1472];
     ensure!(ask_udp(udp_host, &large)? == large);
     now(Edit::Replace {
