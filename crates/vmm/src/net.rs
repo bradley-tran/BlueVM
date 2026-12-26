@@ -28,7 +28,11 @@ use std::{
     future::poll_fn,
     net::{Ipv4Addr, SocketAddrV4},
     pin::pin,
-    sync::{Arc, Mutex, mpsc::SyncSender},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::SeqCst},
+        mpsc::SyncSender,
+    },
     thread::{self, JoinHandle},
 };
 
@@ -40,6 +44,8 @@ pub const SLOT: u8 = 3;
 // Modern virtio_net_hdr_v1 (10-byte base + 2-byte num_buffers).
 pub const HEADER: usize = 12;
 const MAX_QUEUE: u16 = 128;
+/// How many packets from the guest can wait for the NAT.
+const MAX_EVENTS: usize = 256;
 const NOTIFY: usize = 56;
 const ISR: usize = 60;
 const DEVICE: usize = 64;
@@ -190,8 +196,9 @@ impl NetworkSession {
         };
 
         let mut pool = DefaultPool::new();
-        let (tx, events) = bounded(256);
+        let (tx, events) = bounded(MAX_EVENTS);
         let (frames, rx) = bounded(256);
+        let blocked = Arc::new(AtomicBool::new(false));
         let guest = Output { frames, wake };
         let links = self.links.clone();
         let mut nat = Nat {
@@ -203,6 +210,7 @@ impl NetworkSession {
             },
             stack: Consomme::new(params),
             udp: Relay::new(ends),
+            blocked: blocked.clone(),
         };
         let mut live = lock(&self.live);
         for port in &live.ports {
@@ -219,6 +227,7 @@ impl NetworkSession {
             mac,
             tx,
             rx,
+            blocked,
             worker: Some(worker),
         })))
     }
@@ -309,6 +318,8 @@ struct Nat {
     client: Host,
     stack: Consomme,
     udp: Relay,
+    /// See `Nic`.
+    blocked: Arc<AtomicBool>,
 }
 
 impl Nat {
@@ -350,6 +361,9 @@ impl Nat {
                 next.as_mut().poll(cx)
             })
             .await;
+            if events.len() <= MAX_EVENTS / 2 && self.blocked.swap(false, SeqCst) {
+                (self.client.guest.wake)();
+            }
             match event {
                 Ok(Event::Packet(frame)) => {
                     if self.udp.send(&frame) {
@@ -391,12 +405,29 @@ pub struct Nic {
     pub mac: [u8; 6],
     tx: Sender<Event>,
     rx: Receiver<Vec<u8>>,
+    /// Packets wait in the guest's queue, because the NAT has no room.
+    blocked: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Nic {
     pub fn has_rx(&self) -> bool {
         !self.rx.is_empty()
+    }
+
+    /// Whether the guest's packets have to wait. The NAT then wakes the device
+    /// as soon as it has room.
+    ///
+    /// A lost packet is worse than a late one: `consomme` remembers four gaps
+    /// in a TCP stream. After that it also refuses the packet that would close
+    /// the first gap, and the connection hangs until the guest gives up.
+    fn is_blocked(&self) -> bool {
+        if !self.tx.is_full() {
+            return false;
+        }
+        self.blocked.store(true, SeqCst);
+        // The NAT could have caught up before it was able to see this.
+        self.tx.is_full()
     }
 
     pub fn reset(&mut self) {
@@ -411,7 +442,7 @@ impl Nic {
         let start = ring.last;
         let mut notify = false;
         for _ in 0..MAX_QUEUE {
-            if receiving && !self.has_rx() {
+            if receiving && !self.has_rx() || !receiving && self.is_blocked() {
                 break;
             }
             let Some(head) = ring.next_head(ram)? else {
@@ -437,7 +468,6 @@ impl Nic {
                     && supported(&packet[HEADER..])
                 {
                     packet.drain(..HEADER);
-                    // Never stall the vCPU on a saturated network.
                     let _ = self.tx.try_send(Event::Packet(packet));
                 }
             }
@@ -699,13 +729,13 @@ impl Net {
     }
 
     pub fn poll(&mut self, ram: &Ram, sink: &dyn InterruptSink) {
-        if self.state.nic.has_rx()
-            && let Err(error) = self.state.process(&mut self.pci, ram, 0, sink)
-        {
-            tracing::warn!(%error, "disabling invalid virtio-net RX queue");
-            self.state.queues[0].enabled = false;
-            self.state.status |= NEEDS_RESET;
-            self.pci.signal_config(&mut self.state.isr, sink);
+        for (index, ready) in [(0, self.state.nic.has_rx()), (1, true)] {
+            if ready && let Err(error) = self.state.process(&mut self.pci, ram, index, sink) {
+                tracing::warn!(%error, index, "disabling invalid virtio-net queue");
+                self.state.queues[index].enabled = false;
+                self.state.status |= NEEDS_RESET;
+                self.pci.signal_config(&mut self.state.isr, sink);
+            }
         }
     }
 

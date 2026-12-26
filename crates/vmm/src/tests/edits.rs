@@ -394,6 +394,7 @@ fn live_edit() -> Result<()> {
                 display: bluevm_core::DisplayMode::Gpu,
                 resolution: Default::default(),
                 audio: bluevm_core::AudioMode::On,
+                microphone: false,
                 clipboard: bluevm_core::ClipboardMode::Bidirectional,
             },
             16,

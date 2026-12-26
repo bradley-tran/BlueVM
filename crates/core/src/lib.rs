@@ -224,6 +224,8 @@ impl std::str::FromStr for ClipboardMode {
     }
 }
 
+const NEEDS_AUDIO: &str = "The microphone needs audio. Turn it on as well.";
+
 /// Creation can omit memory to use the verified installer default. Settings
 /// always carry an explicit amount of memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +235,9 @@ pub struct Resources<M = u32> {
     pub display: DisplayMode,
     pub resolution: Resolution,
     pub audio: AudioMode,
+    /// Missing in snapshots from before v0.26.
+    #[serde(default)]
+    pub microphone: bool,
     pub clipboard: ClipboardMode,
 }
 
@@ -291,6 +296,9 @@ pub struct Vm {
     pub resolution: Resolution,
     #[serde(default = "AudioMode::off")]
     pub audio: AudioMode,
+    /// Whether the guest can record from the host's microphone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub microphone: bool,
     #[serde(default = "ClipboardMode::off")]
     pub clipboard: ClipboardMode,
     pub disk_gib: u32,
@@ -385,6 +393,10 @@ impl Vm {
             None => UNVERIFIED_WARNING,
         })
     }
+    /// The microphone is a part of the sound device.
+    pub fn has_microphone(&self) -> bool {
+        self.microphone && self.audio == AudioMode::On
+    }
     pub fn resources(&self) -> Resources {
         Resources {
             cpus: self.cpus,
@@ -392,6 +404,7 @@ impl Vm {
             display: self.display,
             resolution: self.resolution,
             audio: self.audio,
+            microphone: self.microphone,
             clipboard: self.clipboard,
         }
     }
@@ -402,6 +415,7 @@ impl Vm {
             display: self.display,
             resolution: self.resolution,
             audio: self.audio,
+            microphone: self.microphone,
             clipboard: self.clipboard,
         } = resources;
     }
@@ -438,6 +452,7 @@ impl Vm {
             ensure!(self.installed, "snapshots of a VM without a system");
             storage.validate(self.uefi.as_ref())?;
         }
+        ensure!(!self.microphone || self.has_microphone(), NEEDS_AUDIO);
         ensure!(
             (self.installer_id == InstallerId::Other) == self.custom_iso.is_some(),
             "missing or unexpected installation image details"
@@ -483,6 +498,8 @@ pub struct Changes {
     pub display: Option<DisplayMode>,
     pub resolution: Option<Resolution>,
     pub audio: Option<AudioMode>,
+    /// Without audio, it is off.
+    pub microphone: Option<bool>,
     pub clipboard: Option<ClipboardMode>,
     pub disk_gib: Option<u32>,
     pub tpm: Option<bool>,
@@ -767,6 +784,7 @@ impl Library {
             display: resources.display,
             resolution: resources.resolution,
             audio: resources.audio,
+            microphone: resources.microphone,
             clipboard: resources.clipboard,
             disk_gib,
             iso,
@@ -831,7 +849,7 @@ impl Library {
     pub fn set_resources(&self, id: Uuid, changes: Changes) -> Result<Vm> {
         ensure!(
             changes != Changes::default(),
-            "specify CPU count, memory, disk size, display, resolution, audio, clipboard, TPM or Secure Boot"
+            "specify CPU count, memory, disk size, display, resolution, audio, microphone, clipboard, TPM or Secure Boot"
         );
         let mut lease = self.edit(id)?;
         let mut security = lease.vm.security();
@@ -839,12 +857,16 @@ impl Library {
         security.secure_boot = changes.secure_boot.unwrap_or(security.secure_boot);
         lease.check_security(security)?;
         let now = lease.vm.resources();
+        let audio = changes.audio.unwrap_or(now.audio);
         lease.vm.set_resources(Resources {
             cpus: changes.cpus.unwrap_or(now.cpus),
             memory_mib: changes.memory_mib.unwrap_or(now.memory_mib),
             display: changes.display.unwrap_or(now.display),
             resolution: changes.resolution.unwrap_or(now.resolution),
-            audio: changes.audio.unwrap_or(now.audio),
+            audio,
+            microphone: changes
+                .microphone
+                .unwrap_or(now.microphone && audio == AudioMode::On),
             clipboard: changes.clipboard.unwrap_or(now.clipboard),
         });
         lease.grow(changes.disk_gib.unwrap_or(lease.vm.disk_gib))?;
@@ -971,6 +993,7 @@ mod tests {
             display: DisplayMode::default(),
             resolution: Resolution::FullHd,
             audio: AudioMode::default(),
+            microphone: false,
             clipboard: ClipboardMode::default(),
             disk_gib: 32,
             installer_id: InstallerId::Debian,
@@ -1142,6 +1165,7 @@ mod tests {
             assert_eq!(serde_json::to_value(a)?, a.to_string().to_lowercase());
         }
         assert!(serde_json::from_str::<AudioMode>(r#""alsa""#).is_err());
+        assert!(!v05.microphone);
         legacy.as_object_mut().unwrap().remove("resolution");
         let v03: Vm = serde_json::from_value(legacy.clone())?;
         assert_eq!(v03.resolution, Resolution::Hd);
@@ -1179,6 +1203,7 @@ mod tests {
                     display: DisplayMode::Framebuffer,
                     resolution: Resolution::HdPlus,
                     audio: AudioMode::Off,
+                    microphone: false,
                     clipboard: ClipboardMode::Off,
                 },
                 Security::default(),
@@ -1234,6 +1259,7 @@ mod tests {
                 display: DisplayMode::Framebuffer,
                 resolution: Resolution::HdPlus,
                 audio: AudioMode::On,
+                microphone: false,
                 clipboard: ClipboardMode::HostToGuest,
             },
             Security::default(),
@@ -1293,9 +1319,25 @@ mod tests {
                 display: DisplayMode::Gpu,
                 resolution: Resolution::FullHd,
                 audio: AudioMode::Off,
+                microphone: false,
                 clipboard: ClipboardMode::HostToGuest,
             }
         );
+        // The microphone needs audio, and goes off with it.
+        let sound = |audio, microphone| {
+            set(Changes {
+                audio,
+                microphone,
+                ..none
+            })
+        };
+        assert!(sound(None, Some(true)).is_err());
+        assert!(sound(Some(AudioMode::On), Some(true))?.has_microphone());
+        assert!(set(both(Some(5), None))?.microphone);
+        assert!(sound(Some(AudioMode::Off), Some(true)).is_err());
+        assert!(lib.get(id)?.microphone);
+        assert!(!sound(Some(AudioMode::Off), None)?.microphone);
+        assert!(!sound(Some(AudioMode::On), None)?.microphone);
         let updated = set(Changes {
             clipboard: Some(ClipboardMode::GuestToHost),
             ..none

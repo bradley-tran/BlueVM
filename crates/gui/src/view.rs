@@ -619,10 +619,12 @@ impl App {
                 value("Display", format!("{w} × {h}    ·    {}", vm.display)),
                 value(
                     "Audio",
-                    match vm.audio {
-                        AudioMode::On if vm.windows.is_some() => "On    ·    HD Audio",
-                        AudioMode::On => "On    ·    Virtio sound",
-                        AudioMode::Off => "Off",
+                    match (vm.audio, vm.windows.is_some(), vm.has_microphone()) {
+                        (AudioMode::On, true, false) => "On    ·    HD Audio",
+                        (AudioMode::On, true, true) => "On, with microphone    ·    HD Audio",
+                        (AudioMode::On, false, false) => "On    ·    Virtio sound",
+                        (AudioMode::On, false, true) => "On, with microphone    ·    Virtio sound",
+                        (AudioMode::Off, ..) => "Off",
                     }
                 ),
                 value(
@@ -1502,6 +1504,14 @@ impl App {
         ]
         .align_y(Center)
         .spacing(12);
+        let microphone = column![
+            checkbox(f.has_microphone())
+                .label("Microphone")
+                .on_toggle_maybe((f.audio == AudioMode::On).then_some(Msg::Microphone)),
+            hint("Lets programs in the guest record from the default microphone of Windows. The console can mute it.")
+        ]
+        .spacing(5);
+        let audio = column![audio, microphone].spacing(12);
         let clipboard = row![
             column![
                 label("Clipboard sharing"),

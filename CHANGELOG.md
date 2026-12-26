@@ -1,5 +1,16 @@
 # Revision history of BlueVM
 
+## 0.26.0 -- 2026-12-27
+
+- **Copy files into the guest: drag them from Explorer onto the console**, or run `bluevm copy Debian .\report.pdf`. This works in Linux and Windows guests and needs only the agent that the clipboard already uses. The files arrive on the desktop or in **Downloads**, and nothing is overwritten. See [Copy files into the guest](README.md#copy-files-into-the-guest).
+- It follows the setting **Clipboard sharing**. For folders and for files from the guest to Windows, use shared folders as before.
+- **Use your microphone in the guest**, for calls, dictation and recordings. It is off until you check **Microphone** in **Settings** or run `bluevm set <vm> --microphone on`. BlueVM only opens it while a program in the guest records, and the console has a button to mute it. See [Microphone](README.md#microphone).
+- An imported VM starts with its microphone off. Clones keep the setting.
+- **Fix transfers out of the guest that stopped and never continued.** This affects v0.2 to v0.25, all guests, and uploads as well as downloads from the guest through a port forward. If the guest sent faster than BlueVM could pass on, packets were lost, and the connection could hang after that. In our tests, 9 of 20 transfers of 115 to 300 MB hung. Now none of 30 does.
+- **To get this fix, shut down or suspend each running VM, install v0.26 and start the VM again.**
+- v0.25 cannot resume memory that v0.26 has saved. It says so, and the VM can still start without it.
+- VMs that you suspended with v0.16 or newer resume in v0.26. Existing VMs need no changes and have no microphone.
+
 ## 0.25.0 -- 2026-12-26
 
 - **VMs can reach each other over a network.** Enter the same name under **VM network** in **Settings**, or use `bluevm network Web nat --join lab`. The guests find each other by name, for example `web.internal`, and each keeps a fixed address. See [Networks between VMs](README.md#networks-between-vms).

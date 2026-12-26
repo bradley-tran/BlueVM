@@ -153,6 +153,7 @@ struct Form {
     display: DisplayMode,
     resolution: Resolution,
     audio: AudioMode,
+    microphone: bool,
     clipboard: ClipboardMode,
     disk: String,
     disk_edited: bool,
@@ -243,8 +244,13 @@ impl Form {
             display: self.display,
             resolution: self.resolution,
             audio: self.audio,
+            microphone: self.has_microphone(),
             clipboard: self.clipboard,
         })
+    }
+    /// It needs audio.
+    fn has_microphone(&self) -> bool {
+        self.microphone && self.audio == AudioMode::On
     }
     fn disk_size(&self) -> Result<u32> {
         let disk = self.disk.parse().context("Enter disk size in GiB")?;
@@ -319,6 +325,7 @@ impl Default for Form {
             display: DisplayMode::default(),
             resolution: Resolution::default(),
             audio: AudioMode::default(),
+            microphone: false,
             clipboard: ClipboardMode::default(),
             disk: "32".into(),
             disk_edited: false,
@@ -385,6 +392,7 @@ enum Msg {
     Display(DisplayMode),
     Resolution(Resolution),
     Audio(AudioMode),
+    Microphone(bool),
     Clipboard(ClipboardMode),
     Ram(String),
     Disk(String),
@@ -607,6 +615,7 @@ impl App {
             display: Some(resources.display),
             resolution: Some(resources.resolution),
             audio: Some(resources.audio),
+            microphone: Some(resources.microphone),
             clipboard: Some(resources.clipboard),
             network: Some(self.form.mode),
             join: match self.form.joined.trim() {
@@ -830,6 +839,7 @@ impl App {
                         display: i.vm.display,
                         resolution: i.vm.resolution,
                         audio: i.vm.audio,
+                        microphone: i.vm.microphone,
                         clipboard: i.vm.clipboard,
                         disk: i.vm.disk_gib.to_string(),
                         disk_edited: true,
@@ -946,6 +956,7 @@ impl App {
             Msg::Display(d) => self.form.display = d,
             Msg::Resolution(r) => self.form.resolution = r,
             Msg::Audio(a) => self.form.audio = a,
+            Msg::Microphone(on) => self.form.microphone = on,
             Msg::Clipboard(c) => self.form.clipboard = c,
             Msg::Ram(v) => {
                 self.form.ram_edited = true;
@@ -1148,6 +1159,7 @@ impl App {
                                             display: resources.display,
                                             resolution: resources.resolution,
                                             audio: resources.audio,
+                                            microphone: resources.microphone,
                                             clipboard: resources.clipboard,
                                         },
                                         disk,

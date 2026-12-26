@@ -1,8 +1,8 @@
-//! Pure SPICE VDAgent clipboard protocol framing, state machine, and text/image
+//! Pure SPICE VDAgent protocol framing, the clipboard's state machine, and text/image
 //! format converters. Contains no Win32 calls so everything is unit-testable.
 use crate::state::saved;
 use anyhow::{Result, bail, ensure};
-use bluevm_core::ClipboardMode;
+use bluevm_core::{ClipboardMode, Uuid};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
@@ -32,20 +32,29 @@ pub const VD_AGENT_ANNOUNCE_CAPABILITIES: u32 = 6;
 pub const VD_AGENT_CLIPBOARD_GRAB: u32 = 7;
 pub const VD_AGENT_CLIPBOARD_REQUEST: u32 = 8;
 pub const VD_AGENT_CLIPBOARD_RELEASE: u32 = 9;
+pub const VD_AGENT_FILE_XFER_START: u32 = 10;
+pub const VD_AGENT_FILE_XFER_STATUS: u32 = 11;
+pub const VD_AGENT_FILE_XFER_DATA: u32 = 12;
 pub const VD_AGENT_MAX_CLIPBOARD: u32 = 14;
+
+pub const FILE_CAN_SEND_DATA: u32 = 0;
+pub const FILE_CANCELLED: u32 = 1;
 
 pub const CAP_CLIPBOARD_BY_DEMAND: u32 = 5;
 pub const CAP_CLIPBOARD_SELECTION: u32 = 6;
 pub const CAP_GUEST_LINEEND_LF: u32 = 8;
 pub const CAP_GUEST_LINEEND_CRLF: u32 = 9;
 pub const CAP_MAX_CLIPBOARD: u32 = 10;
+pub const CAP_FILE_XFER_DISABLED: u32 = 13;
+pub const CAP_FILE_XFER_DETAILED_ERRORS: u32 = 14;
 pub const CAP_CLIPBOARD_NO_RELEASE_ON_REGRAB: u32 = 16;
 
-// Only advertise clipboard capabilities so spice-vdagent never touches BlueVM's
+// Only advertise the clipboard and files so spice-vdagent never touches BlueVM's
 // virtio-input tablet, virtio-gpu display, or virtio-snd audio devices.
 pub const HOST_CAPS: u32 = (1 << CAP_CLIPBOARD_BY_DEMAND)
     | (1 << CAP_CLIPBOARD_SELECTION)
     | (1 << CAP_MAX_CLIPBOARD)
+    | (1 << CAP_FILE_XFER_DETAILED_ERRORS)
     | (1 << CAP_CLIPBOARD_NO_RELEASE_ON_REGRAB);
 
 pub const SELECTION_CLIPBOARD: u8 = 0;
@@ -84,6 +93,12 @@ pub fn encode_message(port: u32, msg_type: u32, payload: &[u8]) -> Vec<u8> {
         out.extend_from_slice(chunk);
     }
     out
+}
+
+/// Tell the agent to give up a file and to delete what it has of it.
+pub fn cancel_transfer(id: u32) -> Vec<u8> {
+    let payload = [id.to_le_bytes(), FILE_CANCELLED.to_le_bytes()].concat();
+    encode_message(VDP_CLIENT_PORT, VD_AGENT_FILE_XFER_STATUS, &payload)
 }
 
 /// Stateful streaming decoder for `VDIChunkHeader` + `VDAgentMessage`.
@@ -229,6 +244,14 @@ pub enum HostAction {
     ReadHostFormat(u32),
     WriteHostClipboard(HostClipboardData),
     ReadyChanged(bool),
+    FileStatus(FileStatus),
+}
+
+/// What the agent says about a file that it gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStatus {
+    pub id: u32,
+    pub result: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +280,10 @@ pub struct VdaEngine {
     guest_lineend_lf: bool,
     guest_lineend_crlf: bool,
     guest_no_release_on_regrab: bool,
+    guest_refuses_files: bool,
+
+    /// The file that the agent gets now.
+    pub transfer: Option<u32>,
 
     owner: Owner,
     pending_fetch: Option<PendingFetch>,
@@ -274,6 +301,11 @@ saved! {
         guest_lineend_lf: bool,
         guest_lineend_crlf: bool,
         guest_no_release_on_regrab: bool,
+        #[serde(default)]
+        guest_refuses_files: bool,
+        /// Also abandoned, but the agent has to be told.
+        #[serde(default)]
+        transfer: Option<u32>,
         owner: Owner,
     }
 }
@@ -299,9 +331,27 @@ impl VdaEngine {
             guest_lineend_lf: false,
             guest_lineend_crlf: false,
             guest_no_release_on_regrab: false,
+            guest_refuses_files: false,
+            transfer: None,
             owner: Owner::None,
             pending_fetch: None,
         }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    pub fn takes_files(&self) -> bool {
+        self.ready && !self.guest_refuses_files
+    }
+
+    /// Begin with the next file. Its number differs from all that an agent may
+    /// remember, also from before a restore.
+    pub fn new_transfer(&mut self) -> u32 {
+        let id = Uuid::new_v4().as_fields().0;
+        self.transfer = Some(id);
+        id
     }
 
     pub fn guest_crlf_only(&self) -> bool {
@@ -318,6 +368,8 @@ impl VdaEngine {
         self.guest_lineend_lf = false;
         self.guest_lineend_crlf = false;
         self.guest_no_release_on_regrab = false;
+        self.guest_refuses_files = false;
+        self.transfer = None;
         self.owner = Owner::None;
         self.pending_fetch = None;
         if was_ready {
@@ -431,7 +483,27 @@ impl VdaEngine {
             VD_AGENT_CLIPBOARD_REQUEST => self.handle_request(&msg.payload, out, actions),
             VD_AGENT_CLIPBOARD => self.handle_clipboard(&msg.payload, out, actions),
             VD_AGENT_CLIPBOARD_RELEASE => self.handle_release(&msg.payload),
+            VD_AGENT_FILE_XFER_STATUS => self.handle_file_status(&msg.payload, out, actions),
             _ => (),
+        }
+    }
+
+    fn handle_file_status(
+        &mut self,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+        actions: &mut Vec<HostAction>,
+    ) {
+        if payload.len() < 8 {
+            return;
+        }
+        let (id, result) = (u32_at(payload, 0), u32_at(payload, 4));
+        if self.transfer == Some(id) {
+            actions.push(HostAction::FileStatus(FileStatus { id, result }));
+        } else if result == FILE_CAN_SEND_DATA {
+            // The rest of this file is not coming. That happens if the memory
+            // of the guest was saved just after the offer.
+            out.extend(cancel_transfer(id));
         }
     }
 
@@ -456,6 +528,7 @@ impl VdaEngine {
         self.guest_lineend_crlf = caps_word & (1 << CAP_GUEST_LINEEND_CRLF) != 0;
         self.guest_no_release_on_regrab =
             caps_word & (1 << CAP_CLIPBOARD_NO_RELEASE_ON_REGRAB) != 0;
+        self.guest_refuses_files = caps_word & (1 << CAP_FILE_XFER_DISABLED) != 0;
 
         if request != 0 {
             out.extend_from_slice(&Self::encode_announce_caps(false));

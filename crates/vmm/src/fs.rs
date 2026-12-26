@@ -827,6 +827,7 @@ mod tests {
             display: bluevm_core::DisplayMode::Framebuffer,
             resolution: Resolution::Hd,
             audio: AudioMode::Off,
+            microphone: false,
             clipboard: bluevm_core::ClipboardMode::Off,
             disk_gib: 16,
             installer_id: Default::default(),

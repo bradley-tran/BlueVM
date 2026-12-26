@@ -174,6 +174,7 @@ fn installed_growth() -> Result<()> {
             display: None,
             resolution: None,
             audio: None,
+            microphone: None,
             clipboard: None,
             network: None,
             join: Default::default(),

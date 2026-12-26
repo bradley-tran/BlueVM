@@ -1,6 +1,6 @@
 //! Modern virtio-console (`virtio-serial`) PCI device (`1af4:1043`) with
 //! `VIRTIO_CONSOLE_F_MULTIPORT`, MSI-X, and level INTx fallback. Port 0,
-//! `com.redhat.spice.0`, carries the SPICE VDAgent clipboard protocol and is only
+//! `com.redhat.spice.0`, carries the SPICE VDAgent protocol for the clipboard and files, and is only
 //! announced with a clipboard. Port 1 connects the QEMU guest agent.
 use crate::{
     agent::{self, Agent, Reclaim},
@@ -52,6 +52,8 @@ const PORT_TX: [usize; NUM_PORTS] = [1, 5];
 const MAX_TX_CHAIN: usize = 1 << 20;
 const MAX_RX_CHAIN: usize = 1 << 20;
 const MAX_RX_BUFFER: usize = 20 << 20;
+/// More of a file follows once less than this is waiting for the guest.
+const LOW_RX_BUFFER: usize = 128 << 10;
 
 const NOTIFY: usize = 56;
 const NOTIFY_LEN: usize = 2 * NUM_QUEUES;
@@ -73,6 +75,8 @@ pub(crate) enum ClipboardCmd {
     GuestBytes(Vec<u8>),
     SyncActive(bool),
     Reset,
+    /// The guest has taken most of the last `FileBytes`.
+    FilesTaken,
     /// Answered after every earlier command.
     Save(SyncSender<SavedEngine>),
     Restore(Box<SavedEngine>),
@@ -80,6 +84,9 @@ pub(crate) enum ClipboardCmd {
 
 pub(crate) enum ClipboardDone {
     HostBytes(Vec<u8>),
+    /// Parts of files. These are never dropped, because the next ones only come
+    /// after `FilesTaken`.
+    FileBytes(Vec<u8>),
     Ready(bool),
 }
 
@@ -283,6 +290,7 @@ struct Transport {
     ctrl_to_guest: VecDeque<Vec<u8>>,
     paused: Arc<AtomicBool>,
     last_sync_active: Option<bool>,
+    file_bytes: bool,
     backend: Option<Box<dyn ClipboardBackend>>,
     agent: Agent,
     clock_is_local: bool,
@@ -326,6 +334,7 @@ impl Transport {
             ctrl_to_guest: VecDeque::new(),
             paused,
             last_sync_active: None,
+            file_bytes: false,
             backend,
             agent: Agent::default(),
             clock_is_local: false,
@@ -588,6 +597,12 @@ impl Transport {
                         port.to_guest.extend(bytes);
                     }
                 }
+                ClipboardDone::FileBytes(bytes) => {
+                    if port.open {
+                        port.to_guest.extend(bytes);
+                        self.file_bytes = true;
+                    }
+                }
             }
         }
     }
@@ -610,6 +625,10 @@ impl Transport {
         self.flush_ctrl_rx(pci, ram, sink)?;
         for port in 0..NUM_PORTS {
             self.flush_port_rx(pci, ram, port, sink)?;
+        }
+        if self.file_bytes && self.ports[CLIPBOARD].to_guest.len() < LOW_RX_BUFFER {
+            self.file_bytes = false;
+            self.send(ClipboardCmd::FilesTaken);
         }
         Ok(())
     }

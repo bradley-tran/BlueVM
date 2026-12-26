@@ -66,6 +66,12 @@ enum Msg {
     AutoResize,
     ToggleClipboard,
     ToggleMute,
+    ToggleMicrophone,
+    /// All files of a drop have arrived.
+    Dropped,
+    CloseCopyNote,
+    /// Whether the mouse is on the note about copied files.
+    OnNote(bool),
 }
 
 /// The guest's pointer, on top of its picture.
@@ -120,7 +126,14 @@ impl Widget<Msg, Theme, iced::Renderer> for Pointer {
 
 /// Everything the console shows or acts on besides the picture and pointer.
 #[derive(PartialEq)]
-struct Flags([bool; 6], u64, Option<String>, NoPicture);
+struct Flags(
+    [bool; 6],
+    u64,
+    Option<String>,
+    NoPicture,
+    Option<CopyNote>,
+    Option<MicrophoneState>,
+);
 impl Flags {
     fn read(shared: &Shared) -> Self {
         let display = &shared.display;
@@ -137,7 +150,21 @@ impl Flags {
             shared.boot.load(Ordering::Acquire),
             shared.saving(),
             display.no_picture.lock().unwrap().clone(),
+            shared.copy_note(),
+            shared.microphone.as_ref().map(|m| m.state()),
         )
+    }
+}
+
+/// What the button for the microphone says.
+fn microphone_label(microphone: &Microphone) -> &'static str {
+    match microphone.state() {
+        _ if microphone.muted.load(Ordering::Acquire) => "Mic muted",
+        MicrophoneState::Idle => "Mic",
+        MicrophoneState::Recording => "Mic in use",
+        MicrophoneState::Missing => "No mic",
+        MicrophoneState::Blocked => "Mic blocked",
+        MicrophoneState::Failed => "Mic failed",
     }
 }
 
@@ -295,6 +322,14 @@ fn position(
     Some((units(x), units(y)))
 }
 
+fn card(theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(theme.extended_palette().background.weak.color.into()),
+        border: iced::border::rounded(8),
+        ..Default::default()
+    }
+}
+
 struct Console {
     shared: Arc<Shared>,
     id: Option<window::Id>,
@@ -330,6 +365,10 @@ struct Console {
     pointer: Option<(u16, u16)>,
     last: (u16, u16),
     scroll: f32,
+    /// Files are held over the window.
+    hovered: bool,
+    dropped: Vec<std::path::PathBuf>,
+    on_note: bool,
 }
 impl Console {
     fn new(shared: Arc<Shared>) -> (Self, Task<Msg>) {
@@ -367,6 +406,9 @@ impl Console {
             pointer: None,
             last: (0, 0),
             scroll: 0.,
+            hovered: false,
+            dropped: Vec::new(),
+            on_note: false,
         };
         let task = this.open();
         (this, task)
@@ -527,6 +569,8 @@ impl Console {
         let boot = self.shared.boot.load(Ordering::Acquire);
         let ready = self.shared.ready.load(Ordering::Acquire);
         let started = boot != self.boot;
+        // The note can go away under the mouse.
+        self.on_note &= self.shared.copy_note().is_some();
         // A VM that is being suspended keeps its last picture.
         if started || !(ready || self.shared.suspending.load(Ordering::Acquire)) {
             // A resumed guest keeps the size that it had.
@@ -632,7 +676,7 @@ impl Console {
         if p.y >= TOOLBAR {
             self.reveal = false
         }
-        self.pointer = if self.reveal {
+        self.pointer = if self.reveal || self.on_note {
             None
         } else {
             position(
@@ -703,6 +747,9 @@ impl Console {
             if code == Code::KeyM && down && !repeat && self.shared.audio == AudioMode::On {
                 return self.update(Msg::ToggleMute);
             }
+            if code == Code::KeyN && down && !repeat {
+                return self.update(Msg::ToggleMicrophone);
+            }
         } else if self.focused
             && let Some(scan) = keys::scan(code)
         {
@@ -748,6 +795,37 @@ impl Console {
                     tracing::debug!(muted, "console audio mute toggled");
                 }
             }
+            Msg::ToggleMicrophone => {
+                if let Some(microphone) = &self.shared.microphone {
+                    let muted = !microphone.muted.fetch_xor(true, Ordering::AcqRel);
+                    tracing::debug!(muted, "console microphone mute toggled");
+                }
+            }
+            Msg::Dropped => {
+                let files = std::mem::take(&mut self.dropped);
+                if !files.is_empty() {
+                    self.shared.drop_files(files);
+                }
+            }
+            Msg::CloseCopyNote => {
+                self.shared.close_copy_note();
+                self.on_note = false;
+            }
+            Msg::OnNote(on) => {
+                self.on_note = on;
+                if on && self.anchor.is_none() {
+                    self.pointer = None;
+                    self.release_buttons();
+                }
+            }
+            Msg::Event(Event::Window(window::Event::FileHovered(_))) => self.hovered = true,
+            Msg::Event(Event::Window(window::Event::FilesHoveredLeft)) => self.hovered = false,
+            Msg::Event(Event::Window(window::Event::FileDropped(path))) => {
+                self.hovered = false;
+                self.dropped.push(path);
+                // There is one event for each file.
+                return Task::done(Msg::Dropped);
+            }
             Msg::Fullscreen => {
                 if let Some(id) = self.id {
                     self.release();
@@ -778,6 +856,8 @@ impl Console {
                 self.fullscreen = false;
                 self.id = None;
                 self.frame = None;
+                self.hovered = false;
+                self.on_note = false;
                 self.shared.display.visible.store(false, Ordering::Release);
             }
             Msg::Event(Event::Window(window::Event::Focused)) => {
@@ -924,18 +1004,39 @@ impl Console {
         } else {
             mouse::Interaction::Idle
         });
-        let saving =
-            self.shared.saving().map(|status| {
-                container(container(text(status).size(18)).padding([14, 24]).style(
-                    |theme: &Theme| container::Style {
-                        background: Some(theme.extended_palette().background.weak.color.into()),
-                        border: iced::border::rounded(8),
-                        ..Default::default()
-                    },
-                ))
-                .center(Fill)
-            });
-        let area = stack![area].push(saving);
+        let drop = self.hovered.then(|| match self.shared.files.check() {
+            Ok(()) => "Drop to copy into the guest".to_owned(),
+            Err(reason) => reason.to_string(),
+        });
+        let saving = self.shared.saving().or(drop).map(|status| {
+            container(
+                container(text(status).size(18))
+                    .padding([14, 24])
+                    .style(card),
+            )
+            .padding(24)
+            .center(Fill)
+        });
+        let note = self.shared.copy_note().map(|note| {
+            let label = if note.running { "Cancel" } else { "Close" };
+            let content = row![
+                container(text(note.text).size(14)).max_width(480),
+                button(text(label).size(14))
+                    .style(button::secondary)
+                    .on_press(Msg::CloseCopyNote),
+            ]
+            .spacing(16)
+            .align_y(iced::Alignment::Center);
+            let note = mouse_area(container(content).padding([10, 16]).style(card))
+                .on_enter(Msg::OnNote(true))
+                .on_exit(Msg::OnNote(false))
+                .interaction(mouse::Interaction::Idle);
+            container(note)
+                .padding(16)
+                .align_bottom(Fill)
+                .align_right(Fill)
+        });
+        let area = stack![area].push(saving).push(note);
         let status = if self.focused {
             "Right Ctrl to release"
         } else if self.seamless {
@@ -999,6 +1100,13 @@ impl Console {
                     .on_press(Msg::ToggleMute),
             );
         }
+        if let Some(microphone) = &self.shared.microphone {
+            controls = controls.push(
+                button(text(microphone_label(microphone)).size(14))
+                    .style(button::secondary)
+                    .on_press(Msg::ToggleMicrophone),
+            );
+        }
         controls = controls.push(
             button(
                 text(if self.fullscreen {
@@ -1059,6 +1167,7 @@ mod tests {
             display_mode,
             resolution,
             audio,
+            microphone: (audio == AudioMode::On).then(Default::default),
             clipboard,
             ..Shared::sample(tx)
         });
@@ -1071,6 +1180,20 @@ mod tests {
             .store(true, Ordering::Release);
         ui.sync_mode();
         (ui, rx)
+    }
+    fn simulator(ui: &Console) -> iced_test::Simulator<'_, Msg> {
+        let settings = iced::Settings {
+            default_font: iced::Font::with_name("Segoe UI"),
+            ..Default::default()
+        };
+        iced_test::Simulator::with_size(settings, ui.size, ui.view(ui.id.unwrap()))
+    }
+    fn click(ui: &mut Console, label: &str) {
+        let mut simulator = simulator(ui);
+        simulator.click(label).unwrap();
+        for message in simulator.into_messages().collect::<Vec<_>>() {
+            drop(ui.update(message));
+        }
     }
     #[test]
     fn the_console_only_hears_about_news() {
@@ -1180,20 +1303,6 @@ mod tests {
 
     #[test]
     fn toolbar_buttons_work_windowed_and_fullscreen() {
-        fn click(ui: &mut Console, label: &str) {
-            let mut simulator = iced_test::Simulator::with_size(
-                iced::Settings {
-                    default_font: iced::Font::with_name("Segoe UI"),
-                    ..Default::default()
-                },
-                ui.size,
-                ui.view(ui.id.unwrap()),
-            );
-            simulator.click(label).unwrap();
-            let actions = simulator.into_messages().collect::<Vec<_>>();
-            assert_eq!(actions.len(), 1);
-            drop(ui.update(actions.into_iter().next().unwrap()));
-        }
         let (mut ui, _) = console();
         ui.size = Size::new(840., 380.);
         click(&mut ui, "Seamless");
@@ -1232,6 +1341,91 @@ mod tests {
         click(&mut ui, "Fullscreen");
         assert!(ui.fullscreen);
     }
+    #[test]
+    fn dropped_files_go_to_the_guest() {
+        fn drop_file(ui: &mut Console, path: &std::path::Path) {
+            let event = window::Event::FileDropped(path.to_owned());
+            drop(ui.update(Msg::Event(Event::Window(event))));
+        }
+        let window = |event| Msg::Event(Event::Window(event));
+        let (mut ui, rx) = console();
+        assert!(ui.shared.copy_note().is_none());
+        drop(ui.update(window(window::Event::FileHovered("a".into()))));
+        assert!(simulator(&ui).find("Drop to copy into the guest").is_ok());
+        drop(ui.update(window(window::Event::FilesHoveredLeft)));
+        assert!(simulator(&ui).find("Drop to copy into the guest").is_err());
+
+        // Without a device in the guest.
+        let exe = std::env::current_exe().unwrap();
+        drop(ui.update(window(window::Event::FileHovered("a".into()))));
+        drop_file(&mut ui, &exe);
+        drop_file(&mut ui, exe.parent().unwrap());
+        assert!(!ui.hovered && ui.shared.copy_note().is_none());
+        drop(ui.update(Msg::Dropped));
+        let note = ui.shared.copy_note().unwrap();
+        assert!(
+            !note.running && note.text.contains("is a folder"),
+            "{note:?}"
+        );
+        // The second message of the same drop has nothing left.
+        drop(ui.update(Msg::Dropped));
+        assert_eq!(ui.shared.copy_note(), Some(note));
+
+        // A click on the note does not reach the guest behind it.
+        ui.moved(Point::new(500., 300.));
+        drop(ui.update(Msg::OnNote(true)));
+        assert!(ui.pointer.is_none());
+        ui.moved(Point::new(501., 300.));
+        ui.click(mouse::Button::Left, true);
+        assert!(ui.pointer.is_none() && ui.buttons == 0);
+        assert!(
+            rx.try_iter()
+                .all(|input| matches!(input, Input::Tablet { buttons: 0, .. }))
+        );
+        click(&mut ui, "Close");
+        assert!(ui.shared.copy_note().is_none() && !ui.on_note);
+        ui.moved(Point::new(500., 300.));
+        assert!(ui.pointer.is_some());
+
+        let (mut ui, _rx) = console_with(
+            DisplayMode::Gpu,
+            Resolution::HdPlus,
+            AudioMode::On,
+            ClipboardMode::Off,
+        );
+        drop_file(&mut ui, &exe);
+        drop(ui.update(Msg::Dropped));
+        let note = ui.shared.copy_note().unwrap();
+        assert!(
+            note.text.contains("not ready") || note.text.contains("clipboard"),
+            "{note:?}"
+        );
+        *ui.shared.refused.lock().unwrap() = None;
+        assert_eq!(shorten("kurz.txt"), "kurz.txt");
+        let long = shorten(&format!("{}Ende.txt", "ä".repeat(60)));
+        assert!(long.chars().count() == 40 && long.ends_with("Ende.txt"));
+    }
+
+    #[test]
+    fn the_microphone_stays_muted_without_a_console() {
+        let (mut ui, _rx) = console();
+        let microphone = ui.shared.microphone.clone().unwrap();
+        let muted = || microphone.muted.load(Ordering::Acquire);
+        click(&mut ui, "Mic");
+        assert!(muted());
+        drop(ui.update(Msg::Event(Event::Window(window::Event::Closed))));
+        drop(ui.open());
+        assert!(muted());
+        click(&mut ui, "Mic muted");
+        assert!(!muted());
+        drop(ui.shortcut(Code::KeyN, true, false));
+        assert!(!muted());
+        drop(ui.shortcut(Code::ControlRight, true, false));
+        drop(ui.shortcut(Code::KeyN, true, false));
+        drop(ui.shortcut(Code::KeyN, true, true));
+        assert!(muted());
+    }
+
     #[test]
     fn mute_shortcut_persists_and_hidden_when_audio_off() {
         let (mut ui, _) = console();
@@ -1273,6 +1467,7 @@ mod tests {
         );
         assert!(simulator.find("Mute").is_err());
         assert!(simulator.find("Unmute").is_err());
+        assert!(simulator.find("Mic").is_err());
         assert!(simulator.find("Clipboard").is_err());
         assert!(simulator.find("Clipboard paused").is_err());
         assert!(simulator.find("Auto-resize").is_err());

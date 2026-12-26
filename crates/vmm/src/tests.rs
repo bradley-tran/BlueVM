@@ -734,6 +734,7 @@ fn check_boot(
             display: display_mode,
             resolution,
             audio: audio_mode,
+            microphone: false,
             clipboard: clipboard_mode,
         },
         32,
@@ -788,10 +789,14 @@ fn check_boot(
         // Like a new runner process, start over with everything on the host.
         let lease = lib.acquire(vm.id)?;
         let network = NetworkSession::new(&lib, &lease.vm)?;
-        let audio = AudioSession::new(&lease.vm, Arc::new(AtomicBool::new(false)));
+        let audio = AudioSession::new(&lease.vm, Arc::new(AtomicBool::new(false)), None);
         let shares = ShareSession::new(&lease.vm)?;
         let discs = DiscSession::new(false);
-        let clipboard = ClipboardSession::new(&lease.vm, Arc::new(AtomicBool::new(false)));
+        let clipboard = ClipboardSession::new(
+            &lease.vm,
+            Arc::new(AtomicBool::new(false)),
+            FileSession::new(lease.vm.clipboard, false),
+        );
         let mut suspending = false;
         // The first attempt cannot write its file, so the guest has to go on.
         let blocker = lib.dir(vm.id).join("saved.tmp");
