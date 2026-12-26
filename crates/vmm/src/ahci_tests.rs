@@ -40,8 +40,8 @@ impl Guest {
         let disk = Disk::raw(file(&pattern(DISK_SECTORS, 512))?)?;
         let disc = Disk::raw(file(&pattern(64, 2048))?)?;
         Self::with(vec![
-            Port::new(None, DISK_SECTORS, sync(disk, false)),
-            Port::new(Some(patches), 64, sync(disc, true)),
+            Port::new(None, DISK_SECTORS, Some(sync(disk, false))),
+            Port::new(Some(patches), 64, Some(sync(disc, true))),
         ])
     }
 
@@ -392,7 +392,7 @@ impl BlockBackend for Paused {
 fn a_reset_drops_what_is_in_flight() -> Result<()> {
     let (tx, submitted) = sync_channel(CHANNEL_CAPACITY);
     let (finished, rx) = sync_channel(CHANNEL_CAPACITY);
-    let port = Port::new(None, DISK_SECTORS, Box::new(Paused { tx, rx }));
+    let port = Port::new(None, DISK_SECTORS, Some(Box::new(Paused { tx, rx })));
     let mut guest = Guest::with(vec![port])?;
     let marker = [0x5a; 512];
     guest.ram.put(DATA, &marker)?;
@@ -433,7 +433,7 @@ fn a_reset_drops_what_is_in_flight() -> Result<()> {
 fn a_slot_that_is_used_again_too_early_does_no_harm() -> Result<()> {
     let (tx, submitted) = sync_channel(CHANNEL_CAPACITY);
     let (finished, rx) = sync_channel(CHANNEL_CAPACITY);
-    let port = Port::new(None, DISK_SECTORS, Box::new(Paused { tx, rx }));
+    let port = Port::new(None, DISK_SECTORS, Some(Box::new(Paused { tx, rx })));
     let mut guest = Guest::with(vec![port])?;
     // The second command with the same number has no room for its data.
     for table in [&[(DATA, 512)][..], &[]] {
@@ -454,7 +454,7 @@ fn a_slot_that_is_used_again_too_early_does_no_harm() -> Result<()> {
 fn neighbors_are_written_together_and_the_worker_is_not_flooded() -> Result<()> {
     let (tx, submitted) = sync_channel(CHANNEL_CAPACITY);
     let (finished, rx) = sync_channel(CHANNEL_CAPACITY);
-    let port = Port::new(None, 1 << 30, Box::new(Paused { tx, rx }));
+    let port = Port::new(None, 1 << 30, Some(Box::new(Paused { tx, rx })));
     let mut guest = Guest::with(vec![port])?;
     for slot in 0..4 {
         let message = queued(0x61, 8 * u64::from(slot), 8, slot as u8);
@@ -578,5 +578,68 @@ fn hostile_commands_do_no_harm() -> Result<()> {
             guest.restart(port);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn discs_change_in_a_dvd_drive() -> Result<()> {
+    use crate::disc::{Command, Disc, test_tray};
+    const NO_DISC: u32 = 0x20 << 8 | 0x51;
+    const NEW_DISC: u32 = 0x60 << 8 | 0x51;
+
+    let drive = |disc| -> Result<_> {
+        let disk = Disk::raw(file(&pattern(DISK_SECTORS, 512))?)?;
+        let (tray, commands, ejected) = test_tray(disc);
+        let wake = Arc::new(|| ());
+        let ports = vec![
+            Port::new(None, DISK_SECTORS, Some(sync(disk, false))),
+            Port::with_tray(tray, wake)?,
+        ];
+        Ok((Guest::with(ports)?, commands, ejected))
+    };
+    let ready = [0; 6];
+    let news = [0x4a, 1, 0, 0, 0x10, 0, 0, 0, 8];
+    let read = [0x28, 0, 0, 0, 0, 5, 0, 0, 1];
+    // The task register after a command.
+    let send = |guest: &mut Guest, cdb: &[u8]| {
+        guest.packet(cdb, &[(DATA, 2048)]);
+        while !guest.dev.idle() {
+            guest.dev.poll(&guest.ram, &guest.sink);
+        }
+        let task = guest.port(1, 0x20);
+        guest.restart(1);
+        task
+    };
+
+    let (mut guest, commands, ejected) = drive(None)?;
+    assert_eq!(send(&mut guest, &ready), NO_DISC);
+    let (reply, answer) = sync_channel(1);
+    commands.try_send(Command::Insert(Disc::test(7, 64), reply))?;
+    guest.dev.poll(&guest.ram, &guest.sink);
+    answer.recv()??;
+    send(&mut guest, &news);
+    assert_eq!(guest.bytes(DATA + 4, 2), [2, 2]);
+    assert_eq!(send(&mut guest, &ready), NEW_DISC);
+    send(&mut guest, &read);
+    assert!(guest.bytes(DATA, 2048) == [7 ^ 5; 2048]);
+
+    // The same disc, another one, and none.
+    for (disc, status) in [(Some(7), 0x50), (Some(8), NEW_DISC), (None, NO_DISC)] {
+        let (mut other, ..) = drive(disc.map(|number| Disc::test(number, 64)))?;
+        assert!(guest.dev.save().has_tray());
+        other.dev.restore(reload(guest.dev.save()))?;
+        for (at, address) in [(0, LIST), (8, RECEIVED)] {
+            other.set_port(1, at, address as u32 + 0x4_0000);
+        }
+        assert_eq!(send(&mut other, &ready) & 0xffff, status);
+    }
+
+    // Eject inside the guest.
+    send(&mut guest, &[0x1b, 0, 0, 0, 2]);
+    assert_eq!(ejected.try_recv(), Ok(7));
+    assert_eq!(send(&mut guest, &ready), NO_DISC);
+    // The disk does not notice anything.
+    guest.run(0, &ata(0x25, 9, 1), &[(DATA, 512)]);
+    assert_eq!(guest.bytes(DATA, 512), pattern(10, 512)[9 * 512..]);
     Ok(())
 }

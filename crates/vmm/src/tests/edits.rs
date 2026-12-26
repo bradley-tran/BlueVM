@@ -28,8 +28,9 @@ fn an_edit_applies_completely_or_not_at_all() -> Result<()> {
     let lease = lib.acquire(id)?;
     let network = NetworkSession::new(&lease.vm)?;
     let shares = ShareSession::new(&lease.vm)?;
+    let discs = DiscSession::new(false);
     let lease = Mutex::new(lease);
-    let change = |change| edit(&lease, &network, &shares, change);
+    let change = |change| edit(&lease, &network, &shares, &discs, change);
     let bind = |port: u16| TcpListener::bind(("127.0.0.1", port));
     let busy = bind(0)?;
     let busy_port = busy.local_addr()?.port();

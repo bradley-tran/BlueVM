@@ -20,7 +20,7 @@ BlueVM is an experimental virtual machine manager for Windows. Its Rust engine r
    - **Debian:** open **Install Debian** and choose **Erase disk**.
    - **Ubuntu:** select **Install Ubuntu**, **Interactive installation**, then **Erase disk and install Ubuntu**. LVM under **Advanced features** works too, but BlueVM cannot [enlarge the root](#give-a-vm-a-larger-disk) later.
    - **Fedora:** select **Install Fedora Linux** and keep **Use entire disk**. The default layout works: an ext4 `/boot` partition and a Btrfs root.
-7. Complete installation and restart. BlueVM reads the installed kernel and matching initrd directly from the system disk, including after updates and snapshot restores. The ISO is no longer needed. Live-session changes are temporary.
+7. Complete installation and restart. BlueVM reads the installed kernel and matching initrd directly from the system disk, including after updates and snapshot restores. The ISO is no longer needed, and the VM gets an empty [DVD drive](#dvd-drive). Live-session changes are temporary.
 
 Upgrade all three executables together. VMs from v0.1–v0.7 keep their Debian profile, resource settings, storage format and snapshots. Both configuration versions 1 and 2 support the `installer_id` field. The field identifies the original installer even after guest updates. BlueVM versions before v0.8 can lose this field when saving Ubuntu settings.
 
@@ -103,7 +103,7 @@ VMs with UEFI firmware can have both, like a PC. They are on for new Windows VMs
 - **TPM 2.0:** keeps keys for the guest, for example the one that unlocks an encrypted disk without a password. It has its own file beside the disk, which only your Windows account on this PC can open. Snapshots and clones have their own copy.
 - **Secure Boot:** the firmware only starts what Microsoft has signed. Debian, Ubuntu, Fedora and Windows are signed. Arch Linux, CachyOS and Pop!_OS are not, and stop with **Access Denied**. The firmware's own menu can change the setting too. BlueVM shows what is true after the VM has stopped.
 - **Turning the TPM off deletes its keys.** The CLI asks first, and `--yes` skips the question. A guest that unlocks its disk with the TPM then needs its recovery key or password.
-- **If BlueVM cannot open the TPM**, for example after you have moved the VM to another PC, the VM does not start and says why. Turn the TPM off and on again to give it an empty one.
+- **If BlueVM cannot open the TPM**, for example because someone copied the VM's folder to another PC, the VM does not start and says why. [Export the VM](#back-up-and-move-a-vm) instead, which takes the TPM along. Or turn the TPM off and on again to give it an empty one.
 
 What they do not protect against:
 
@@ -150,6 +150,8 @@ Use a name or UUID. Run `bluevm --help` for options. Add `--json` for machine-re
 .\bluevm.exe rename Debian Work
 .\bluevm.exe stop Work
 .\bluevm.exe set Work --disk 64
+.\bluevm.exe export Work D:\Backup\Work.bluevm
+.\bluevm.exe disc insert Work .\rescue.iso
 ```
 
 Closing either window or exiting the CLI leaves the VM running in the current Windows session. **Open console** or `console` reconnects. Shutdown and restart simulate the ACPI power button. Confirm shutdown inside the guest if prompted. GNOME powers off without asking. For a restart, the runner starts a fresh boot after shutdown. When you sign out of Windows, shut down or restart the PC, BlueVM [suspends running VMs](#suspend-and-resume).
@@ -178,9 +180,10 @@ Suspend saves the memory of a running VM to disk and stops it. Resume continues 
 - **Network:** open connections end. The guest keeps its address, and port forwards work again after the resume.
 - **Shared folders:** files that the guest had open are opened again. If Windows has deleted, renamed or replaced such a file in the meantime, the guest gets an I/O error for it.
 - **Clock:** BlueVM sets the guest's clock after a resume if the guest runs the QEMU guest agent. Fedora Workstation includes it. On Debian, Ubuntu and Pop!_OS, run `sudo apt install qemu-guest-agent` once. Without the agent, the clock is behind until the guest synchronizes it.
+- **DVD drive:** if you have changed the disc in the meantime, the guest notices that after the resume. If its ISO is gone, the drive is empty.
 - **Same PC:** a saved state only resumes on the same processor, with the disk exactly as it was. BlueVM refuses anything else and keeps the saved state.
 
-**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it. v0.16 and newer refuse a state from v0.15 and keep it, so you can still resume it with v0.15. v0.23 resumes VMs that were suspended with v0.16 or newer. Do not resume a VM with an older version than the one that suspended it.
+**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it. v0.16 and newer refuse a state from v0.15 and keep it, so you can still resume it with v0.15. v0.24 resumes VMs that were suspended with v0.16 or newer. Do not resume a VM with an older version than the one that suspended it.
 
 ## Windows 11 guests
 
@@ -218,7 +221,7 @@ The VM has two more DVD drives for this, one with the drivers and one with the a
 - **Snapshots grow once a month.** Windows then optimizes its drive and moves many files, which a VM with snapshots stores a second time. In our test, this added more than 15 GB. If you keep snapshots, turn off the schedule in the guest's **Defragment and Optimize Drives**. Deleted files free their space on the host without it.
 - **Display scaling** does not follow the host. Choose it in the guest's display settings.
 - **A clone is the same Windows installation**, with the same computer name, accounts and license. Change the name before you connect both to a network.
-- **Upgrades with a Windows ISO** run Setup's check again. It passes if the VM has a TPM and Secure Boot.
+- **Upgrades:** put the Windows ISO into the [DVD drive](#dvd-drive) and run its `setup.exe`. It checks the PC again, which passes if the VM has a TPM and Secure Boot.
 - **Speed:** there is no 3D acceleration, so the guest's processors draw everything.
 - **Not tested:** Windows 10 and Windows Server. Their ISOs take the same path, and BlueVM says so. Windows for ARM is refused.
 
@@ -226,10 +229,10 @@ The VM has two more DVD drives for this, one with the drivers and one with the a
 
 **Windows 11 encrypts its disk by itself** if the VM has a TPM and Secure Boot: during the installation, or as soon as you have turned both on for an existing VM. This rewrites all data, so a VM with snapshots stores it a second time. With a local account, the key stays on the disk in the clear, so nothing is protected yet and Windows never asks for a recovery key. Once someone signs in with a Microsoft account, Windows protects the key with the TPM and keeps the recovery key in [that account](https://aka.ms/myrecoverykey). In Windows Pro, you can also turn on BitLocker yourself. BlueVM was tested that way, but not with a Microsoft account. **Keep the recovery key outside the VM.** Windows asks for it:
 
-- after you have turned the TPM off or moved the VM to another PC,
+- after you have turned the TPM off, or copied the VM's folder to another PC,
 - after you have turned Secure Boot off or on, or changed the firmware settings.
 
-Suspending, snapshots, restores and clones on the same PC need no recovery key.
+Suspending, snapshots, restores and clones on the same PC need no recovery key. An [exported VM](#back-up-and-move-a-vm) takes its TPM along and needs none either.
 
 If the PC's processor or its Windows version lacks what Windows guests need, `bluevm doctor` says so. They use the clock and timers of Hyper-V, which Windows Hypervisor Platform passes on.
 
@@ -254,6 +257,51 @@ Allow up to the virtual disk capacity in free space. Progress includes empty reg
 
 BlueVM publishes the new VM only after the copy finishes. If the client is forcibly terminated, a partial `.cloning-<uuid>` directory may remain in the library. It stays hidden from the manager and CLI. After confirming no copies are running, inspect the directory and remove only the abandoned staging directory to reclaim space. If a disk needs log recovery, boot the source and shut it down cleanly before trying again.
 
+## Back up and move a VM
+
+**Export** writes a whole VM into one file, as a backup or for another PC. **Import** creates the VM from this file. The guest has to be shut down, and its system has to be installed. In the manager, choose **Export** beside **Clone VM**, and **Import** beside **New VM**. You can also drop the file onto the window. Or use the CLI, which asks for the password without showing it:
+
+```powershell
+.\bluevm.exe export Debian D:\Backup\Debian.bluevm
+.\bluevm.exe import D:\Backup\Debian.bluevm --check
+.\bluevm.exe import D:\Backup\Debian.bluevm
+.\bluevm.exe import D:\Backup\Debian.bluevm --name Debian-Old
+```
+
+| In the file | Not in the file |
+| --- | --- |
+| The disk with all snapshots | Saved memory. Snapshots with memory become snapshots of the disk only, and start as after a power cut. |
+| UEFI settings and the TPM | [Shared folders](#shared-folders) and the disc in the [DVD drive](#dvd-drive), because they are paths on your PC |
+| Hardware settings and port forwards | |
+
+- **The password encrypts the file.** Everything in it is unreadable without the password, also the name of the VM. **Nobody can recover a lost password.** For scripts, `--password-stdin` reads it from the first line of the standard input.
+- **Without a password**, everybody who has the file can read the VM's disk. Choose **Export without a password** or `--no-password`. This is not possible if the VM or one of its snapshots has a TPM.
+- **Check a backup** with **Check file** or `--check`. This reads the whole file and finds any damage, but creates nothing. An import checks the same.
+- **The VM keeps its hardware ID and network address** if the library does not have it yet. Windows then sees the same PC. If the VM still exists, the import gets new ones, and both can run at the same time. As with a [clone](#clone-a-vm), the guests then have the same host name, accounts and keys.
+- **BitLocker** and other encryption that uses the TPM keep working without the recovery key. Keep that key anyway.
+- **To export only the present disk**, without snapshots, clone the VM and export the clone.
+- **The file holds what the disk file holds**, which can include files that the guest has deleted. Run [**Reclaim space**](#give-space-back-to-windows) first to leave them out.
+- **Size:** BlueVM compresses the data. In our test, a Debian VM with 10.3 GiB became a file of 4.1 GiB. Disks that the guest encrypts hardly shrink: Windows with BitLocker took 21 GiB, almost as much as in the library. A drive with FAT32 cannot hold files of 4 GiB or more, so use NTFS or exFAT.
+- **Each export is complete.** BlueVM does not add to an earlier file, and only replaces one with `--force`, once the new file is finished.
+- **Older versions:** v0.23 cannot import. It shows a note instead of an imported VM that has snapshots and a new hardware ID, and works with all others.
+
+## DVD drive
+
+Every installed VM has a DVD drive, for example for drivers, programs or a rescue system. It is usually empty. Choose an ISO under **DVD drive** in **Settings**, while the VM runs or after you have shut it down, or use the CLI:
+
+```powershell
+.\bluevm.exe disc insert Debian .\tools.iso
+.\bluevm.exe disc eject Debian
+.\bluevm.exe start Debian --from-disc
+```
+
+- **Change discs while the guest runs.** Windows shows the disc at once. Linux desktops do too, and without a desktop, use `sudo mount /dev/sr0 /mnt`. Ejecting in the guest works as well.
+- **If the guest uses the disc**, Windows can refuse to give it back. BlueVM then says so and leaves the disc in. `--force`, or the checkbox in **Settings**, takes it out anyway, and programs get errors. Linux gives up a disc even if it is mounted, so close its files first.
+- **Start from the disc once** with **Start from disc** or `--from-disc`, for example to repair a system that does not start. The next start uses the disk again, also after a restart inside the guest. With direct start, this works for the same live systems as [a new VM](#use-another-linux-iso). With UEFI firmware, it works for each disc that starts with UEFI.
+- **BlueVM reads the ISO where it is** and does not copy it. While the VM runs, nothing can change the file. If the file is missing at the next start, the drive is empty and BlueVM says so.
+- [Snapshots](#snapshots) do not contain the disc, and a restore leaves the present one in the drive. Clones start with an empty drive.
+- A VM that was suspended with v0.23 or older gets the drive when the guest restarts.
+
 ## Disk space
 
 The virtual disk is a sparse file. It takes only the space that the guest has written to. The manager shows that space under **Storage**, and `info` shows it as **used on Windows**. `info --json` and `list --json` contain it as `disk_used_bytes`.
@@ -275,7 +323,7 @@ At the next start, BlueVM extends the guest's root partition, and the guest exte
 - **With snapshots**, a larger disk starts a new layer. At eight active layers, consolidate first. Snapshots keep their old size. If you restore or clone one, the disk keeps the larger size and the guest is extended again.
 - **v0.15 and older refuse to start a VM that has grown while it had snapshots.** They show `disk size mismatch` and leave the disk alone. Do not change the settings of such a VM with them.
 
-Back up important disks first. BlueVM writes the changes in an order that survives a crash or power cut at any point, and continues at the next start.
+[Export](#back-up-and-move-a-vm) important VMs first. BlueVM writes the changes in an order that survives a crash or power cut at any point, and continues at the next start.
 
 ### Give space back to Windows
 
@@ -342,7 +390,7 @@ Select **Restore** to go back to a snapshot, also while the VM runs. What happen
 **Keep current disk and memory as a snapshot** starts checked. BlueVM saves the present state as **Before restore** with a UTC timestamp. You can restore that snapshot to undo the rollback. Clearing the checkbox or passing `--discard-current` **permanently discards the present state**, and a running VM loses its power.
 
 - **Hardware settings go back together with the memory:** processors, RAM, display adapter, resolution, audio, clipboard, and whether the network is on. The dialog and the CLI list what changes. A disk-only snapshot leaves the settings alone.
-- **Port forwards and shared folders stay as they are now.** A restore never shares a folder again that you have removed. The files in shared folders do not go back either.
+- **Port forwards, shared folders and the disc in the DVD drive stay as they are now.** A restore never shares a folder again that you have removed. The files in shared folders do not go back either.
 - **The disk keeps its present [size](#give-a-vm-a-larger-disk)** if it has grown since the snapshot.
 - **Network and clock** behave as after a [resume](#suspend-and-resume). Connections from the time of the snapshot are closed, and the guest agent corrects the clock.
 - **Random numbers:** the guest does not notice that it was restored. If you restore the same snapshot twice, both runs start with the same random state. Do not create keys or passwords right after a restore. Restart the guest first.
@@ -358,9 +406,9 @@ At eight active layers, choose **Consolidate** or run `bluevm snapshot compact D
 
 **Snapshots with memory** also have a file `memory-*.state`, which takes up to the size of the VM's RAM. It holds the guest's memory, which can include passwords and keys, and stays until you delete the snapshot. BlueVM encrypts it, and only your Windows account on this PC can open it. **Files from v0.19 to v0.22 are not encrypted** and stay so until you delete them. The manager and `snapshot list` show which ones they are, and `--json` has them in `memory_encrypted`.
 
-**Back up the entire stopped VM directory** reported by `info`. Keep `vm.json`, `disk.raw` and every `layer-*.vhdx`, `memory-*.state`, `vars-*.fd` and `tpm-*.bin` file together. On another PC or after a new installation of Windows, BlueVM can open neither saved memory nor the TPM. A suspended VM can also have a `saved.state`, and a VM that was restored a `resumed.txt`. The layers depend on their parents and BlueVM metadata. Never mount, rename or edit them separately. A local snapshot cannot protect against loss of the host drive.
+**A snapshot is no backup.** It cannot protect against loss of the host drive, so [export the VM](#back-up-and-move-a-vm) to another one. A copy of the VM's folder does not replace this: on another PC or after a new installation of Windows, BlueVM can open neither saved memory nor the TPM in it. The layers depend on their parents and BlueVM metadata. Never mount, rename or edit them separately.
 
-If an operation is interrupted, reopen the library and check `snapshot list`. BlueVM uses the last published configuration. If a layer is missing or invalid, preserve the directory and recover a matching complete backup. BlueVM refuses to boot an incomplete active chain. An interrupted operation can leave an extra file. BlueVM refuses VM deletion if it finds unexpected files.
+If an operation is interrupted, reopen the library and check `snapshot list`. BlueVM uses the last published configuration. If a layer is missing or invalid, preserve the directory and import your latest export. BlueVM refuses to boot an incomplete active chain. An interrupted operation can leave an extra file. BlueVM refuses VM deletion if it finds unexpected files.
 
 ## Processors and memory
 
@@ -530,12 +578,12 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 ## Limits and troubleshooting
 
 - BlueVM boots Linux, directly or with [UEFI firmware](#uefi-firmware), and [Windows 11](#windows-11-guests), with a `virtio-gpu` 2D display (or optional fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices.
-- Guests other than Linux and Windows, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), microphone/audio capture, per-endpoint host audio selection, rich-text/HTML or file drag-and-drop clipboard transfers and USB are outside v0.23.
+- Guests other than Linux and Windows, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), microphone/audio capture, per-endpoint host audio selection, rich-text/HTML or file drag-and-drop clipboard transfers and USB are outside v0.24.
 - All 1–8 vCPU guests require WHP Local APIC (`xAPIC`) emulation. BlueVM provides a 24-pin Intel `82093AA` I/O APIC (`0xfec0_0000`), ACPI `DSDT` `_PRT` INTx routing (GSIs 16–23), and per-device MSI-X vectors across all vCPUs. All Virtio devices use the modern Virtio 1.0 PCI transport, including multi-queue `virtio-blk` (`1af4:1042`, one queue and vector per vCPU on `/dev/vda`), `virtio-net` (`1af4:1041`, split RX/TX vectors), and `virtio-rng` (`1af4:1044`, host entropy via Windows `BCryptGenRandom`). CPU hotplug and affinity controls are unavailable.
 - Networking supports IPv4 NAT and local TCP and UDP forwards. IPv6 forwarding, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
-- Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.
+- Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. [Export](#back-up-and-move-a-vm) important VMs regularly.
 - A first boot can take several minutes on slower hosts. If the display stays blank, check `serial.log` and `last-error.txt` in the directory reported by `info`. Set `RUST_LOG=info` before starting for more detail in `runner.log`.
-- The default library is `%LOCALAPPDATA%\BlueVM\VMs\<uuid>`. Set `BLUEVM_HOME` in both clients to use a different parent of `VMs`. Deletion and all settings except port forwards and shared folders require a stopped VM. Windows releases the runner's file locks on process exit.
+- The default library is `%LOCALAPPDATA%\BlueVM\VMs\<uuid>`. Set `BLUEVM_HOME` in both clients to use a different parent of `VMs`. Deletion and all settings except the name, port forwards, shared folders and the disc require a stopped VM. Windows releases the runner's file locks on process exit.
 - If verification fails, check the exact ISO edition, version and checksum. Before installation you can replace a moved ISO through **Settings** with a copy of the same image. Older Debian media may move to the [Debian CD archive](https://cdimage.debian.org/mirror/cdimage/archive/). If an installed disk becomes unreadable, preserve the disk before trying to recover it.
 
 ## Code organization

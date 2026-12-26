@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 #[cfg(test)]
 mod tests;
+mod transfer;
 mod view;
 use anyhow::{Context, Result};
 use bluevm_core::{
@@ -21,6 +22,7 @@ use std::{
     },
     time::Duration,
 };
+use transfer::{Draft, End, Job, JobKind, is_export};
 fn main() -> iced::Result {
     bluevm_core::log_to(std::io::stderr);
     iced::application(App::new, App::update, App::view)
@@ -33,7 +35,7 @@ fn main() -> iced::Result {
         .subscription(|app| {
             Subscription::batch([
                 window::close_requests().map(Msg::Close),
-                if app.clone_job.is_some() || app.saving.is_some() {
+                if app.job.is_some() || app.saving.is_some() {
                     iced::time::every(Duration::from_millis(120)).map(|_| Msg::Tick)
                 } else {
                     Subscription::none()
@@ -74,6 +76,8 @@ enum Page {
     Home,
     Create,
     Clone(Option<Uuid>),
+    Export,
+    Import,
     Edit,
     /// What can change while the VM runs.
     EditRunning,
@@ -157,6 +161,10 @@ struct Form {
     mode: NetworkMode,
     forwards: Vec<ForwardDraft>,
     shares: Vec<ShareDraft>,
+    /// The ISO in the DVD drive. Empty if there is none.
+    disc: String,
+    /// Take the present disc out even if the guest uses it.
+    force_disc: bool,
 }
 impl Form {
     fn detected(&self) -> Option<&Detected> {
@@ -257,6 +265,16 @@ impl Form {
         network.validate()?;
         Ok(network)
     }
+    /// The change of the DVD drive, if there is one.
+    fn disc_edit(&self, vm: &Vm) -> Option<Edit> {
+        let disc = self.disc.trim();
+        let absolute = || std::path::absolute(disc).unwrap_or_else(|_| disc.into());
+        let path = (!disc.is_empty()).then(absolute);
+        (path != vm.disc).then_some(Edit::Disc {
+            path,
+            force: self.force_disc,
+        })
+    }
     fn shares(&self) -> Result<Vec<SharedFolder>> {
         let shares: Vec<SharedFolder> = self
             .shares
@@ -297,15 +315,11 @@ impl Default for Form {
             mode: NetworkMode::Nat,
             forwards: vec![],
             shares: vec![],
+            disc: String::new(),
+            force_disc: false,
         }
     }
 }
-#[derive(Default)]
-struct CloneJob {
-    processed: AtomicU64,
-    cancel: AtomicBool,
-}
-
 struct App {
     page: Page,
     appearance: Appearance,
@@ -319,7 +333,9 @@ struct App {
     keep_current: bool,
     preview: Option<image::Handle>,
     pending: bool,
-    clone_job: Option<Arc<CloneJob>>,
+    job: Option<Arc<Job>>,
+    /// The file of an export or import.
+    draft: Draft,
     /// Percentage of the snapshot that a running VM saves.
     saving: Option<Arc<AtomicU8>>,
     close_request: Option<window::Id>,
@@ -332,8 +348,8 @@ struct App {
 #[derive(Debug, Clone)]
 enum Msg {
     Close(window::Id),
-    KeepCloning,
-    CancelClone,
+    KeepWorking,
+    CancelJob,
     Tick,
     Refresh,
     Loaded(Result<Inventory, String>),
@@ -376,7 +392,16 @@ enum Msg {
     Picked(Option<PathBuf>),
     PickDrivers,
     PickedDrivers(Option<PathBuf>),
+    Disc(String),
+    ForceDisc(bool),
+    PickDisc,
+    PickedDisc(Option<PathBuf>),
+    /// Empty the DVD drive of the selected VM.
+    Eject,
+    Transfer(transfer::Edit),
+    Ended(Result<End, String>),
     Start,
+    StartFromDisc,
     Control(Action),
     Submit,
     Completed(Result<(Uuid, String), String>),
@@ -393,7 +418,15 @@ async fn change(id: Option<Uuid>, form: Form) -> Result<(Uuid, String)> {
         forwards: form.network()?.forwards,
         shares: form.shares()?,
     };
+    // The guest can refuse to let go of a disc, so this comes first.
+    let mut later = None;
+    if let Some(disc) = form.disc_edit(&lib.get(id)?)
+        && let Applied::Later(text) = control::edit(&lib, id, disc).await?
+    {
+        later = Some(text);
+    }
     let applied = control::edit(&lib, id, edit).await?;
+    let applied = later.map_or(applied, Applied::Later);
     if lib.get(id)?.name != form.name {
         control::edit(&lib, id, Edit::Rename(form.name)).await?;
     }
@@ -461,7 +494,8 @@ impl App {
             keep_current: true,
             preview: None,
             pending: false,
-            clone_job: None,
+            job: None,
+            draft: Draft::default(),
             saving: None,
             close_request: None,
             loading: false,
@@ -557,49 +591,25 @@ impl App {
             clipboard: Some(resources.clipboard),
             network: Some(self.form.mode),
         };
-        let job = Arc::new(CloneJob::default());
-        self.clone_job = Some(job.clone());
-        self.pending = true;
-        self.error = None;
-        self.notice = None;
-        Task::perform(
-            blocking(move || {
-                let lib = Library::open()?;
-                let result = lib.clone_vm(id, options, |progress| {
-                    job.processed.store(progress.processed, Ordering::Relaxed);
-                    if job.cancel.load(Ordering::Relaxed) {
-                        ControlFlow::Break(())
-                    } else {
-                        ControlFlow::Continue(())
-                    }
-                });
-                match result {
-                    Ok(vm) => Ok((vm.id, format!("Cloned “{}”. The VM is stopped.", vm.name))),
-                    Err(e)
-                        if matches!(
-                            e.downcast_ref(),
-                            Some(bluevm_core::InventoryError::CloneCanceled)
-                        ) =>
-                    {
-                        Ok((id, "Clone canceled.".into()))
-                    }
-                    Err(e) => Err(e),
-                }
-            }),
-            Msg::Completed,
-        )
+        let total = u64::from(item.vm.disk_gib) << 30;
+        let job = Job::new(JobKind::Clone, options.name.clone(), total);
+        self.start(job, move |lib, job| {
+            let vm = lib.clone_vm(id, options, |progress| job.report(progress))?;
+            let note = format!("Cloned “{}”. The VM is stopped.", vm.name);
+            Ok(End::Done(vm.id, note))
+        })
     }
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Close(id) => {
-                if self.clone_job.is_none() {
+                if self.job.is_none() {
                     return window::close(id);
                 }
                 self.close_request = Some(id);
             }
-            Msg::KeepCloning => self.close_request = None,
-            Msg::CancelClone => {
-                if let Some(job) = &self.clone_job {
+            Msg::KeepWorking => self.close_request = None,
+            Msg::CancelJob => {
+                if let Some(job) = &self.job {
                     job.cancel.store(true, Ordering::Relaxed);
                 }
             }
@@ -618,7 +628,7 @@ impl App {
             // A restore stops and starts the VM, so its dialog keeps the state
             // from before.
             Msg::Refresh if self.pending && matches!(self.page, Page::Restore(_)) => (),
-            Msg::Refresh if !self.loading && self.clone_job.is_none() => {
+            Msg::Refresh if !self.loading && self.job.is_none() => {
                 self.loading = true;
                 return Task::perform(
                     async {
@@ -678,7 +688,7 @@ impl App {
                     }
                 }
                 if self.selected().is_none() {
-                    if self.page != Page::Create {
+                    if !matches!(self.page, Page::Create | Page::Import) {
                         self.page = Page::Home
                     }
                     if self.selected_unreadable().is_none() {
@@ -711,20 +721,14 @@ impl App {
             {
                 self.preview = frame
             }
+            Msg::Ended(result) => return self.ended(result),
             Msg::Completed(result) => {
                 self.pending = false;
                 self.saving = None;
-                if let Some(job) = self.clone_job.take()
-                    && let Some(id) = self.close_request.take()
-                    && job.cancel.load(Ordering::Relaxed)
-                    && result.is_ok()
-                {
-                    return window::close(id);
-                }
                 self.reload = self.loading;
                 match result {
                     Ok((id, note)) => {
-                        if self.page == Page::Create || matches!(self.page, Page::Clone(_)) {
+                        if matches!(self.page, Page::Create | Page::Clone(_) | Page::Import) {
                             self.search.clear();
                         }
                         self.selection = Some(id);
@@ -757,6 +761,7 @@ impl App {
             }
             Msg::Navigate(page) => {
                 self.page = page;
+                self.draft = Draft::default();
                 if matches!(page, Page::Restore(_)) {
                     self.keep_current = true;
                 }
@@ -832,6 +837,9 @@ impl App {
                                 })
                                 .collect()
                         },
+                        disc: (i.vm.disc.as_ref())
+                            .map_or_else(String::new, |disc| disc.display().to_string()),
+                        force_disc: false,
                     }
                 }
             }
@@ -982,9 +990,14 @@ impl App {
                     share.path = path.display().to_string();
                 }
             }
-            Msg::Pick | Msg::PickDrivers => {
+            Msg::Transfer(edit) => return self.edit_draft(edit),
+            Msg::Disc(path) => self.form.disc = path,
+            Msg::ForceDisc(on) => self.form.force_disc = on,
+            Msg::PickedDisc(Some(path)) => self.form.disc = path.display().to_string(),
+            Msg::Pick | Msg::PickDrivers | Msg::PickDisc => {
                 let (kind, done): (_, fn(_) -> _) = match msg {
                     Msg::Pick => ("Installation image", Msg::Picked),
+                    Msg::PickDisc => ("Disc image", Msg::PickedDisc),
                     _ => ("Windows drivers", Msg::PickedDrivers),
                 };
                 return Task::perform(
@@ -1000,8 +1013,17 @@ impl App {
             }
             Msg::PickedDrivers(Some(path)) => self.form.drivers = path.display().to_string(),
             Msg::Picked(Some(path)) => {
-                if matches!(self.page, Page::Clone(_)) {
+                if self.pending || matches!(self.page, Page::Clone(_) | Page::Export) {
                     return Task::none();
+                }
+                if is_export(&path) || self.page == Page::Import {
+                    return self.open_import(Some(path));
+                }
+                // The drive of an installed VM.
+                if matches!(self.page, Page::Edit | Page::EditRunning)
+                    && self.selected().is_some_and(|item| item.vm.installed)
+                {
+                    return self.update(Msg::PickedDisc(Some(path)));
                 }
                 if !matches!(self.page, Page::Create | Page::Edit) {
                     self.form = Form::default();
@@ -1019,7 +1041,7 @@ impl App {
                     return self.update(Msg::Iso(path.display().to_string()));
                 }
             }
-            Msg::Submit | Msg::Control(_) | Msg::Start => {
+            Msg::Submit | Msg::Control(_) | Msg::Start | Msg::StartFromDisc | Msg::Eject => {
                 if let (Msg::Submit, Page::Clone(snapshot)) = (&msg, self.page) {
                     return self.start_clone(snapshot);
                 }
@@ -1037,6 +1059,8 @@ impl App {
                     match msg {
                         Msg::Start if resuming => "Resuming the VM…",
                         Msg::Start => "Starting the VM…",
+                        Msg::StartFromDisc => "Starting the VM from its disc…",
+                        Msg::Eject => "Ejecting the disc…",
                         Msg::Control(Action::Suspend) => "Suspending the VM…",
                         Msg::Control(Action::Reclaim) => "Freeing unused disk space…",
                         Msg::Submit if page == Page::Compact => "Consolidating disk layers…",
@@ -1126,6 +1150,10 @@ impl App {
                                     let resources = form.resources()?;
                                     let disk = form.disk_size()?;
                                     let vm = lib.get(id)?;
+                                    // It can be missing, so it comes first.
+                                    if let Some(disc) = form.disc_edit(&vm) {
+                                        lib.apply(id, disc)?;
+                                    }
                                     let iso = PathBuf::from(form.iso);
                                     let drivers = PathBuf::from(form.drivers.trim());
                                     let new = |w: windows::Windows| w.drivers != drivers;
@@ -1146,12 +1174,33 @@ impl App {
                             .await;
                         }
                         let id = id.ok_or("select a VM")?;
-                        if matches!(msg, Msg::Start) {
+                        if matches!(msg, Msg::Eject) {
+                            let eject = async {
+                                let edit = Edit::Disc {
+                                    path: None,
+                                    force: false,
+                                };
+                                control::edit(&Library::open()?, id, edit).await
+                            };
+                            let applied = eject.await.map_err(|e| format!("{e:#}"))?;
+                            let note = match applied {
+                                Applied::Later(text) => format!("Disc ejected. {text}"),
+                                _ => "Disc ejected.".into(),
+                            };
+                            return Ok((id, note));
+                        }
+                        if matches!(msg, Msg::Start | Msg::StartFromDisc) {
+                            let from_disc = matches!(msg, Msg::StartFromDisc);
                             let lib = Library::open().map_err(|e| e.to_string())?;
-                            control::start(&lib, id)
-                                .await
-                                .map_err(|e| format!("{e:#}"))?;
-                            let note = if resuming {
+                            if from_disc {
+                                control::start_from_disc(&lib, id).await
+                            } else {
+                                control::start(&lib, id).await
+                            }
+                            .map_err(|e| format!("{e:#}"))?;
+                            let note = if from_disc {
+                                "VM started from its disc. The next restart uses the disk again."
+                            } else if resuming {
                                 "VM resumed."
                             } else {
                                 "VM started."

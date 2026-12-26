@@ -1,7 +1,8 @@
-//! The SATA controller of Intel's ICH9 in AHCI mode, with a system disk and
-//! DVD drives. Windows has a driver for it, but none for virtio disks.
+//! The SATA controller of Intel's ICH9 in AHCI mode. Windows has a driver for
+//! it, but none for virtio disks. It has the system disk and the DVD drives.
 use crate::{
     cdrom::{self, Reply, Sense},
+    disc::{self, Disc, DiscId, Drive, Link},
     function::Function,
     ioapic::InterruptSink,
     machine::Ram,
@@ -14,7 +15,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use bluevm_core::{Disk, windows::Patch};
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, fs::File, sync::Arc};
+use std::{collections::VecDeque, fs::File, sync::Arc, thread};
 
 #[cfg(test)]
 #[path = "ahci_tests.rs"]
@@ -92,6 +93,8 @@ struct Registers {
     failed: Option<(u8, u64)>,
     /// Explains the last error of a DVD drive.
     sense: Sense,
+    #[serde(default)]
+    tray: cdrom::Tray,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -119,8 +122,12 @@ struct Port {
     regs: Registers,
     /// Without an entry, this is the system disk.
     dvd: Option<Vec<Patch>>,
-    /// In units of the drive's own sector size.
+    /// In units of the drive's own sector size. None without a disc.
     sectors: u64,
+    /// For a drive whose disc can change.
+    link: Option<Link>,
+    /// The disc in it, and its number.
+    disc: Option<(DiscId, u64)>,
     backend: Option<Box<dyn BlockBackend>>,
     jobs: [Option<Job>; SLOTS as usize],
     /// Parts of all commands in the order in which the worker gets them.
@@ -137,6 +144,15 @@ pub struct SavedAhci {
     config: [u8; 256],
     control: u32,
     ports: Vec<(Registers, u64)>,
+    /// Which port has a disc that can change, and which one it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tray: Option<(usize, Option<DiscId>)>,
+}
+
+impl SavedAhci {
+    pub fn has_tray(&self) -> bool {
+        self.tray.is_some()
+    }
 }
 
 pub struct Ahci {
@@ -198,13 +214,56 @@ fn length(chain: &DescChain) -> usize {
     chain.descs.iter().map(|d| d.len).sum()
 }
 
+impl Drive for Port {
+    fn tray(&mut self) -> &mut cdrom::Tray {
+        &mut self.regs.tray
+    }
+
+    fn has_disc(&self) -> bool {
+        self.backend.is_some()
+    }
+
+    fn remove(&mut self, ram: &Ram) -> Result<()> {
+        let Some(backend) = self.backend.take() else {
+            return Ok(());
+        };
+        // It may wait for a network drive that is gone.
+        thread::spawn(move || backend.close());
+        self.disc = None;
+        self.sectors = 0;
+        self.dvd = Some(Vec::new());
+        self.regs.tray.remove();
+        // Whatever the worker still finishes, nobody sees it.
+        self.generation = self.generation.wrapping_add(1);
+        self.queue.clear();
+        (self.in_flight, self.payload) = (0, 0);
+        if let Some(slot) = self.jobs.iter().position(Option::is_some) {
+            self.regs.sense = cdrom::NO_DISC;
+            self.finish(ram, slot as u32, Kind::Packet, 0, cdrom::NO_DISC.0 << 4)?;
+        }
+        Ok(())
+    }
+
+    fn load(&mut self, disc: Disc, wake: Arc<dyn Fn() + Send + Sync>) -> Result<()> {
+        ensure!(self.backend.is_none(), "there is another disc in the drive");
+        let (sectors, backend) = disc::open_dvd(disc.file, wake)?;
+        self.sectors = sectors.into();
+        self.backend = Some(backend);
+        self.dvd = Some(disc.patches);
+        self.disc = Some((disc.id, disc.number));
+        Ok(())
+    }
+}
+
 impl Port {
-    fn new(dvd: Option<Vec<Patch>>, sectors: u64, backend: Box<dyn BlockBackend>) -> Self {
+    fn new(dvd: Option<Vec<Patch>>, sectors: u64, backend: Option<Box<dyn BlockBackend>>) -> Self {
         let mut port = Self {
             regs: Registers::default(),
             dvd,
             sectors,
-            backend: Some(backend),
+            link: None,
+            disc: None,
+            backend,
             jobs: [const { None }; SLOTS as usize],
             queue: VecDeque::new(),
             generation: 0,
@@ -216,6 +275,15 @@ impl Port {
         port
     }
 
+    fn with_tray(tray: disc::Tray, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
+        let mut port = Self::new(Some(Vec::new()), 0, None);
+        if let Some(disc) = tray.disc {
+            port.load(disc, wake)?;
+        }
+        port.link = Some(tray.link);
+        Ok(port)
+    }
+
     /// The controller was reset. The guest's addresses stay.
     fn reset(&mut self) {
         self.cancel();
@@ -223,8 +291,10 @@ impl Port {
             commands: self.regs.commands,
             received: self.regs.received,
             command: 0b110, // spun up, powered on
+            tray: std::mem::take(&mut self.regs.tray),
             ..Registers::default()
         };
+        self.regs.tray.locked = false;
         self.introduce();
     }
 
@@ -521,7 +591,8 @@ impl Port {
             }
         }
         let cdb = ram.read(table.address + 0x40)?;
-        let reply = cdrom::command(&cdb, self.sectors as u32, &mut self.regs.sense);
+        let regs = &mut self.regs;
+        let reply = cdrom::command(&cdb, self.sectors as u32, &mut regs.sense, &mut regs.tray);
         tracing::trace!(slot, command = ?&cdb[..12], ?reply, "DVD");
         self.start(slot, Kind::Packet, 0);
         match reply {
@@ -529,7 +600,15 @@ impl Port {
                 let chain = table.chain(ram, data.len(), true)?;
                 let bytes = chain.write_all(ram, &data)?;
                 self.jobs[slot as usize].as_mut().unwrap().bytes = bytes;
-                self.finish(ram, slot, Kind::Packet, 0, 0)
+                self.finish(ram, slot, Kind::Packet, 0, 0)?;
+                if std::mem::take(&mut self.regs.tray.eject)
+                    && let Some(link) = &self.link
+                    && let Some((_, number)) = self.disc.take()
+                {
+                    let _ = link.ejected.send(number);
+                    self.remove(ram)?;
+                }
+                Ok(())
             }
             Reply::Error(sense) => self.finish(ram, slot, Kind::Packet, 0, sense.0 << 4),
             Reply::Read { count: 0, .. } => self.finish(ram, slot, Kind::Packet, 0, 0),
@@ -908,25 +987,32 @@ fn bytes(words: &[u16; 256]) -> [u8; 512] {
 }
 
 impl Ahci {
-    /// The DVD drives can replace a few bytes of their ISOs.
+    /// A controller with a system disk, a drive whose disc can change, and
+    /// drives with fixed discs. The DVD drives can replace a few bytes of their
+    /// ISOs.
     pub fn new(
         slot: u8,
         disk: Disk,
+        tray: Option<disc::Tray>,
         dvds: Vec<(File, Vec<Patch>)>,
         flush: FlushPolicy,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self> {
         let sectors = disk.capacity() / SECTOR as u64;
         let backend = AsyncBackend::spawn(disk, false, flush, wake.clone())?;
-        let mut ports = vec![Port::new(None, sectors, Box::new(backend))];
+        let mut ports = vec![Port::new(None, sectors, Some(Box::new(backend)))];
+        if let Some(tray) = tray {
+            ports.push(Port::with_tray(tray, wake.clone())?);
+        }
         for (file, patches) in dvds {
-            let disc = Disk::raw(file)?;
-            let sectors = disc.capacity() / cdrom::SECTOR as u64;
-            ensure!(u32::try_from(sectors).is_ok(), "ISO too large");
-            let backend = AsyncBackend::spawn(disc, true, FlushPolicy::Durable, wake.clone())?;
-            ports.push(Port::new(Some(patches), sectors, Box::new(backend)));
+            let (sectors, backend) = disc::open_dvd(file, wake.clone())?;
+            ports.push(Port::new(Some(patches), sectors.into(), Some(backend)));
         }
         Ok(Self::with_ports(slot, ports))
+    }
+
+    fn tray(&self) -> Option<usize> {
+        self.ports.iter().position(|port| port.link.is_some())
     }
 
     fn with_ports(slot: u8, ports: Vec<Port>) -> Self {
@@ -1021,6 +1107,13 @@ impl Ahci {
         let mut any = false;
         for port in &mut self.ports {
             any |= port.poll(ram);
+            any |= port.link.is_some()
+                && disc::handle(port, |port| port.link.as_ref().unwrap(), ram).unwrap_or_else(
+                    |error| {
+                        port.lost(&error);
+                        true
+                    },
+                );
         }
         if any {
             self.notify(sink);
@@ -1052,23 +1145,33 @@ impl Ahci {
                 .iter()
                 .map(|port| (port.regs.clone(), port.sectors))
                 .collect(),
+            tray: self.tray().map(|i| {
+                let disc = self.ports[i].disc.as_ref();
+                (i, disc.map(|(id, _)| id.clone()))
+            }),
         }
     }
 
     pub fn restore(&mut self, saved: SavedAhci) -> Result<()> {
+        let tray = self.tray();
         ensure!(
             saved.ports.len() == self.ports.len()
-                && saved
-                    .ports
-                    .iter()
+                && saved.tray.as_ref().map(|(i, _)| *i) == tray
+                && (0..)
+                    .zip(&saved.ports)
                     .zip(&self.ports)
-                    .all(|(saved, port)| saved.1 == port.sectors),
+                    .all(|((i, saved), port)| Some(i) == tray || saved.1 == port.sectors),
             "saved disk mismatch"
         );
         self.function.config = saved.config;
         self.control = saved.control;
         for (port, (regs, _)) in self.ports.iter_mut().zip(saved.ports) {
             port.regs = regs;
+        }
+        if let Some((i, before)) = saved.tray {
+            let port = &mut self.ports[i];
+            let now = port.disc.as_ref().map(|(id, _)| id);
+            port.regs.tray.compare(before.as_ref(), now);
         }
         Ok(())
     }

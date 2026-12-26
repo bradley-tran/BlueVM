@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    AudioMode, Changes, ClipboardMode, CloneOptions, CloneProgress, CustomIso, DISK, DisplayMode,
-    InstallerId, InventoryError, Network, NetworkMode, Resolution, Security, SharedFolder, Windows,
+    AudioMode, Changes, ClipboardMode, CloneOptions, CustomIso, DISK, DisplayMode, InstallerId,
+    InventoryError, Network, NetworkMode, Progress, Resolution, Security, SharedFolder, Windows,
     control::{self, State},
 };
 use std::ops::ControlFlow::{self, Break, Continue};
@@ -27,6 +27,7 @@ fn setup() -> Result<(tempfile::TempDir, Library, Uuid)> {
         installed: true,
         network: Network::offline(),
         shares: Vec::new(),
+        disc: None,
         suspended: None,
         expand: false,
         uefi: None,
@@ -59,7 +60,7 @@ fn options(name: &str, snapshot: Option<Uuid>) -> CloneOptions {
     }
 }
 
-fn proceed(_: CloneProgress) -> ControlFlow<()> {
+fn proceed(_: Progress) -> ControlFlow<()> {
     Continue(())
 }
 
@@ -196,7 +197,7 @@ fn clone_holds_source_lease_and_publishes_only_after_last_callback() -> Result<(
             .unwrap_err();
         assert!(matches!(
             error.downcast_ref(),
-            Some(InventoryError::CloneCanceled)
+            Some(InventoryError::Canceled)
         ));
         assert_clean();
     }
@@ -695,7 +696,7 @@ fn failures_leave_no_uefi_variables_behind() -> Result<()> {
     assert!(lib.restore_snapshot(id, one.id, true).is_err());
     fs::remove_dir(&block)?;
     check_files(&lib, id)?;
-    let last = |p: CloneProgress| {
+    let last = |p: Progress| {
         if p.processed == p.total {
             Break(())
         } else {

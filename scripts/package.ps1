@@ -42,6 +42,7 @@ try {
             $library = @{
                 'openssl-src' = 'openssl/LICENSE.txt'
                 'ms-tpm-20-ref' = 'ms-tpm-20-ref/LICENSE'
+                'zstd-sys' = 'zstd/LICENSE'
             }[$package.name]
             if ($library) { $licenses = @($licenses) + (Get-Item -LiteralPath (Join-Path $path $library)) }
             foreach ($license in $licenses) {

@@ -1,6 +1,6 @@
 //! Offline installer catalog and unverified images. A size match is only a hint
 //! until the entire locked file has been hashed.
-use crate::{Firmware, bootcfg, iso::Iso, windows};
+use crate::{Firmware, Vm, bootcfg, iso::Iso, udf::Udf, windows};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -164,7 +164,29 @@ fn lock(path: &Path) -> Result<File> {
         .read(true)
         .share_mode(1)
         .open(path)
-        .with_context(|| format!("open installer {}", path.display()))
+        .with_context(|| format!("open {}", path.display()))
+}
+
+/// Open an ISO for the DVD drive of an installed VM. It can have any contents.
+pub fn open_disc(path: &Path) -> Result<File> {
+    let file = lock(path)?;
+    let is_disc = Iso::open(&file).is_ok() || matches!(Udf::open(&file), Ok(Some(_)));
+    ensure!(is_disc, "{} is not a disc image (ISO)", path.display());
+    Ok(file)
+}
+
+/// Find out whether a VM with this firmware can start from its disc.
+pub fn check_start(vm: &Vm) -> Result<()> {
+    let path = vm.disc.as_deref();
+    let path = path.context("there is no disc in the DVD drive")?;
+    open_disc(path)?;
+    let detected = detect_iso(path)?;
+    match vm.firmware() {
+        firmware if detected.supports(firmware) => Ok(()),
+        Firmware::Uefi => bail!(NEEDS_DIRECT),
+        Firmware::Direct if detected.windows.is_some() => bail!(windows::NEEDS_UEFI),
+        Firmware::Direct => bail!(NEEDS_UEFI),
+    }
 }
 
 /// Hash the whole file and return to its start.

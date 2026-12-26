@@ -838,6 +838,7 @@ mod tests {
             storage: None,
             network: Network::offline(),
             shares,
+            disc: None,
             suspended: None,
             expand: false,
         }

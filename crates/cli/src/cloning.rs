@@ -1,15 +1,8 @@
+use crate::progress;
 use anyhow::Result;
 use bluevm_core::{
     AudioMode, CLONE_WARNING, ClipboardMode, CloneOptions, DisplayMode, Library, MAX_CPUS,
     NetworkMode, Resolution, Vm,
-};
-use std::{
-    io::{self, Write},
-    ops::ControlFlow,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
 };
 
 #[derive(clap::Args)]
@@ -71,38 +64,9 @@ pub(super) async fn execute(lib: &Library, args: Args, json: bool) -> Result<Vm>
             source.disk_gib
         );
     }
-    let mut interrupt = tokio::signal::windows::ctrl_c()?;
-    let cancel = Arc::new(AtomicBool::new(false));
-    let worker_cancel = cancel.clone();
     let lib = lib.clone();
-    let mut worker = tokio::task::spawn_blocking(move || {
-        let mut last = None;
-        let result = lib.clone_vm(source.id, options, |p| {
-            if worker_cancel.load(Ordering::Relaxed) {
-                return ControlFlow::Break(());
-            }
-            let percent = p.processed * 100 / p.total;
-            if !json && last != Some(percent) {
-                last = Some(percent);
-                let _ = write!(
-                    io::stderr(),
-                    "\rCloning {percent:3}%   {} / {} MiB",
-                    p.processed >> 20,
-                    p.total >> 20
-                );
-            }
-            ControlFlow::Continue(())
-        });
-        if last.is_some() {
-            let _ = writeln!(io::stderr());
-        }
-        result
-    });
-    tokio::select! {
-        result = &mut worker => result?,
-        _ = interrupt.recv() => {
-            cancel.store(true, Ordering::Relaxed);
-            worker.await?
-        }
-    }
+    progress::run("Cloning", json, move |report| {
+        lib.clone_vm(source.id, options, report)
+    })
+    .await
 }

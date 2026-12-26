@@ -50,6 +50,9 @@ pub struct Video {
     /// Linux offers both byte orders to the desktop, and KDE uses this one.
     big_endian: bool,
     edid: Vec<u8>,
+    /// Where the video memory was when the guest last switched it on.
+    #[serde(default)]
+    place: Option<u64>,
 }
 
 impl Video {
@@ -70,6 +73,7 @@ impl Video {
             registers,
             big_endian: false,
             edid: build_edid(width as u32, height as u32, 96).to_vec(),
+            place: None,
         }
     }
 
@@ -86,6 +90,7 @@ impl Video {
                 };
                 self.config[at] = self.config[at] & !mask | byte & mask;
             }
+            self.place = self.window(16).or(self.place);
         }
         extract(&self.config, offset, width)
     }
@@ -95,9 +100,13 @@ impl Video {
         (self.config[4] & 2 != 0 && base != 0).then_some(base.into())
     }
 
-    /// Where the guest sees the video memory.
+    /// Where the guest sees the video memory. It stays there while the guest
+    /// has switched it off. Windows does that for a moment when it looks at its
+    /// devices, and draws on another vCPU at the same time. A PC ignores what
+    /// arrives then, but here it would stop the VM: the instructions that copy
+    /// pictures are not among those that `mmio.rs` knows.
     pub fn address(&self) -> Option<u64> {
-        self.window(16)
+        self.window(16).or(self.place)
     }
 
     pub fn mmio(&mut self, gpa: u64, data: &mut [u8], write: bool) -> bool {
@@ -208,6 +217,27 @@ mod tests {
         assert_eq!(video.config(0, 4, Some(0)), 0x1111_1234);
         assert_eq!(video.config(18, 2, Some(0xc0ff)), 0xc000);
         assert_eq!(video.address(), Some(0xc000_0000));
+    }
+
+    #[test]
+    fn the_memory_stays_while_it_is_off() {
+        const BASE: Option<u64> = Some(0xc000_0000);
+        let mut video = ready();
+        assert_eq!(video.address(), BASE);
+        // This is how Windows asks for the size of a window.
+        video.config(4, 2, Some(4));
+        assert_eq!(video.address(), BASE);
+        assert!(!video.mmio(REGS, &mut [0], false));
+        assert_eq!(video.config(16, 4, Some(u32::MAX)), 0xff00_0008);
+        assert_eq!(video.address(), BASE);
+        let saved = serde_json::to_vec(&video).unwrap();
+        let mut resumed: Video = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(resumed.address(), BASE);
+        // It moves once it is on again.
+        resumed.config(16, 4, Some(0xc200_0000));
+        assert_eq!(resumed.address(), BASE);
+        resumed.config(4, 2, Some(7));
+        assert_eq!(resumed.address(), Some(0xc200_0000));
     }
 
     #[test]

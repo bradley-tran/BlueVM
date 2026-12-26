@@ -3,6 +3,7 @@
 use super::{
     ahci::{Ahci, SavedAhci},
     block::{Block, SavedBlock},
+    disc::Tray,
     fs::{Fs, SavedFs},
     gpu::{self, Gpu, SavedGpu},
     hda::{Hda, SavedHda},
@@ -11,6 +12,7 @@ use super::{
     net::{Net, SavedNet},
     q35::{LPC_SLOT, Q35},
     rng::{Rng, SavedRng},
+    scsi::{SavedScsi, Scsi},
     serial::{SavedSerial, Serial},
     sound::{self, SavedSound, Sound},
     storage::FlushPolicy,
@@ -28,15 +30,21 @@ use std::{
 };
 
 const DISK_SLOT: u32 = 1;
+/// The installation ISO, or the DVD drive of an installed Linux guest.
+const ISO_SLOT: u32 = 2;
 const SUBSYSTEM_ID: usize = 0x2e;
 const DRAIN_LIMIT: Duration = Duration::from_secs(30);
 
-/// How the guest sees its disk and the ISOs.
+/// How the guest sees its disk and the ISOs. An installed guest has a DVD drive
+/// whose disc can change, unless an older version of BlueVM suspended it.
 pub enum Drives {
     /// Virtio disks. The ISO installs the system.
     Virtio(Option<File>),
+    /// A virtio disk, and a virtio DVD drive.
+    VirtioAndTray(Tray),
     /// SATA, with a DVD drive for each ISO.
     Sata {
+        tray: Option<Tray>,
         dvds: Vec<(File, Vec<Patch>)>,
         installing: bool,
     },
@@ -53,6 +61,8 @@ pub struct Pci {
     sata: Option<Ahci>,
     disk: Option<Block>,
     iso: Option<Block>,
+    /// The DVD drive, in the place of `iso`.
+    dvd: Option<Scsi>,
     net: Option<Net>,
     pub tablet: Tablet,
     sound: Option<Sound>,
@@ -76,6 +86,8 @@ pub struct SavedPci {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     disk: Option<SavedBlock>,
     iso: Option<SavedBlock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dvd: Option<SavedScsi>,
     net: Option<SavedNet>,
     tablet: SavedTablet,
     sound: Option<SavedSound>,
@@ -85,6 +97,13 @@ pub struct SavedPci {
     gpu: Option<SavedGpu>,
     serial: SavedSerial,
     rng: SavedRng,
+}
+
+impl SavedPci {
+    /// Before v0.24 no VM had a drive whose disc can change.
+    pub fn has_tray(&self) -> bool {
+        self.dvd.is_some() || self.sata.as_ref().is_some_and(SavedAhci::has_tray)
+    }
 }
 
 /// Restore an optional device, which must exist on both sides or on neither.
@@ -115,6 +134,7 @@ impl Pci {
     ) -> Result<Self> {
         let installing = match &drives {
             Drives::Virtio(iso) => iso.is_some(),
+            Drives::VirtioAndTray(_) => false,
             Drives::Sata { installing, .. } => *installing,
         };
         let flush = if installing {
@@ -122,19 +142,25 @@ impl Pci {
         } else {
             FlushPolicy::Durable
         };
-        let (sata, disk, iso) = match drives {
-            Drives::Sata { dvds, .. } => {
-                let sata = Ahci::new(DISK_SLOT as u8, disk, dvds, flush, wake)?;
-                (Some(sata), None, None)
+        let virtio = |disk, wake| Block::new(DISK_SLOT as u8, disk, false, flush, cpus, wake);
+        let (sata, disk, iso, dvd) = match drives {
+            Drives::Sata { tray, dvds, .. } => {
+                let sata = Ahci::new(DISK_SLOT as u8, disk, tray, dvds, flush, wake)?;
+                (Some(sata), None, None, None)
             }
             Drives::Virtio(iso) => {
-                let disk = Block::new(DISK_SLOT as u8, disk, false, flush, cpus, wake.clone())?;
+                let disk = virtio(disk, wake.clone())?;
                 let iso = iso
                     .map(Disk::raw)
                     .transpose()?
-                    .map(|d| Block::new(2, d, true, FlushPolicy::Durable, 1, wake))
+                    .map(|d| Block::new(ISO_SLOT as u8, d, true, FlushPolicy::Durable, 1, wake))
                     .transpose()?;
-                (None, Some(disk), iso)
+                (None, Some(disk), iso, None)
+            }
+            Drives::VirtioAndTray(tray) => {
+                let disk = virtio(disk, wake.clone())?;
+                let dvd = Scsi::new(ISO_SLOT as u8, tray, wake)?;
+                (None, Some(disk), None, Some(dvd))
             }
         };
         Ok(Self {
@@ -145,6 +171,7 @@ impl Pci {
             sata,
             disk,
             iso,
+            dvd,
             net,
             tablet: Tablet::new(),
             sound,
@@ -197,6 +224,8 @@ impl Pci {
                 "disk"
             } else if self.iso.as_ref().is_some_and(|d| !d.idle()) {
                 "installer ISO"
+            } else if self.dvd.as_ref().is_some_and(|d| !d.idle()) {
+                "DVD drive"
             } else if self.fs.as_ref().is_some_and(|f| !f.idle()) {
                 "shared folders"
             } else {
@@ -230,6 +259,7 @@ impl Pci {
             sata: self.sata.as_ref().map(Ahci::save),
             disk: self.disk.as_ref().map(Block::save),
             iso: self.iso.as_ref().map(Block::save),
+            dvd: self.dvd.as_ref().map(Scsi::save),
             net: self.net.as_ref().map(Net::save),
             tablet: self.tablet.save(),
             sound: self.sound.as_ref().map(Sound::save),
@@ -258,6 +288,7 @@ impl Pci {
         restore(&mut self.sata, saved.sata, Ahci::restore)?;
         restore(&mut self.disk, saved.disk, |d, s| d.restore(s, ram))?;
         restore(&mut self.iso, saved.iso, |d, s| d.restore(s, ram))?;
+        restore(&mut self.dvd, saved.dvd, |d, s| d.restore(s, ram))?;
         restore(&mut self.net, saved.net, |d, s| d.restore(s, ram))?;
         self.tablet.restore(saved.tablet, ram)?;
         restore(&mut self.sound, saved.sound, |d, s| d.restore(s, ram))?;
@@ -275,6 +306,9 @@ impl Pci {
         if let Some(iso) = self.iso {
             let _ = iso.close();
         }
+        if let Some(dvd) = self.dvd {
+            let _ = dvd.close();
+        }
         if let Some(sata) = self.sata {
             sata.close()?;
         }
@@ -286,9 +320,10 @@ impl Pci {
             self.disk.as_ref().is_some_and(Block::intx_asserted)   // GSI 16 (slots 1, 9)
                 || self.sata.as_ref().is_some_and(Ahci::intx_asserted)
                 || self.rng.intx_asserted(),
-            self.iso.as_ref().is_some_and(Block::intx_asserted), // GSI 17 (slot 2)
-            self.net.as_ref().is_some_and(Net::intx_asserted),   // GSI 18 (slot 3)
-            self.tablet.intx_asserted(),                         // GSI 19 (slot 4)
+            self.iso.as_ref().is_some_and(Block::intx_asserted)   // GSI 17 (slot 2)
+                || self.dvd.as_ref().is_some_and(Scsi::intx_asserted),
+            self.net.as_ref().is_some_and(Net::intx_asserted), // GSI 18 (slot 3)
+            self.tablet.intx_asserted(),                       // GSI 19 (slot 4)
             self.sound.as_ref().is_some_and(Sound::intx_asserted)   // GSI 20 (slot 5)
                 || self.hda.as_ref().is_some_and(Hda::intx_asserted),
             self.fs.as_ref().is_some_and(Fs::intx_asserted), // GSI 21 (slot 6)
@@ -309,6 +344,9 @@ impl Pci {
         }
         if let Some(iso) = self.iso.as_mut() {
             iso.poll(ram, sink);
+        }
+        if let Some(dvd) = self.dvd.as_mut() {
+            dvd.poll(ram, sink);
         }
         if let Some(net) = self.net.as_mut() {
             net.poll(ram, sink);
@@ -382,6 +420,12 @@ impl Pci {
             && let Some(off) = iso.bar1_offset(gpa, len)
         {
             iso.mmio(off, data, write, sink);
+            return true;
+        }
+        if let Some(dvd) = self.dvd.as_mut()
+            && let Some(off) = dvd.bar1_offset(gpa, len)
+        {
+            dvd.mmio(off, data, write, sink);
             return true;
         }
         if let Some(net) = self.net.as_mut()
@@ -496,10 +540,11 @@ impl Pci {
                 (None, Some(disk)) => disk.pci(ram, offset, width, write, sink),
                 (None, None) => u32::MAX,
             },
-            (2, _) => self
-                .iso
-                .as_mut()
-                .map_or(u32::MAX, |d| d.pci(ram, offset, width, write, sink)),
+            (ISO_SLOT, _) => match (&mut self.iso, &mut self.dvd) {
+                (Some(iso), _) => iso.pci(ram, offset, width, write, sink),
+                (None, Some(dvd)) => dvd.pci(ram, offset, width, write, sink),
+                (None, None) => u32::MAX,
+            },
             (3, _) => self
                 .net
                 .as_mut()
@@ -560,6 +605,11 @@ impl Pci {
             && let Some(off) = iso.offset(port)
         {
             return Ok(iso.io(ram, off, width, write, sink));
+        }
+        if let Some(dvd) = self.dvd.as_mut()
+            && let Some(off) = dvd.offset(port)
+        {
+            return Ok(dvd.io(ram, off, width, write, sink));
         }
         if let Some(net) = self.net.as_mut()
             && let Some(off) = net.offset(port)

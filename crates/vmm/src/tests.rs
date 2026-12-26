@@ -790,6 +790,7 @@ fn check_boot(
         let network = NetworkSession::new(&lease.vm)?;
         let audio = AudioSession::new(&lease.vm, Arc::new(AtomicBool::new(false)));
         let shares = ShareSession::new(&lease.vm)?;
+        let discs = DiscSession::new(false);
         let clipboard = ClipboardSession::new(&lease.vm, Arc::new(AtomicBool::new(false)));
         let mut suspending = false;
         // The first attempt cannot write its file, so the guest has to go on.
@@ -805,6 +806,7 @@ fn check_boot(
             &network,
             &audio,
             &shares,
+            &discs,
             &clipboard,
             &rx,
             &DisplayState::default(),
@@ -845,10 +847,9 @@ fn check_boot(
                 // The initramfs can announce itself just after this check, so
                 // look twice. Give a resumed system time to show a problem.
                 // Some systems load these drivers only from their real root.
-                let drivers = installer != InstallerId::Other
-                    || ["virtio_gpu", "virtio_net"]
-                        .iter()
-                        .all(|d| output.contains(d));
+                let drivers = [("virtio_gpu", expect_gpu), ("virtio_net", expect_nic)]
+                    .iter()
+                    .all(|&(driver, expected)| !expected || output.contains(driver));
                 let started = system_started(&output)
                     && drivers
                     && (resumed == 0 || resumed_at.elapsed() > Duration::from_secs(30));

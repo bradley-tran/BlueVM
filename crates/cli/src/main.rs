@@ -13,9 +13,13 @@ use std::{
     path::PathBuf,
 };
 mod cloning;
+mod disc;
 mod forward;
+mod password;
+mod progress;
 mod share;
 mod snapshot;
+mod transfer;
 
 #[derive(Parser)]
 #[command(version, about = "Manage local BlueVM machines on Windows")]
@@ -35,6 +39,13 @@ enum Command {
     Snapshot(snapshot::Command),
     /// Copy a stopped installation or snapshot to an independent VM.
     Clone(cloning::Args),
+    /// Write a VM with its snapshots and TPM to one file, as a backup or for another PC.
+    Export(transfer::Export),
+    /// Create a VM from an exported file, or check the file.
+    Import(transfer::Import),
+    /// Change the ISO in the DVD drive of an installed VM.
+    #[command(subcommand)]
+    Disc(disc::Command),
     /// Manage host–guest shared folders (mounted at /mnt/shared in Linux guests).
     #[command(subcommand)]
     Share(share::Command),
@@ -155,7 +166,12 @@ enum Command {
     /// Show the settings, files and network of a VM.
     Info { name: String },
     /// Start a VM, or resume it if it is suspended.
-    Start { name: String },
+    Start {
+        name: String,
+        /// Start from the disc in the DVD drive this once.
+        #[arg(long)]
+        from_disc: bool,
+    },
     /// Save a running VM's memory to disk and stop it. `start` resumes it.
     Suspend { name: String },
     /// Free the space on Windows that a running guest does not use anymore.
@@ -264,6 +280,9 @@ async fn show(lib: &Library, vm: &Vm, json: bool) {
         let used = size_label(used);
         println!("Disk       {} GiB  ({used} used on Windows)", vm.disk_gib);
     }
+    if let Some(disc) = &vm.disc {
+        println!("DVD drive  {}", disc.display());
+    }
     println!("Firmware   {}", vm.firmware());
     if vm.firmware() == Firmware::Uefi {
         let label = |on| if on { "On" } else { "Off" };
@@ -368,6 +387,13 @@ async fn execute(args: Args) -> Result<()> {
             let vm = cloning::execute(&lib, args, json).await?;
             show(&lib, &vm, json).await
         }
+        Command::Export(args) => transfer::export(&lib, args, json).await?,
+        Command::Import(args) => {
+            if let Some(vm) = transfer::import(&lib, args, json).await? {
+                show(&lib, &vm, json).await
+            }
+        }
+        Command::Disc(command) => disc::execute(&lib, command, json).await?,
         Command::Share(command) => share::execute(&lib, command, json).await?,
         Command::Forward(command) => forward::execute(&lib, command, json).await?,
         Command::Create {
@@ -567,7 +593,7 @@ async fn execute(args: Args) -> Result<()> {
         }
         cmd => {
             let name = match &cmd {
-                Command::Start { name }
+                Command::Start { name, .. }
                 | Command::Suspend { name }
                 | Command::Discard { name, .. }
                 | Command::Console { name }
@@ -579,9 +605,13 @@ async fn execute(args: Args) -> Result<()> {
             let vm = lib.find(name)?;
             let id = vm.id;
             let message = match cmd {
-                Command::Start { .. } => {
+                Command::Start { from_disc, .. } => {
                     warn_resources(&vm, json);
-                    control::start(&lib, id).await?;
+                    if from_disc {
+                        control::start_from_disc(&lib, id).await?;
+                    } else {
+                        control::start(&lib, id).await?;
+                    }
                     if vm.suspended.is_some() {
                         "Resumed"
                     } else {
@@ -982,6 +1012,51 @@ mod tests {
             );
         }
         assert!(Args::try_parse_from(["bluevm", "network", "vm", "bridge"]).is_err());
+    }
+
+    #[test]
+    fn transfer_and_disc_arguments() {
+        let parse = |args: &[&str]| {
+            let args = ["bluevm"].into_iter().chain(args.iter().copied());
+            Args::try_parse_from(args).map(|args| args.command)
+        };
+        assert!(
+            parse(&[
+                "export",
+                "Debian",
+                "a.bluevm",
+                "--force",
+                "--password-stdin"
+            ])
+            .is_ok()
+        );
+        // Nobody can put the password itself into the command line.
+        for bad in [
+            &["export", "Debian", "a.bluevm", "--password", "x"][..],
+            &[
+                "export",
+                "Debian",
+                "a.bluevm",
+                "--password-stdin",
+                "--no-password",
+            ],
+            &["import", "a.bluevm", "--check", "--name", "x"],
+            &["disc", "insert", "Debian"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(parse(&["import", "a.bluevm", "--check"]).is_ok());
+        assert!(matches!(
+            parse(&["disc", "eject", "Debian", "--force"]),
+            Ok(Command::Disc(disc::Command::Eject { force: true, .. }))
+        ));
+        assert!(matches!(
+            parse(&["start", "Debian", "--from-disc"]),
+            Ok(Command::Start {
+                from_disc: true,
+                ..
+            })
+        ));
     }
 
     #[test]
