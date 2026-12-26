@@ -2,7 +2,10 @@ use super::*;
 use crate::{
     ioapic::{Msi, TestSink},
     state::reload,
-    udp::tests::{answer, received},
+    udp::{
+        checksum,
+        tests::{answer, received, to_address},
+    },
     virtio::MSIX_CAP_OFF,
 };
 use std::{
@@ -181,6 +184,118 @@ fn udp_client_gets_its_answer() -> Result<()> {
     change(&session, &[tcp])?;
     UdpSocket::bind(host)?;
     Ok(())
+}
+
+const SYN: u8 = 2;
+const RST: u8 = 4;
+const ACK: u8 = 16;
+
+/// A TCP segment without data from port 22 of the guest.
+fn segment(target: ([u8; 4], u16), flags: u8, seq: u32, ack: u32) -> Vec<u8> {
+    let mut ip = [0; 20];
+    ip[0] = 0x45;
+    ip[3] = 40;
+    ip[8] = 64;
+    ip[9] = 6;
+    ip[12..16].copy_from_slice(&[10, 0, 2, 2]);
+    ip[16..].copy_from_slice(&target.0);
+    let sum = checksum(&[&ip]);
+    ip[10..12].copy_from_slice(&sum.to_be_bytes());
+    let mut tcp = [0; 20];
+    tcp[..2].copy_from_slice(&22u16.to_be_bytes());
+    tcp[2..4].copy_from_slice(&target.1.to_be_bytes());
+    tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+    tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+    tcp[12] = 0x50;
+    tcp[13] = flags;
+    tcp[14] = 0x40;
+    let sum = checksum(&[&ip[12..], &[0, 6, 0, 20], &tcp]);
+    tcp[16..18].copy_from_slice(&sum.to_be_bytes());
+    [
+        &[0x52, 0x55, 10, 0, 0, 1, 2, 2, 2, 2, 2, 2, 8, 0],
+        &ip[..],
+        &tcp,
+    ]
+    .concat()
+}
+
+/// The NAT shows a program on Windows to the guest under an address of the
+/// virtual network, and translates it back in the other direction.
+#[test]
+fn a_forward_does_not_open_windows_to_the_guest() -> Result<()> {
+    let forwarded = available()?.local_addr()?;
+    let network = Network {
+        forwards: vec![format!("{}:22", forwarded.port()).parse()?],
+        ..Default::default()
+    };
+    let session = NetworkSession::bind(Uuid::new_v4(), &network)?;
+    let net = session.adapter(noop_wake())?.unwrap();
+    let nic = &net.state.nic;
+    let send = |frame| nic.tx.send_blocking(Event::Packet(frame)).unwrap();
+
+    // The guest accepts a connection from Windows.
+    let mut client = TcpStream::connect_timeout(&forwarded, Duration::from_secs(2))?;
+    let packet = receive(nic)?;
+    let (ip, tcp) = packet[HEADER + 14..].split_at(20);
+    let windows: [u8; 4] = ip[12..16].try_into()?;
+    assert_eq!(windows[..3], [10, 0, 2]);
+    let port = u16::from_be_bytes([tcp[0], tcp[1]]);
+    let next = u32::from_be_bytes(tcp[4..8].try_into()?) + 1;
+    send(segment((windows, port), SYN | ACK, 100, next));
+
+    // It must not reach other programs there.
+    let secret = available()?;
+    secret.set_nonblocking(true)?;
+    let datagrams = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    datagrams.set_read_timeout(Some(Duration::from_millis(500)))?;
+    send(segment((windows, secret.local_addr()?.port()), SYN, 1, 0));
+    let to = (windows.into(), datagrams.local_addr()?.port());
+    send(to_address(to, b"hello"));
+    let udp = datagrams.recv(&mut [0; 16]).is_ok();
+    let tcp = secret.accept().is_ok();
+    assert_eq!((tcp, udp), (false, false), "reached 127.0.0.1");
+
+    // The first connection still works, up to its end.
+    client.set_read_timeout(Some(Duration::from_secs(5)))?;
+    send(segment((windows, port), RST | ACK, 101, next));
+    assert_eq!(client.read(&mut [0])?, 0);
+    Ok(())
+}
+
+#[test]
+fn the_guest_only_asks_the_gateway_and_the_world() {
+    let udp = |last| to_address(([10, 0, 2, last].into(), 53), b"");
+    let icmp = |last| {
+        let mut frame = udp(last);
+        frame[14 + 9] = 1;
+        frame
+    };
+    for flags in 0..=255 {
+        let opens = flags & SYN != 0 && flags & ACK == 0;
+        for last in 0..=255 {
+            let frame = segment(([10, 0, 2, last], 80), flags, 1, 1);
+            assert_eq!(permitted(&frame), last == 1 || !opens, "{last} {flags}");
+        }
+        for other in [[10, 0, 3, 254], [192, 168, 2, 254], [1, 1, 1, 1]] {
+            assert!(permitted(&segment((other, 80), flags, 1, 1)));
+        }
+    }
+    for last in 0..=255 {
+        assert_eq!(permitted(&udp(last)), last == 1);
+        assert_eq!(permitted(&icmp(last)), last == 1);
+    }
+    assert!(permitted(&discover([2; 6])));
+    // The flags come after the options of the IP header, if there are any.
+    let mut options = segment(([10, 0, 2, 254], 80), SYN, 1, 0);
+    options[14] = 0x46;
+    options.splice(34..34, [1, 1, 1, 0]);
+    assert!(!permitted(&options));
+    // Nothing gets through because it is too short to tell.
+    let whole = segment(([10, 0, 2, 254], 80), ACK, 1, 1);
+    assert!(permitted(&whole));
+    for len in 14..48 {
+        assert!(!permitted(&whole[..len]), "{len}");
+    }
 }
 
 fn receive(nic: &Nic) -> Result<Vec<u8>> {

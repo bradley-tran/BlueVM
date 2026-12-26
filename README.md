@@ -572,6 +572,7 @@ You can add and remove forwards while the VM runs or after you have shut it down
 Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local processes can connect, so use authentication on guest services. Ports must be 1–65535, with unique host ports and unique guest ports per VM and protocol. Choose different host ports for concurrently running VMs. If a port is busy, the VM does not start, or a running VM keeps its current settings. The error names the rule to change. The runner keeps its ports across guest restarts and releases them on exit.
 
 - **Removing a TCP forward stops new connections only.** Open connections continue until they end. Until then, Windows may not let another program use the host port.
+- **The guest cannot reach `127.0.0.1` of Windows.** It can only answer the programs that connect to it. v0.24.0 and older [did not enforce that](CHANGELOG.md#0241----2026-12-26).
 - **UDP packets can carry up to 1,472 bytes.** BlueVM drops larger ones.
 - **With UDP, the Windows program has to send first.** The guest can then answer it until five minutes after its last packet.
 
