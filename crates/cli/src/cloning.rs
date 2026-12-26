@@ -1,7 +1,7 @@
 use crate::progress;
 use anyhow::Result;
 use bluevm_core::{
-    AudioMode, CLONE_WARNING, ClipboardMode, CloneOptions, DisplayMode, Library, MAX_CPUS,
+    AudioMode, CLONE_WARNING, ClipboardMode, CloneOptions, DisplayMode, Join, Library, MAX_CPUS,
     NetworkMode, Resolution, Vm,
 };
 
@@ -34,8 +34,11 @@ pub(super) struct Args {
     #[arg(long, value_name = "bidirectional|host-to-guest|guest-to-host|off")]
     clipboard: Option<ClipboardMode>,
     /// Override the network adapter mode.
-    #[arg(long, value_name = "nat|off")]
+    #[arg(long, value_name = "nat|private|off")]
     network: Option<NetworkMode>,
+    /// Put the new VM in another network than the source.
+    #[arg(long, value_name = "NETWORK")]
+    join: Option<String>,
 }
 
 pub(super) async fn execute(lib: &Library, args: Args, json: bool) -> Result<Vm> {
@@ -54,6 +57,7 @@ pub(super) async fn execute(lib: &Library, args: Args, json: bool) -> Result<Vm>
         audio: args.audio,
         clipboard: args.clipboard,
         network: args.network,
+        join: args.join.map_or(Join::Keep, Join::Network),
     };
     let warning = source.clone_warning();
     if json {

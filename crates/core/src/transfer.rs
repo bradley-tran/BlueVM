@@ -82,6 +82,7 @@ impl Vm {
         vm.shares.clear();
         vm.disc = None;
         vm.suspended = None;
+        vm.resume_after_sign_in = false;
         if let Some(storage) = &mut vm.storage {
             for snapshot in &mut storage.snapshots {
                 snapshot.memory = None;
@@ -340,7 +341,7 @@ impl Library {
             size_label(free)
         );
         report(0)?;
-        self.publish(&vm, "importing", |stage| {
+        self.publish(vm, "importing", |vm, stage| {
             let mut targets = files
                 .iter()
                 .map(|entry| Target::create(stage, entry))
@@ -362,10 +363,8 @@ impl Library {
                 dir: stage.to_owned(),
                 _guard: lock(&stage.join("run.lock"))?,
             };
-            lease.save()?;
             lease.check_layers().context(DAMAGED)
-        })?;
-        Ok(vm)
+        })
     }
 }
 

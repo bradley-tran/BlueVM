@@ -6,9 +6,9 @@ mod view;
 use anyhow::{Context, Result};
 use bluevm_core::{
     AudioMode, Candidate, ClipboardMode, DEFAULT_CPUS, Detected, DisplayMode, Edit, Firmware,
-    Forward, GUEST_SHARE_ROOT, INSTALLERS, InstallerId, Library, MAX_SHARES, Network, NetworkMode,
-    Protocol, Resolution, Resources, Security, ShareAccess, SharedFolder, Snapshot, Unreadable,
-    Uuid, Vm,
+    Forward, GUEST_SHARE_ROOT, INSTALLERS, InstallerId, Join, Joined, Library, MAX_SHARES, Network,
+    NetworkMode, Protocol, Resolution, Resources, Security, ShareAccess, SharedFolder, Snapshot,
+    Unreadable, Uuid, Vm,
     control::{self, Action, Applied, State},
     suggest_share_name, validate_shares, windows,
 };
@@ -159,12 +159,15 @@ struct Form {
     /// The current size, because a disk cannot shrink.
     min_disk: u32,
     mode: NetworkMode,
+    /// The name of the network that the VM is in. Empty if it is in none.
+    joined: String,
     forwards: Vec<ForwardDraft>,
     shares: Vec<ShareDraft>,
     /// The ISO in the DVD drive. Empty if there is none.
     disc: String,
     /// Take the present disc out even if the guest uses it.
     force_disc: bool,
+    resume_after_sign_in: bool,
 }
 impl Form {
     fn detected(&self) -> Option<&Detected> {
@@ -261,9 +264,17 @@ impl Form {
                         .with_context(|| format!("Port forward {}", i + 1))
                 })
                 .collect::<Result<_>>()?,
+            joined: match self.joined.trim() {
+                "" => None,
+                name => Some(Joined::new(name)),
+            },
         };
         network.validate()?;
         Ok(network)
+    }
+    fn sign_in_edit(&self, vm: &Vm) -> Option<Edit> {
+        let on = self.resume_after_sign_in;
+        (on != vm.resume_after_sign_in).then_some(Edit::ResumeAfterSignIn(on))
     }
     /// The change of the DVD drive, if there is one.
     fn disc_edit(&self, vm: &Vm) -> Option<Edit> {
@@ -313,10 +324,12 @@ impl Default for Form {
             disk_edited: false,
             min_disk: 16,
             mode: NetworkMode::Nat,
+            joined: String::new(),
             forwards: vec![],
             shares: vec![],
             disc: String::new(),
             force_disc: false,
+            resume_after_sign_in: false,
         }
     }
 }
@@ -376,6 +389,9 @@ enum Msg {
     Ram(String),
     Disk(String),
     Network(NetworkMode),
+    Joined(String),
+    Copy(String),
+    ResumeAfterSignIn(bool),
     AddForward,
     RemoveForward(usize),
     ForwardProtocol(usize, Protocol),
@@ -424,6 +440,9 @@ async fn change(id: Option<Uuid>, form: Form) -> Result<(Uuid, String)> {
         && let Applied::Later(text) = control::edit(&lib, id, disc).await?
     {
         later = Some(text);
+    }
+    if let Some(sign_in) = form.sign_in_edit(&lib.get(id)?) {
+        control::edit(&lib, id, sign_in).await?;
     }
     let applied = control::edit(&lib, id, edit).await?;
     let applied = later.map_or(applied, Applied::Later);
@@ -590,6 +609,10 @@ impl App {
             audio: Some(resources.audio),
             clipboard: Some(resources.clipboard),
             network: Some(self.form.mode),
+            join: match self.form.joined.trim() {
+                "" => Join::Leave,
+                name => Join::Network(name.into()),
+            },
         };
         let total = u64::from(item.vm.disk_gib) << 30;
         let job = Job::new(JobKind::Clone, options.name.clone(), total);
@@ -812,6 +835,8 @@ impl App {
                         disk_edited: true,
                         min_disk: i.vm.disk_gib,
                         mode: i.vm.network.mode,
+                        joined: (i.vm.network.joined.as_ref())
+                            .map_or_else(String::new, |joined| joined.name.clone()),
                         forwards: if cloning {
                             vec![]
                         } else {
@@ -840,6 +865,7 @@ impl App {
                         disc: (i.vm.disc.as_ref())
                             .map_or_else(String::new, |disc| disc.display().to_string()),
                         force_disc: false,
+                        resume_after_sign_in: i.vm.resume_after_sign_in,
                     }
                 }
             }
@@ -930,6 +956,9 @@ impl App {
                 self.form.disk = v;
             }
             Msg::Network(mode) => self.form.mode = mode,
+            Msg::Joined(name) => self.form.joined = name,
+            Msg::Copy(text) => return iced::clipboard::write(text),
+            Msg::ResumeAfterSignIn(on) => self.form.resume_after_sign_in = on,
             Msg::AddForward => self.form.forwards.push(Default::default()),
             Msg::RemoveForward(i) if i < self.form.forwards.len() => {
                 self.form.forwards.remove(i);
@@ -1154,6 +1183,7 @@ impl App {
                                     if let Some(disc) = form.disc_edit(&vm) {
                                         lib.apply(id, disc)?;
                                     }
+                                    let sign_in = form.sign_in_edit(&vm);
                                     let iso = PathBuf::from(form.iso);
                                     let drivers = PathBuf::from(form.drivers.trim());
                                     let new = |w: windows::Windows| w.drivers != drivers;
@@ -1167,6 +1197,9 @@ impl App {
                                         network,
                                         shares,
                                     )?;
+                                    if let Some(sign_in) = sign_in {
+                                        lib.apply(id, sign_in)?;
+                                    }
                                     lib.apply(id, Edit::Rename(form.name))?;
                                     Ok((id, "Settings saved.".into()))
                                 }

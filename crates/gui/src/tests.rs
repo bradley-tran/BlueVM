@@ -61,6 +61,7 @@ fn library(running: bool) -> App {
         disc: None,
         suspended: None,
         expand: false,
+        resume_after_sign_in: false,
     };
     let item = Item {
         vm,
@@ -101,6 +102,53 @@ fn creation_and_confirmation_can_be_canceled() {
     click(&mut app, "Cancel");
     assert!(app.selected().is_some());
     assert_eq!(app.page, Page::Home);
+}
+
+#[test]
+fn vms_join_networks() {
+    let mut app = library(false);
+    let joined = |address: [u8; 4]| {
+        Some(Joined {
+            name: "lab".into(),
+            address: Some(address.into()),
+        })
+    };
+    let network = Network {
+        joined: joined([10, 0, 2, 10]),
+        ..Default::default()
+    };
+    app.items[0].vm.network = network.clone();
+    let mut ui = Simulator::new(app.view());
+    ui.find("10.0.2.10    ·    debian.internal").unwrap();
+    ui.find("No other VM is in this network yet.").unwrap();
+    drop(ui);
+    let mut other = app.items[0].clone();
+    (other.vm.id, other.vm.name) = (Uuid::new_v4(), "Data base".into());
+    other.vm.network.joined = joined([10, 0, 2, 11]);
+    app.items.push(other);
+    let reaches = "10.0.2.11    ·    data-base.internal    ·    Data base";
+    assert!(Simulator::new(app.view()).find(reaches).is_ok());
+
+    // The library knows the address.
+    drop(app.update(Msg::Navigate(Page::Edit)));
+    let mut expected = network;
+    expected.joined = Some(Joined::new("lab"));
+    assert_eq!(app.form.network().unwrap(), expected);
+    let mut ui = Simulator::new(app.view());
+    assert!(ui.find("VM network").is_ok() && ui.find("Resume after sign-in").is_ok());
+    drop(ui);
+    drop(app.update(Msg::Network(NetworkMode::Private)));
+    assert!(app.form.network().is_ok());
+    drop(app.update(Msg::Joined("  ".into())));
+    assert!(app.form.network().is_err());
+    drop(app.update(Msg::Network(NetworkMode::Nat)));
+    assert_eq!(app.form.network().unwrap(), Network::default());
+
+    let vm = app.items[0].vm.clone();
+    assert!(app.form.sign_in_edit(&vm).is_none());
+    drop(app.update(Msg::ResumeAfterSignIn(true)));
+    let edit = app.form.sign_in_edit(&vm);
+    assert!(matches!(edit, Some(Edit::ResumeAfterSignIn(true))));
 }
 
 #[test]
@@ -219,6 +267,7 @@ fn running_vm_changes_only_forwards_and_folders() {
     app.items[0].vm.network = Network {
         mode: NetworkMode::Nat,
         forwards: vec!["2222:22".parse().unwrap(), "5353:53/udp".parse().unwrap()],
+        joined: None,
     };
     click(&mut app, "Settings");
     assert_eq!(app.page, Page::EditRunning);
@@ -710,6 +759,8 @@ fn render_views() {
         "import",
         "import-taken",
         "import-progress",
+        "network",
+        "network-settings",
     ];
     // Drawing in software is slow, and the views do not depend on each other.
     // Drawing on the GPU from several threads can abort the process.
@@ -732,6 +783,7 @@ fn render_view(name: &str) {
     app.items[0].vm.network = Network {
         mode: NetworkMode::Nat,
         forwards: vec!["2222:22".parse().unwrap(), "5353:53/udp".parse().unwrap()],
+        joined: None,
     };
     app.items[0].vm.shares = vec![SharedFolder {
         name: "docs".into(),
@@ -876,6 +928,22 @@ fn render_view(name: &str) {
         let drivers = PathBuf::from(r"D:\ISO").join(windows::DRIVERS.filename);
         drop(app.update(Msg::PickedDrivers(Some(drivers))));
     }
+    if name.starts_with("network") {
+        let names = ["Web", "Data base"];
+        for ((item, name), last) in app.items.iter_mut().zip(names).zip(10..) {
+            item.vm.name = name.into();
+            item.vm.network.joined = Some(Joined {
+                name: "lab".into(),
+                address: Some([10, 0, 2, last].into()),
+            });
+        }
+        app.selection = Some(app.items[0].vm.id);
+        if name == "network-settings" {
+            drop(app.update(Msg::Navigate(Page::Edit)));
+            drop(app.update(Msg::Network(NetworkMode::Private)));
+            drop(app.update(Msg::Joined("test".into())));
+        }
+    }
     if name == "windows-settings" {
         drop(app.update(Msg::Security(Security::default())));
     }
@@ -892,6 +960,11 @@ fn render_view(name: &str) {
             (iced::Size::new(1050., 708.), "default"),
             (iced::Size::new(890., 590.), "min"),
         ] {
+            // The section for the network is far down.
+            let size = match name {
+                "network-settings" => iced::Size::new(size.width, 1700.),
+                _ => size,
+            };
             let mut ui = Simulator::with_size(
                 iced::Settings {
                     default_font: iced::Font::with_name("Segoe UI"),
@@ -900,7 +973,7 @@ fn render_view(name: &str) {
                 size,
                 app.view(),
             );
-            let path = format!("../../target/ui/v024-{name}-{mode}-{label}");
+            let path = format!("../../target/ui/v025-{name}-{mode}-{label}");
             assert!(
                 ui.snapshot(&theme).unwrap().matches_image(&path).unwrap(),
                 "Remove stale snapshot to review changes to {path}"

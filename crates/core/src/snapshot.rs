@@ -2,7 +2,8 @@
 //! Sharing an ancestor costs one UUID per snapshot. Only the active leaf
 //! is writable. vm.json publishes all branches in a single rename.
 use crate::{
-    Disk, ERROR, Edit, Lease, Library, Memory, Uefi, Uuid, Vm, disk, suspend::Stamp, validate_name,
+    Disk, ERROR, Edit, Joined, Lease, Library, Memory, Uefi, Uuid, Vm, disk, suspend::Stamp,
+    validate_name,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -245,6 +246,7 @@ impl Vm {
         if let Some(memory) = target.memory {
             vm.set_resources(memory.resources);
             vm.network.mode = memory.network;
+            vm.network.joined = memory.joined.clone();
             vm.suspended = Some(memory.suspended(target.created_utc));
         }
         Ok((vm, previous))
@@ -279,6 +281,15 @@ impl Vm {
         compare("Clipboard", a.to_string(), b.to_string());
         let (a, b) = (self.network.mode, memory.network);
         compare("Network", a.to_string(), b.to_string());
+        let joined = |joined: &Option<Joined>| match joined {
+            Some(Joined { name, address }) => {
+                let address = address.map(|a| format!(" ({a})")).unwrap_or_default();
+                format!("{name}{address}")
+            }
+            None => "none".into(),
+        };
+        let (a, b) = (&self.network.joined, &memory.joined);
+        compare("VM network", joined(a), joined(b));
         changes
     }
 }

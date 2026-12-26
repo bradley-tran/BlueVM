@@ -7,7 +7,7 @@ pub use cloning::{CLONE_WARNING, CloneOptions, Progress};
 mod disk;
 pub use disk::Disk;
 mod edit;
-pub use edit::{DISC_IN_USE, Edit};
+pub use edit::{DISC_IN_USE, Edit, Join, NETWORK_NEEDS_STOP};
 mod firmware;
 pub use firmware::{Firmware, SECURITY_NEEDS_UEFI, Security, TPM_OFF_WARNING, Uefi};
 mod grow;
@@ -17,6 +17,12 @@ mod snapshot;
 pub use snapshot::{MAX_DEPTH, SNAPSHOT_WARNING, Snapshot, Storage, validate_snapshot_name};
 mod installer;
 pub mod iso;
+pub mod links;
+mod members;
+pub use members::{
+    ALONE, DOMAIN, GATEWAY, Joined, MEMBERS, Member, SUBNET, mac, members, networks,
+    validate_network_name,
+};
 mod network;
 mod pipeline;
 mod share;
@@ -30,7 +36,7 @@ pub use installer::{
     Candidate, CustomIso, Detected, INSTALLERS, Installer, InstallerId, NEEDS_DIRECT, NEEDS_UEFI,
     UNVERIFIED_WARNING, check_start, detect_iso, open_disc, open_drivers,
 };
-pub use network::{Forward, Network, NetworkMode, Protocol};
+pub use network::{Forward, Network, NetworkMode, PRIVATE_NEEDS_NETWORK, Protocol};
 use serde::{Deserialize, Serialize};
 pub use share::{
     GUEST_SHARE_ROOT, MAX_SHARES, SHARE_TAG, ShareAccess, SharedFolder, suggest_share_name,
@@ -48,7 +54,7 @@ pub use uuid::Uuid;
 pub use windows::Windows;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
 /// Version of the configuration of a VM that uses everything there is.
-const NEWEST_VERSION: u32 = 6;
+const NEWEST_VERSION: u32 = 7;
 pub const DISK: &str = "disk.raw";
 pub const LOG: &str = "serial.log";
 pub const ERROR: &str = "last-error.txt";
@@ -314,6 +320,10 @@ pub struct Vm {
     /// The guest has not yet used all of its enlarged disk.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub expand: bool,
+    /// Start the VM again after the next sign-in if the end of the session
+    /// suspended it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume_after_sign_in: bool,
 }
 pub fn validate_name(name: &str) -> Result<()> {
     ensure!(!name.is_empty(), "Enter a VM name.");
@@ -408,7 +418,9 @@ impl Vm {
             .chain(self.uefi)
             .map(|uefi| uefi.security());
         match (self.uefi, &self.storage) {
-            (_, Some(storage)) if storage.origin.is_some() => NEWEST_VERSION,
+            // An older version would give a private VM access to the internet.
+            _ if self.uses_networks() => NEWEST_VERSION,
+            (_, Some(storage)) if storage.origin.is_some() => 6,
             _ if security.any(|security| security != Security::default()) => 5,
             _ if self.windows.is_some() => 4,
             (Some(_), _) => 3,
@@ -541,6 +553,11 @@ impl Lease {
     }
     pub fn save(&self) -> Result<()> {
         self.vm.validate()?;
+        let joined = self.vm.network.joined.as_ref();
+        ensure!(
+            joined.is_none_or(|joined| joined.address.is_some()),
+            "the VM has no address in its network"
+        );
         let temp = self.dir.join("vm.tmp");
         // A stale staging file can survive interruption. Never truncate
         // through a link when preparing a new generation.
@@ -567,11 +584,14 @@ impl Lease {
     /// after an error.
     fn replace(&mut self, vm: Vm) -> Result<Vm> {
         let library = Library(self.dir.parent().context("no library")?.into());
-        // Two VMs must not take the same name at the same time.
-        let _names = (vm.name != self.vm.name)
+        let mut vm = vm;
+        // Two VMs must not take the same name or address at the same time.
+        let (name, joined) = (&self.vm.name, &self.vm.network.joined);
+        let _names = (vm.name != *name || vm.network.joined != *joined)
             .then(|| -> Result<_> {
-                let guard = lock(&library.0.join("inventory.lock"))?;
+                let guard = library.lock()?;
                 library.check_new_name(&vm)?;
+                library.assign_address(&mut vm, Some(&self.vm))?;
                 Ok(guard)
             })
             .transpose()?;
@@ -599,6 +619,31 @@ impl Lease {
     }
 }
 impl Library {
+    /// Keep others from taking a name or an address. They only need it for a
+    /// moment.
+    fn lock(&self) -> Result<File> {
+        let path = self.0.join("inventory.lock");
+        for _ in 0..100 {
+            match lock(&path) {
+                Err(e) if e.is::<InventoryError>() => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                result => return result,
+            }
+        }
+        lock(&path)
+    }
+    /// Wait until no other VM loads its memory, and keep others waiting until
+    /// the file is closed. Several at once would only slow each other down.
+    pub fn wait_for_turn(&self) -> Result<File> {
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.0.join("resume.lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
     pub fn open() -> Result<Self> {
         let root = match std::env::var_os("BLUEVM_HOME") {
             Some(path) => PathBuf::from(path),
@@ -736,6 +781,7 @@ impl Library {
             disc: None,
             suspended: None,
             expand: false,
+            resume_after_sign_in: false,
         };
         vm.version = vm.needed_version();
         vm.validate()?;
@@ -758,9 +804,10 @@ impl Library {
         }
         Ok(())
     }
-    fn insert(&self, vm: Vm) -> Result<Vm> {
-        let _guard = lock(&self.0.join("inventory.lock"))?;
+    fn insert(&self, mut vm: Vm) -> Result<Vm> {
+        let _guard = self.lock()?;
         self.check_new_name(&vm)?;
+        self.assign_address(&mut vm, None)?;
         let dir = self.dir(vm.id);
         fs::create_dir(&dir)?;
         let result = (|| -> Result<()> {
@@ -820,8 +867,16 @@ impl Library {
         lease.check_security(security)?;
         validate_shares(&shares)?;
         let shares = share::resolve_all(shares, &lease.dir)?;
-        lease.vm.network = network;
-        lease.vm.shares = shares;
+        let mut vm = lease.vm.clone();
+        vm.network = network;
+        // Until the VM is saved below.
+        let _guard = (vm.network.joined != lease.vm.network.joined)
+            .then(|| self.lock())
+            .transpose()?;
+        self.assign_address(&mut vm, Some(&lease.vm))?;
+        vm.version = vm.needed_version();
+        vm.shares = shares;
+        lease.vm = vm;
         lease.vm.set_resources(resources);
         if let Some(path) = iso {
             let path = path.canonicalize()?;
@@ -843,7 +898,7 @@ impl Library {
         lease.set_security(security)
     }
     pub fn delete(&self, id: Uuid) -> Result<()> {
-        let _guard = lock(&self.0.join("inventory.lock"))?;
+        let _guard = self.lock()?;
         let lease = self.acquire(id)?;
         let dir = &lease.dir;
         const OWNED: &[&str] = &[
@@ -930,6 +985,7 @@ mod tests {
             disc: None,
             suspended: None,
             expand: false,
+            resume_after_sign_in: false,
         }
     }
     #[test]
@@ -1111,6 +1167,7 @@ mod tests {
         let network_off = Edit::Network {
             mode: NetworkMode::Off,
             forwards: None,
+            joined: Default::default(),
         };
         assert!(lib.apply(id, network_off.clone()).is_err());
         assert!(
@@ -1167,6 +1224,7 @@ mod tests {
         let network = Network {
             mode: NetworkMode::Nat,
             forwards: vec![rule],
+            joined: None,
         };
         lib.settings(
             id,
@@ -1249,6 +1307,7 @@ mod tests {
         let nat = |forwards| Edit::Network {
             mode: NetworkMode::Nat,
             forwards: Some(forwards),
+            joined: Default::default(),
         };
         assert!(lib.apply(id, nat(vec![rule, rule])).is_err());
         assert_eq!(lib.get(id)?.network.mode, NetworkMode::Off);

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use bluevm_core::{
-    Library, Uuid,
+    Disk, Library, Uuid,
     control::{self, Request},
 };
 use serde_json::{Value, json};
@@ -33,6 +33,68 @@ fn library(home: &Path) -> Result<(Library, Uuid)> {
     fs::write(dir.join("vm.json"), vm.to_string())?;
     fs::create_dir(home.join("docs"))?;
     Ok((lib, id))
+}
+
+#[test]
+fn vms_join_and_leave_networks() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let home = home.path();
+    let (lib, id) = library(home)?;
+    Disk::create_sparse(&lib.dir(id), 16)?;
+    let vm = answer(home, &["info", "Debian"])?;
+    assert!(vm.get("guest_hostname").is_none() && vm["network"].get("joined").is_none());
+    answer(home, &["network", "Debian", "private", "--join", "lab"])?;
+    let vm = answer(home, &["clone", "Debian", "My copy", "--network", "nat"])?;
+    let joined = json!({"name": "lab", "address": "10.0.2.11"});
+    assert_eq!(
+        (&vm["network"]["joined"], &vm["version"]),
+        (&joined, &json!(7))
+    );
+    assert_eq!(vm["guest_hostname"], "my-copy.internal");
+    assert_eq!(vm["network_members"][0]["name"], "Debian");
+    let output = run(home, &["info", "Debian"])?;
+    let output = String::from_utf8(output.stdout)?;
+    for line in [
+        "Network    Private, in lab",
+        "Address    10.0.2.10    debian.internal",
+        "Reaches    10.0.2.11    my-copy.internal  (My copy)",
+    ] {
+        assert!(output.contains(line), "{output}");
+    }
+
+    let error = |args: &[&str]| -> Result<String> {
+        let output = run(home, args)?;
+        assert!(!output.status.success());
+        Ok(String::from_utf8(output.stderr)?)
+    };
+    let output = error(&["network", "Debian", "private", "--leave"])?;
+    assert!(output.contains("Enter the name of a network"), "{output}");
+    let vm = answer(home, &["network", "Debian", "nat", "--leave"])?;
+    assert_eq!(
+        (&vm["network"], &vm["version"]),
+        (&json!({"mode": "nat", "forwards": []}), &json!(1))
+    );
+
+    let vm = answer(home, &["set", "Debian", "--resume-after-sign-in", "on"])?;
+    assert_eq!(vm["resume_after_sign_in"], true);
+    assert!(lib.get(id)?.resume_after_sign_in);
+    let output = run(home, &["info", "Debian"])?;
+    assert!(String::from_utf8(output.stdout)?.contains("Resumes the VM"));
+    // Both kinds of settings at once.
+    let args = [
+        "set",
+        "Debian",
+        "--cpus",
+        "3",
+        "--resume-after-sign-in",
+        "off",
+    ];
+    let vm = answer(home, &args)?;
+    assert_eq!(
+        (&vm["cpus"], vm.get("resume_after_sign_in")),
+        (&json!(3), None)
+    );
+    Ok(())
 }
 
 #[test]

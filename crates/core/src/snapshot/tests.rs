@@ -30,6 +30,7 @@ fn setup() -> Result<(tempfile::TempDir, Library, Uuid)> {
         disc: None,
         suspended: None,
         expand: false,
+        resume_after_sign_in: false,
         uefi: None,
         windows: None,
         storage: None,
@@ -72,6 +73,7 @@ fn standalone_clone_preserves_settings_and_clears_host_bindings() -> Result<()> 
     lease.vm.network = Network {
         mode: NetworkMode::Nat,
         forwards: vec!["2345:22".parse()?],
+        joined: None,
     };
     lease.vm.clipboard = ClipboardMode::GuestToHost;
     lease.vm.shares.push(SharedFolder {
@@ -504,6 +506,7 @@ fn memory_brings_back_its_settings() -> Result<()> {
     lease.vm.network = Network {
         mode: NetworkMode::Nat,
         forwards: vec!["2222:22".parse()?],
+        joined: None,
     };
     lease.vm.shares.push(SharedFolder {
         name: "docs".into(),

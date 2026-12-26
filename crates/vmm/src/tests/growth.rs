@@ -176,6 +176,7 @@ fn installed_growth() -> Result<()> {
             audio: None,
             clipboard: None,
             network: None,
+            join: Default::default(),
         };
         let clone = lib.clone_vm(id, options, |_| ControlFlow::Continue(()))?;
         ensure!(clone.expand && clone.disk_gib == gib + 12);

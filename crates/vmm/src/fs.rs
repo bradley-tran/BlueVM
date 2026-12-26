@@ -841,6 +841,7 @@ mod tests {
             disc: None,
             suspended: None,
             expand: false,
+            resume_after_sign_in: false,
         }
     }
 

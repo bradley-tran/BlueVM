@@ -1,8 +1,8 @@
 use anyhow::{Result, ensure};
 use bluevm_core::{
     AudioMode, Changes, ClipboardMode, DEFAULT_CPUS, DISCARD_WARNING, DisplayMode, ERROR, Edit,
-    Firmware, Forward, GUEST_SHARE_ROOT, INSTALLERS, Library, MAX_CPUS, Network, NetworkMode,
-    Resolution, Resources, Security, SharedFolder, TPM_OFF_WARNING, Vm,
+    Firmware, Forward, GUEST_SHARE_ROOT, INSTALLERS, Join, Joined, Library, MAX_CPUS, Member,
+    Network, NetworkMode, Resolution, Resources, Security, SharedFolder, TPM_OFF_WARNING, Vm,
     control::{self, Action, Applied},
     cpu_warning, detect_iso, size_label, windows,
 };
@@ -99,9 +99,12 @@ enum Command {
         /// Sparse disk capacity in GiB. [default: 64 for Windows, 32 for other guests]
         #[arg(long)]
         disk: Option<u32>,
-        /// Use user-mode IPv4 NAT or leave the VM offline.
-        #[arg(long, default_value = "nat", value_name = "nat|off")]
+        /// Share the connection of this PC, reach only the VMs of its own network, or leave the VM offline.
+        #[arg(long, default_value = "nat", value_name = "nat|private|off")]
         network: NetworkMode,
+        /// Put the VM in the network with this name, where VMs reach each other.
+        #[arg(long, value_name = "NETWORK")]
+        join: Option<String>,
         /// Forward a localhost port. TCP unless it ends in /udp. Repeat for more ports.
         #[arg(long, value_name = "HOST:GUEST[/udp]")]
         forward: Vec<Forward>,
@@ -112,11 +115,11 @@ enum Command {
         #[arg(long = "share-rw", value_name = "NAME=PATH")]
         share_rw: Vec<String>,
     },
-    /// Change CPU count, RAM, display adapter, resolution, audio, clipboard, disk size, TPM or Secure Boot on a stopped VM.
+    /// Change the hardware of a stopped VM, or whether it resumes after sign-in.
     Set {
         name: String,
         /// Number of virtual CPUs (1–8).
-        #[arg(long, required_unless_present_any = ["memory", "display", "resolution", "audio", "clipboard", "disk", "tpm", "secure_boot"], value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
+        #[arg(long, required_unless_present_any = ["memory", "display", "resolution", "audio", "clipboard", "disk", "tpm", "secure_boot", "resume_after_sign_in"], value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
         cpus: Option<u32>,
         /// RAM in MiB.
         #[arg(long)]
@@ -142,18 +145,28 @@ enum Command {
         /// Only start systems that Microsoft has signed. Needs UEFI firmware.
         #[arg(long, value_name = "on|off", value_parser = on_or_off)]
         secure_boot: Option<bool>,
+        /// Resume the VM when you sign in, if it was suspended because you signed out or Windows restarted. Also works while the VM runs.
+        #[arg(long, value_name = "on|off", value_parser = on_or_off)]
+        resume_after_sign_in: Option<bool>,
         /// Remove the TPM without asking.
         #[arg(long, short)]
         yes: bool,
     },
     /// Give a VM another name. Also works while it runs.
     Rename { name: String, new_name: String },
-    /// Change a VM's network. Omitted forwarding rules are preserved.
+    /// Change a VM's network. What you leave out stays as it is.
     /// While the VM runs, only its forwards can change.
     Network {
         name: String,
-        #[arg(value_name = "nat|off")]
+        /// Share the connection of this PC, reach only the VMs of its own network, or nothing.
+        #[arg(value_name = "nat|private|off")]
         mode: NetworkMode,
+        /// Put the VM in the network with this name, where VMs reach each other.
+        #[arg(long, value_name = "NETWORK")]
+        join: Option<String>,
+        /// Take the VM out of its network.
+        #[arg(long, conflicts_with = "join")]
+        leave: bool,
         /// Replace all port forwards. TCP unless it ends in /udp. Repeat for more ports.
         #[arg(long, value_name = "HOST:GUEST[/udp]")]
         forward: Vec<Forward>,
@@ -206,6 +219,12 @@ fn on_or_off(value: &str) -> Result<bool, &'static str> {
         _ => Err("expected on or off"),
     }
 }
+/// The place of a VM in its network, and the other VMs there.
+fn members(lib: &Library, vm: &Vm) -> Option<(Member, Vec<Member>)> {
+    let members = lib.members(&vm.network.active()?.name).ok()?;
+    let (own, others): (Vec<_>, _) = members.into_iter().partition(|m| m.id == vm.id);
+    Some((own.into_iter().next()?, others))
+}
 async fn details(lib: &Library, vm: &Vm) -> serde_json::Value {
     let dir = lib.dir(vm.id);
     let mut item = json!(vm);
@@ -217,6 +236,10 @@ async fn details(lib: &Library, vm: &Vm) -> serde_json::Value {
     item["layer_depth"] = json!(vm.depth());
     item["directory"] = json!(dir);
     item["disk_used_bytes"] = json!(lib.disk_usage(vm.id).ok());
+    if let Some((own, others)) = members(lib, vm) {
+        item["guest_hostname"] = json!(own.hostname());
+        item["network_members"] = json!(others);
+    }
     item["last_error"] = json!(std::fs::read_to_string(dir.join(ERROR)).ok());
     item
 }
@@ -293,12 +316,25 @@ async fn show(lib: &Library, vm: &Vm, json: bool) {
     println!("Display    {}  ({})", vm.resolution, vm.display);
     println!("Audio      {}", vm.audio);
     println!("Clipboard  {}", vm.clipboard);
+    if vm.resume_after_sign_in {
+        println!("Sign-in    Resumes the VM");
+    }
     println!(
         "Snapshots  {} saved   (layer depth {})",
         vm.snapshots().len(),
         vm.depth()
     );
-    println!("Network    {}", vm.network.mode);
+    match &vm.network.joined {
+        Some(joined) => println!("Network    {}, in {}", vm.network.mode, joined.name),
+        None => println!("Network    {}", vm.network.mode),
+    }
+    if let Some((own, others)) = members(lib, vm) {
+        println!("Address    {:<11}  {}", own.address, own.hostname());
+        for other in &others {
+            let name = other.hostname();
+            println!("Reaches    {:<11}  {name}  ({})", other.address, other.name);
+        }
+    }
     for rule in &vm.network.forwards {
         let status = if vm.network.mode == NetworkMode::Off {
             " (disabled)"
@@ -412,6 +448,7 @@ async fn execute(args: Args) -> Result<()> {
             clipboard,
             disk,
             network,
+            join,
             forward,
             share,
             share_rw,
@@ -460,6 +497,7 @@ async fn execute(args: Args) -> Result<()> {
                 Network {
                     mode: network,
                     forwards: forward,
+                    joined: join.map(Joined::new),
                 },
                 shares,
             )?;
@@ -476,9 +514,10 @@ async fn execute(args: Args) -> Result<()> {
             disk,
             tpm,
             secure_boot,
+            resume_after_sign_in,
             yes,
         } => {
-            let vm = lib.find(&name)?;
+            let mut vm = lib.find(&name)?;
             let old = vm.security();
             if old.tpm && tpm == Some(false) && !yes {
                 ensure!(!json, "supply --yes to remove the TPM with --json");
@@ -499,7 +538,13 @@ async fn execute(args: Args) -> Result<()> {
                 tpm,
                 secure_boot,
             };
-            let vm = lib.set_resources(vm.id, changes)?;
+            if changes != Changes::default() {
+                vm = lib.set_resources(vm.id, changes)?;
+            }
+            if let Some(on) = resume_after_sign_in {
+                control::edit(&lib, vm.id, Edit::ResumeAfterSignIn(on)).await?;
+                vm = lib.get(vm.id)?;
+            }
             for note in vm.security().notes(old, vm.windows.is_some()) {
                 if note != TPM_OFF_WARNING {
                     warn(note, json);
@@ -519,12 +564,22 @@ async fn execute(args: Args) -> Result<()> {
         Command::Network {
             name,
             mode,
+            join,
+            leave,
             forward,
             clear_forwards,
         } => {
             let forwards = (clear_forwards || !forward.is_empty()).then_some(forward);
             let id = lib.find(&name)?.id;
-            let applied = control::edit(&lib, id, Edit::Network { mode, forwards }).await?;
+            let edit = Edit::Network {
+                mode,
+                forwards,
+                joined: match join {
+                    None if leave => Join::Leave,
+                    name => name.map_or(Join::Keep, Join::Network),
+                },
+            };
+            let applied = control::edit(&lib, id, edit).await?;
             report(&applied, json);
             show(&lib, &lib.get(id)?, json).await
         }
@@ -800,6 +855,14 @@ mod tests {
             }
         ));
         assert!(parse("set vm --secure-boot on").is_ok());
+        assert!(matches!(
+            parse("set vm --resume-after-sign-in off").unwrap().command,
+            Command::Set {
+                resume_after_sign_in: Some(false),
+                tpm: None,
+                ..
+            }
+        ));
         for wrong in ["set vm --yes", "set vm --tpm", "set vm --tpm yes"] {
             assert!(parse(wrong).is_err(), "{wrong}");
         }
@@ -998,6 +1061,28 @@ mod tests {
         assert!(
             matches!(args.command, Command::Network { mode: NetworkMode::Off, clear_forwards:false, forward, .. } if forward.is_empty())
         );
+        let parse = |args: &str| Args::try_parse_from(format!("bluevm {args}").split(' '));
+        for args in [
+            "network vm private --join lab",
+            "create vm --iso x --network private --join lab",
+        ] {
+            assert!(matches!(
+                parse(args).unwrap().command,
+                Command::Network { mode: NetworkMode::Private, join: Some(name), .. }
+                | Command::Create { network: NetworkMode::Private, join: Some(name), .. }
+                    if name == "lab"
+            ));
+        }
+        assert!(matches!(
+            parse("network vm nat --leave").unwrap().command,
+            Command::Network {
+                leave: true,
+                join: None,
+                ..
+            }
+        ));
+        assert!(parse("clone vm copy --join lab").is_ok());
+        assert!(parse("network vm nat --leave --join lab").is_err());
         for flags in [
             &["--forward", "0:22"][..],
             &["--forward", "2222:22", "--clear-forwards"],

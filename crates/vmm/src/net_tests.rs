@@ -33,25 +33,26 @@ fn local_forwards_are_exclusive_and_survive_reboot() -> Result<()> {
     let mut config = Network {
         mode: NetworkMode::Off,
         forwards: vec![rule, conflict],
+        joined: None,
     };
     assert!(
-        NetworkSession::bind(id, &config)?
+        NetworkSession::bind(id, &config, None)?
             .adapter(noop_wake())?
             .is_none()
     );
     drop(reserved);
     config.mode = NetworkMode::Nat;
-    let error = NetworkSession::bind(id, &config)
+    let error = NetworkSession::bind(id, &config, None)
         .err()
         .expect("port in use");
     assert!(error.to_string().contains(&conflict.to_string()));
     config.forwards.pop();
-    let session = NetworkSession::bind(id, &config)?;
+    let session = NetworkSession::bind(id, &config, None)?;
     assert_eq!(
         lock(&session.live).ports[0].1.local_addr()?.as_socket(),
         Some(host)
     );
-    let mac = session.mac.unwrap();
+    let mac = session.own.unwrap().0;
     assert_eq!(mac[0] & 3, 2);
     for _ in 0..2 {
         let net = session.adapter(noop_wake())?.unwrap();
@@ -60,7 +61,7 @@ fn local_forwards_are_exclusive_and_survive_reboot() -> Result<()> {
         assert_eq!(guest, rule.guest.get());
         drop(stream);
         drop(net);
-        assert!(NetworkSession::bind(id, &config).is_err());
+        assert!(NetworkSession::bind(id, &config, None).is_err());
     }
     drop(session);
     Ok(())
@@ -96,7 +97,7 @@ fn forwards_change_while_the_guest_runs() -> Result<()> {
     let rule = |host: SocketAddr, guest: u16| -> Forward {
         format!("{}:{guest}", host.port()).parse().unwrap()
     };
-    let session = NetworkSession::bind(Uuid::new_v4(), &Network::default())?;
+    let session = NetworkSession::bind(Uuid::new_v4(), &Network::default(), None)?;
     let net = session.adapter(noop_wake())?.unwrap();
     let nic = &net.state.nic;
 
@@ -134,7 +135,7 @@ fn forwards_change_while_the_guest_runs() -> Result<()> {
     assert!(lock(&session.live).ports.is_empty());
 
     // Nothing is bound without a network.
-    let off = NetworkSession::bind(Uuid::new_v4(), &Network::offline())?;
+    let off = NetworkSession::bind(Uuid::new_v4(), &Network::offline(), None)?;
     change(&off, &[conflict])
 }
 
@@ -147,9 +148,9 @@ fn udp_client_gets_its_answer() -> Result<()> {
         forwards: vec![rule],
         ..Default::default()
     };
-    assert!(NetworkSession::bind(Uuid::new_v4(), &network).is_err());
+    assert!(NetworkSession::bind(Uuid::new_v4(), &network, None).is_err());
     drop(reserved);
-    let session = NetworkSession::bind(Uuid::new_v4(), &network)?;
+    let session = NetworkSession::bind(Uuid::new_v4(), &network, None)?;
     let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
     client.connect(host)?;
     client.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -228,7 +229,7 @@ fn a_forward_does_not_open_windows_to_the_guest() -> Result<()> {
         forwards: vec![format!("{}:22", forwarded.port()).parse()?],
         ..Default::default()
     };
-    let session = NetworkSession::bind(Uuid::new_v4(), &network)?;
+    let session = NetworkSession::bind(Uuid::new_v4(), &network, None)?;
     let net = session.adapter(noop_wake())?.unwrap();
     let nic = &net.state.nic;
     let send = |frame| nic.tx.send_blocking(Event::Packet(frame)).unwrap();
@@ -338,8 +339,8 @@ fn discover(mac: [u8; 6]) -> Vec<u8> {
 
 #[test]
 fn independent_vm_ids_get_distinct_macs_and_isolated_dhcp() -> Result<()> {
-    let source = NetworkSession::bind(Uuid::new_v4(), &Network::default())?;
-    let copy = NetworkSession::bind(Uuid::new_v4(), &Network::default())?;
+    let source = NetworkSession::bind(Uuid::new_v4(), &Network::default(), None)?;
+    let copy = NetworkSession::bind(Uuid::new_v4(), &Network::default(), None)?;
     let source = source.adapter(noop_wake())?.unwrap();
     let copy = copy.adapter(noop_wake())?.unwrap();
     let pair = [&source.state.nic, &copy.state.nic];
@@ -358,9 +359,47 @@ fn independent_vm_ids_get_distinct_macs_and_isolated_dhcp() -> Result<()> {
     Ok(())
 }
 
+/// The NAT and the switch work together.
+#[test]
+fn a_member_gets_its_address_and_forwards() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let lib = Library::at(root.path().join("VMs"))?;
+    let forwarded = available()?.local_addr()?;
+    let id = Uuid::new_v4();
+    std::fs::create_dir(lib.dir(id))?;
+    for (mode, router) in [("nat", true), ("private", false)] {
+        let vm = serde_json::json!({
+            "version": 7, "id": id, "name": "Web", "memory_mib": 2048, "disk_gib": 16,
+            "iso": "unused.iso", "installed": true, "network": {
+                "mode": mode, "forwards": [{ "host": forwarded.port(), "guest": 22 }],
+                "joined": { "name": "lab", "address": "10.0.2.42" },
+            },
+        });
+        std::fs::write(lib.dir(id).join("vm.json"), vm.to_string())?;
+        let session = NetworkSession::new(&lib, &lib.get(id)?)?;
+        let net = session.adapter(noop_wake())?.unwrap();
+        let nic = &net.state.nic;
+        let request = Event::Packet(discover(nic.mac));
+        nic.tx.send_blocking(request).unwrap();
+        let reply = receive(nic)?;
+        let offer = &reply[HEADER + 42..];
+        assert_eq!(offer[16..20], [10, 0, 2, 42]);
+        assert_eq!(offer[28..34], nic.mac);
+        let has = |option: &[u8]| offer[240..].windows(option.len()).any(|w| w == option);
+        assert!(has(b"\x0f\x08internal\xff"));
+        assert!(has(&[6, 4, 10, 0, 2, 1]));
+        assert_eq!(has(&[3, 4, 10, 0, 2, 1]), router);
+
+        let _client = TcpStream::connect_timeout(&forwarded, Duration::from_secs(2))?;
+        let packet = receive(nic)?;
+        assert_eq!(packet[HEADER + 14 + 16..][..4], [10, 0, 2, 42]);
+    }
+    Ok(())
+}
+
 #[test]
 fn nat_dhcp_offer_and_ipv6_filter() -> Result<()> {
-    let session = NetworkSession::bind(Uuid::new_v4(), &Network::default())?;
+    let session = NetworkSession::bind(Uuid::new_v4(), &Network::default(), None)?;
     let net = session.adapter(noop_wake())?.unwrap();
     let mut frame = discover(net.state.nic.mac);
     net.state
@@ -406,8 +445,8 @@ fn new_nat_answers_after_a_restore() -> Result<()> {
 fn arp_round_trip(suspend: bool) -> Result<()> {
     let ram = Ram::new(8 << 20)?;
     let sink = TestSink::new();
-    let session = NetworkSession::bind(Uuid::new_v4(), &Network::default())?;
-    let mac = session.mac.unwrap();
+    let session = NetworkSession::bind(Uuid::new_v4(), &Network::default(), None)?;
+    let mac = session.own.unwrap().0;
     let mut dev = session.adapter(noop_wake())?.unwrap();
 
     assert_eq!(dev.pci(&ram, 0, 4, None, &sink), 0x1041_1af4);

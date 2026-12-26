@@ -3,6 +3,7 @@
 #![windows_subsystem = "windows"]
 mod console;
 mod session;
+mod signin;
 use anyhow::{Context, Result, bail, ensure};
 use bluevm_core::{
     AudioMode, ClipboardMode, Desktop, DisplayMode, ERROR, Edit, Firmware, Lease, Library,
@@ -137,14 +138,17 @@ struct Shared {
     ready: AtomicBool,
     /// Set from the request until the VM has stopped or has to continue.
     suspending: AtomicBool,
+    /// Whether that is because Windows ends the session.
+    signing_out: AtomicBool,
     done: AtomicBool,
     restart: AtomicBool,
     tx: mpsc::Sender<Input>,
 }
 impl Shared {
     /// Also valid before the guest runs, which then suspends as it starts.
-    fn suspend(&self) -> Result<()> {
+    fn suspend(&self, signing_out: bool) -> Result<()> {
         if !self.suspending.swap(true, Ordering::SeqCst) {
+            self.signing_out.store(signing_out, Ordering::SeqCst);
             self.ready.store(false, Ordering::SeqCst);
             self.tx.send(Input::Suspend)?;
         }
@@ -270,7 +274,7 @@ impl Shared {
                     .store(matches!(action, Action::Restart), Ordering::Release);
                 self.tx.send(Input::Shutdown)?;
             }
-            Action::Suspend => self.suspend()?,
+            Action::Suspend => self.suspend(false)?,
             Action::Reclaim => {
                 let mut state = self.display.reclaim.lock().unwrap();
                 // A second request waits for the same result.
@@ -312,6 +316,9 @@ struct Live {
 
 fn run() -> Result<()> {
     let arg = std::env::args().nth(1).context("missing VM id")?;
+    if arg == signin::STARTER {
+        return signin::start(std::env::args_os().skip(2));
+    }
     if arg == "--doctor" {
         bluevm_vmm::smoke_test()?;
         if let Err(error) = bluevm_vmm::hyper_v_features() {
@@ -320,11 +327,29 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let id: Uuid = arg.parse()?;
-    let from_disc = std::env::args()
-        .nth(2)
-        .is_some_and(|a| a == control::FROM_DISC);
+    let option = std::env::args().nth(2);
+    let from_disc = option.as_deref() == Some(control::FROM_DISC);
+    let background = option.as_deref() == Some(signin::BACKGROUND);
     let lib = Library::open()?;
-    let lease = lib.acquire(id)?;
+    let turn = match background {
+        true => {
+            // The session can end again before it is this VM's turn.
+            let _ = signin::remember(id);
+            Some(lib.wait_for_turn()?)
+        }
+        false => None,
+    };
+    signin::forget(id);
+    let lease = match lib.acquire(id) {
+        // The user was faster, or has changed the setting meanwhile.
+        Ok(lease)
+            if background && (lease.vm.suspended.is_none() || !lease.vm.resume_after_sign_in) =>
+        {
+            return Ok(());
+        }
+        Err(_) if background => return Ok(()),
+        lease => lease?,
+    };
     let dir = lease.dir.clone();
     let _ = fs::remove_file(dir.join(ERROR));
     bluevm_core::log_to(Mutex::new(File::create(dir.join("runner.log"))?));
@@ -354,6 +379,7 @@ fn run() -> Result<()> {
         show: false.into(),
         ready: false.into(),
         suspending: false.into(),
+        signing_out: false.into(),
         done: false.into(),
         restart: false.into(),
         tx,
@@ -398,6 +424,7 @@ fn run() -> Result<()> {
         Ok(())
     });
     let worker = state.clone();
+    let library = lib.clone();
     let thread = std::thread::spawn(move || -> Result<()> {
         struct Completion(Arc<Shared>);
         impl Drop for Completion {
@@ -407,7 +434,7 @@ fn run() -> Result<()> {
         }
         let _completion = Completion(worker.clone());
         let result = (|| {
-            let network = bluevm_vmm::NetworkSession::new(&lease.vm)?;
+            let network = bluevm_vmm::NetworkSession::new(&library, &lease.vm)?;
             let audio = bluevm_vmm::AudioSession::new(&lease.vm, worker.muted.clone());
             let shares = bluevm_vmm::ShareSession::new(&lease.vm)?;
             let clipboard =
@@ -450,7 +477,14 @@ fn run() -> Result<()> {
                 )?;
                 worker.ready.store(false, Ordering::Release);
                 let restart = worker.restart.swap(false, Ordering::AcqRel);
-                if exit == Exit::Suspended || (exit == Exit::Off && !restart) {
+                if exit == Exit::Suspended {
+                    let resume = live.lease.lock().unwrap().vm.resume_after_sign_in;
+                    if resume && worker.signing_out.load(Ordering::SeqCst) {
+                        signin::remember(id)?;
+                    }
+                    break;
+                }
+                if exit == Exit::Off && !restart {
                     break;
                 }
                 *worker.frame.lock().unwrap() = None;
@@ -488,6 +522,12 @@ fn run() -> Result<()> {
     });
     while !state.ready.load(Ordering::Acquire) && !thread.is_finished() {
         std::thread::sleep(Duration::from_millis(50));
+    }
+    // The next VM can load its memory now.
+    drop(turn);
+    // Nobody has asked for the console after a sign-in.
+    while background && !state.show.load(Ordering::Acquire) && !thread.is_finished() {
+        std::thread::sleep(Duration::from_millis(100));
     }
     let console_result = if thread.is_finished() {
         Ok(())
@@ -556,6 +596,7 @@ mod tests {
                 show: false.into(),
                 ready: true.into(),
                 suspending: false.into(),
+                signing_out: false.into(),
                 done: false.into(),
                 restart: false.into(),
                 tx,
@@ -629,8 +670,10 @@ mod tests {
             let error = shared.handle(action).unwrap_err().to_string();
             assert!(error.contains("being suspended"), "{error}");
         }
-        shared.suspend().unwrap();
+        shared.suspend(true).unwrap();
         assert!(rx.try_recv().is_err());
+        // The user wanted this one, so the VM stays suspended after sign-in.
+        assert!(!shared.signing_out.load(Ordering::SeqCst));
         // The guest starts, but it is about to stop.
         shared.started(Started::New);
         assert!(shared.handle(Action::Status).is_err());
@@ -662,7 +705,7 @@ mod tests {
         assert_eq!(shared.saving().unwrap(), "Saving snapshot…  43%");
         assert!(shared.handle(Action::Status).is_ok());
         // Windows signs out. The snapshot is still completed and reported.
-        shared.suspend().unwrap();
+        shared.suspend(true).unwrap();
         assert!(shared.handle(Action::Status).is_err());
         assert_eq!(status().unwrap(), [44]);
         *shared.display.snapshot.lock().unwrap() = LiveSnapshot::Done;

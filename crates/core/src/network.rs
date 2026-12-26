@@ -1,3 +1,4 @@
+use crate::Joined;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fmt, num::NonZeroU16, str::FromStr};
@@ -7,13 +8,20 @@ use std::{collections::HashSet, fmt, num::NonZeroU16, str::FromStr};
 pub enum NetworkMode {
     #[default]
     Nat,
+    /// Only the other VMs of its network, and forwards from Windows.
+    Private,
     Off,
+}
+
+impl NetworkMode {
+    pub const ALL: [Self; 3] = [Self::Nat, Self::Private, Self::Off];
 }
 
 impl fmt::Display for NetworkMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Nat => "NAT",
+            Self::Private => "Private",
             Self::Off => "Off",
         })
     }
@@ -24,11 +32,15 @@ impl FromStr for NetworkMode {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "nat" => Ok(Self::Nat),
+            "private" => Ok(Self::Private),
             "off" => Ok(Self::Off),
-            _ => Err("expected nat or off"),
+            _ => Err("expected nat, private or off"),
         }
     }
 }
+
+pub const PRIVATE_NEEDS_NETWORK: &str =
+    "A private VM only reaches the VMs in its network. Enter the name of a network.";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -101,6 +113,9 @@ impl fmt::Display for Forward {
 pub struct Network {
     pub mode: NetworkMode,
     pub forwards: Vec<Forward>,
+    /// The network that the VM shares with others. It stays while the adapter
+    /// is off, like the forwards.
+    pub joined: Option<Joined>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -118,6 +133,8 @@ struct Saved {
     forwards: Vec<Ports>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     udp_forwards: Vec<Ports>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    joined: Option<Joined>,
 }
 
 impl From<Saved> for Network {
@@ -134,6 +151,7 @@ impl From<Saved> for Network {
             forwards: rules(Protocol::Tcp, saved.forwards)
                 .chain(rules(Protocol::Udp, saved.udp_forwards))
                 .collect(),
+            joined: saved.joined,
         }
     }
 }
@@ -153,6 +171,7 @@ impl From<Network> for Saved {
             mode: network.mode,
             forwards: ports(Protocol::Tcp),
             udp_forwards: ports(Protocol::Udp),
+            joined: network.joined,
         }
     }
 }
@@ -162,11 +181,21 @@ impl Network {
     pub fn offline() -> Self {
         Self {
             mode: NetworkMode::Off,
-            forwards: Vec::new(),
+            ..Self::default()
         }
     }
 
+    /// The network that the guest can reach now.
+    pub fn active(&self) -> Option<&Joined> {
+        let on = self.mode != NetworkMode::Off;
+        self.joined.as_ref().filter(|_| on)
+    }
+
     pub fn validate(&self) -> Result<()> {
+        match &self.joined {
+            Some(joined) => joined.validate()?,
+            None => ensure!(self.mode != NetworkMode::Private, PRIVATE_NEEDS_NETWORK),
+        }
         let mut hosts = HashSet::new();
         let mut guests = HashSet::new();
         for rule in &self.forwards {

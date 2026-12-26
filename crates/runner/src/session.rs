@@ -94,7 +94,7 @@ impl Session {
             return;
         }
         tracing::info!("the Windows session ends, suspending the VM");
-        if let Err(error) = self.shared.suspend() {
+        if let Err(error) = self.shared.suspend(true) {
             tracing::warn!(%error, "the VM has already stopped");
         }
         let mut shown = u32::MAX;

@@ -1,4 +1,5 @@
 use super::*;
+use bluevm_core::{members, networks};
 use iced::{
     Alignment::Center,
     Color, Element, Fill, Font, Theme, border, font,
@@ -709,10 +710,37 @@ impl App {
             "Adapter",
             match vm.network.mode {
                 NetworkMode::Nat => "IPv4 NAT",
+                NetworkMode::Private => "Private, without other connections",
                 NetworkMode::Off => "Off",
             }
         )]
         .spacing(10);
+        if let Some(joined) = &vm.network.joined {
+            net = net.push(value("VM network", joined.name.as_str()));
+        }
+        if let Some(joined) = vm.network.active() {
+            let members = members(self.items.iter().map(|item| &item.vm), &joined.name);
+            let (own, others): (Vec<_>, Vec<_>) = members.into_iter().partition(|m| m.id == vm.id);
+            for own in own {
+                let copy = action("Copy name", Msg::Copy(own.hostname())).style(button::text);
+                let address = format!("{}    ·    {}", own.address, own.hostname());
+                net = net.push(row![value("In this network", address), copy].align_y(Center));
+            }
+            for (i, other) in others.iter().enumerate() {
+                net = net.push(value(
+                    if i == 0 { "Reaches" } else { "" },
+                    format!(
+                        "{}    ·    {}    ·    {}",
+                        other.address,
+                        other.hostname(),
+                        other.name
+                    ),
+                ));
+            }
+            if others.is_empty() {
+                net = net.push(hint("No other VM is in this network yet."));
+            }
+        }
         for (i, rule) in vm.network.forwards.iter().enumerate() {
             net = net.push(value(
                 if i == 0 { "Port forwards" } else { "" },
@@ -1338,6 +1366,16 @@ impl App {
         } else if !creating && !running {
             general = general.push(value("Firmware", firmware_label(f.firmware, f.security)));
         }
+        if !creating && !cloning {
+            general = general.push(
+                checkbox(f.resume_after_sign_in)
+                    .label("Resume after sign-in")
+                    .on_toggle(Msg::ResumeAfterSignIn),
+            );
+            general = general.push(hint(
+                "Only if BlueVM suspended the VM because you signed out or Windows restarted. The console stays closed.",
+            ));
+        }
         let mut fields = row![
             column![
                 label("Virtual CPUs"),
@@ -1490,15 +1528,13 @@ impl App {
         .align_y(Center)
         .spacing(12);
         let add_forward = || action("Add port forward", Msg::AddForward).style(outline);
+        let known = networks(self.items.iter().map(|item| &item.vm));
+        let known: Vec<_> = known.into_iter().filter(|n| *n != f.joined).collect();
         let adapter = column![
             row![
                 label("Adapter"),
-                pick_list(
-                    [NetworkMode::Nat, NetworkMode::Off],
-                    Some(f.mode),
-                    Msg::Network
-                )
-                .width(100)
+                pick_list(NetworkMode::ALL, Some(f.mode), Msg::Network)
+                .width(110)
                 .text_size(15)
                 .padding(8),
                 space().width(Fill),
@@ -1509,14 +1545,34 @@ impl App {
             hint(match f.mode {
                 NetworkMode::Nat =>
                     "Shares the host’s IPv4 connection, including reachable LAN services.",
+                NetworkMode::Private =>
+                    "Reaches only the other VMs of its network. No internet and no LAN. Forwards from this PC work.",
                 NetworkMode::Off =>
-                    "No network adapter. Saved forwards stay disabled until you select NAT.",
-            })
+                    "No network adapter. Saved forwards stay disabled until you select another one.",
+            }),
+            row![
+                label("VM network"),
+                text_input("None", &f.joined)
+                    .on_input(Msg::Joined)
+                    .width(220)
+                    .size(15)
+                    .padding(8),
+                (!known.is_empty()).then(|| {
+                    pick_list(known, None::<String>, Msg::Joined)
+                        .placeholder("Existing networks")
+                        .width(190)
+                        .text_size(15)
+                        .padding(8)
+                })
+            ]
+            .spacing(12)
+            .align_y(Center),
+            hint("VMs with the same network name reach each other by name and address. Any new name works.")
         ]
         .spacing(10);
         let mut net = if running {
             let about = match f.mode {
-                NetworkMode::Nat => {
+                NetworkMode::Nat | NetworkMode::Private => {
                     "Programs on this PC reach the guest at 127.0.0.1. Open TCP connections continue without their forward."
                 }
                 NetworkMode::Off => "This VM has no network adapter, so forwards have no effect.",

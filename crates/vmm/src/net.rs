@@ -7,6 +7,7 @@ use crate::{
     machine::Ram,
     pci::extract,
     state::saved,
+    switch::{self, Next, Output, Switch},
     udp::{Ends, Relay},
     virtio::{
         DRIVER_OK, DeviceSpec, FAILED, FEATURES_OK, NEEDS_RESET, NO_VECTOR, PciCore, PciStep, Ring,
@@ -15,7 +16,10 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use async_channel::{Receiver, Sender, bounded};
-use bluevm_core::{Forward, Network, NetworkMode, Protocol, Uuid, Vm};
+use bluevm_core::{
+    ALONE, Forward, GATEWAY, Library, Network, NetworkMode, Protocol, SUBNET, Uuid, Vm,
+    links::Links, mac,
+};
 use consomme::{ChecksumState, Client, Consomme, ConsommeParams, IpVersion, MIN_MTU};
 use pal_async::{DefaultDriver, DefaultPool, driver::Driver};
 use serde::{Deserialize, Serialize};
@@ -57,7 +61,11 @@ pub(crate) type Port = (Forward, Socket);
 /// Holds the original bound sockets across guest reboots. Each boot gets a
 /// fresh stack and duplicate socket handles, so old TCP flows cannot leak in.
 pub struct NetworkSession {
-    mac: Option<[u8; 6]>,
+    /// The addresses of the guest, if it has an adapter.
+    own: Option<([u8; 6], Ipv4Addr)>,
+    /// Lets the NAT pass on answers to forwards only.
+    private: bool,
+    links: Option<Arc<Links>>,
     live: Mutex<Live>,
 }
 
@@ -103,21 +111,25 @@ fn duplicate((rule, socket): &Port) -> Result<Port> {
 }
 
 impl NetworkSession {
-    pub fn new(vm: &Vm) -> Result<Self> {
-        Self::bind(vm.id, &vm.network)
+    pub fn new(lib: &Library, vm: &Vm) -> Result<Self> {
+        Self::bind(vm.id, &vm.network, Links::open(lib, vm)?)
     }
 
-    fn bind(id: Uuid, network: &Network) -> Result<Self> {
+    fn bind(id: Uuid, network: &Network, links: Option<Links>) -> Result<Self> {
         network.validate()?;
-        let (mac, ports) = if network.mode == NetworkMode::Off {
+        let (own, ports) = if network.mode == NetworkMode::Off {
             (None, Vec::new())
         } else {
-            let mut mac = [0x02; 6];
-            mac[1..].copy_from_slice(&id.as_bytes()[..5]);
-            (Some(mac), bind(&network.forwards, &[])?)
+            let address = match network.active() {
+                Some(joined) => joined.address.context("the VM has no address")?,
+                None => ALONE,
+            };
+            (Some((mac(id), address)), bind(&network.forwards, &[])?)
         };
         Ok(Self {
-            mac,
+            own,
+            private: network.mode == NetworkMode::Private,
+            links: links.map(Arc::new),
             live: Mutex::new(Live {
                 ports,
                 worker: None,
@@ -127,7 +139,7 @@ impl NetworkSession {
 
     /// Bind the host ports for new forwards. Nothing changes before `commit`.
     pub(crate) fn prepare(&self, forwards: &[Forward]) -> Result<Vec<Port>> {
-        match self.mac {
+        match self.own {
             Some(_) => bind(forwards, &lock(&self.live).ports),
             None => Ok(Vec::new()),
         }
@@ -163,25 +175,31 @@ impl NetworkSession {
     }
 
     pub(crate) fn adapter(&self, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Option<Net>> {
-        let Some(mac) = self.mac else { return Ok(None) };
+        let Some(own @ (mac, address)) = self.own else {
+            return Ok(None);
+        };
         let mut params = ConsommeParams::new().context("initialize IPv4 NAT")?;
         params.set_cidr("10.0.2.0/24")?;
         params.client_mac.0 = mac;
+        params.client_ip = address;
         params.advertise_routable_ipv6 = false;
         params.allow_host_local_access = false;
         let ends = Ends {
             gateway: (params.gateway_mac.0, params.gateway_ip),
-            guest: (mac, params.client_ip),
+            guest: own,
         };
 
         let mut pool = DefaultPool::new();
         let (tx, events) = bounded(256);
         let (frames, rx) = bounded(256);
+        let guest = Output { frames, wake };
+        let links = self.links.clone();
         let mut nat = Nat {
+            switch: links.map(|links| Switch::new(links, own, self.private, guest.clone())),
             client: Host {
                 driver: pool.driver(),
-                frames,
-                wake,
+                guest,
+                private: self.links.as_ref().map(|_| self.private),
             },
             stack: Consomme::new(params),
             udp: Relay::new(ends),
@@ -196,7 +214,7 @@ impl NetworkSession {
                 pool.run_until(nat.serve(events));
             })?;
         live.worker = Some(tx.clone());
-        tracing::info!(?mac, "IPv4 NAT ready");
+        tracing::info!(?mac, %address, private = self.private, "IPv4 NAT ready");
         Ok(Some(Net::new(Nic {
             mac,
             tx,
@@ -208,8 +226,9 @@ impl NetworkSession {
 
 struct Host {
     driver: DefaultDriver,
-    frames: Sender<Vec<u8>>,
-    wake: Arc<dyn Fn() + Send + Sync>,
+    guest: Output,
+    /// Whether a VM that is in a network is private.
+    private: Option<bool>,
 }
 
 enum Event {
@@ -231,8 +250,14 @@ fn supported(frame: &[u8]) -> bool {
     }
 }
 
-const SUBNET: [u8; 3] = [10, 0, 2];
-const GATEWAY: u8 = 1;
+/// A frame with the header that the guest expects.
+pub fn packet(frame: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(HEADER + frame.len());
+    packet.resize(HEADER, 0);
+    packet[10..12].copy_from_slice(&1u16.to_le_bytes()); // num_buffers = 1
+    packet.extend_from_slice(frame);
+    packet
+}
 
 /// Whether the NAT may see a frame from the guest.
 ///
@@ -249,7 +274,7 @@ fn permitted(frame: &[u8]) -> bool {
     let Some(ip) = frame.get(14..).filter(|ip| ip.len() >= 20) else {
         return false;
     };
-    if ip[16..19] != SUBNET || ip[19] == GATEWAY {
+    if ip[16..19] != SUBNET || ip[16..20] == GATEWAY.octets() {
         return true;
     }
     let header = usize::from(ip[0] & 15) * 4;
@@ -265,21 +290,22 @@ impl Client for Host {
     }
     fn recv(&mut self, frame: &[u8], _: &ChecksumState) {
         if frame.len() <= MIN_MTU && supported(frame) {
-            let mut packet = Vec::with_capacity(HEADER + frame.len());
-            packet.resize(HEADER, 0);
-            packet[10..12].copy_from_slice(&1u16.to_le_bytes()); // num_buffers = 1
-            packet.extend_from_slice(frame);
-            if self.frames.try_send(packet).is_ok() {
-                (self.wake)();
-            }
+            let lease = self.private.and_then(|p| switch::lease(frame, p));
+            self.guest.send(lease.as_deref().unwrap_or(frame));
         }
     }
     fn rx_mtu(&mut self) -> usize {
-        if self.frames.is_full() { 0 } else { MIN_MTU }
+        if self.guest.frames.is_full() {
+            0
+        } else {
+            MIN_MTU
+        }
     }
 }
 
 struct Nat {
+    /// Has the other VMs, if this one is in a network.
+    switch: Option<Switch>,
     client: Host,
     stack: Consomme,
     udp: Relay,
@@ -327,6 +353,10 @@ impl Nat {
             match event {
                 Ok(Event::Packet(frame)) => {
                     if self.udp.send(&frame) {
+                        continue;
+                    }
+                    let next = self.switch.as_ref().map(|switch| switch.send(&frame));
+                    if next == Some(Next::Done) {
                         continue;
                     }
                     if !permitted(&frame) {

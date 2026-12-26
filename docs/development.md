@@ -15,7 +15,7 @@ cargo test --workspace --locked
 
 The GUI and CLI start the `bluevm-runner.exe` beside them. After changing VM code, run `cargo build --workspace --locked` and start the VM again. Running `cargo run -p bluevm-gui` alone can leave an older runner in place. The debug profile optimizes the virtual machine monitor while keeping debug assertions enabled.
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.24.1-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.25.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
 ## UEFI firmware
 
@@ -84,6 +84,20 @@ The permanent memory of the TPM is in `tpm-<uuid>.bin`, in two encrypted copies.
 An empty AHCI drive made Debian start 0.9 seconds later: Linux waits for the link, and its `libata` runs an error recovery after each command that fails, as they do without a disc. With `virtio-scsi`, there is no difference to v0.23. Windows, which keeps the AHCI drive, also starts as fast as before, with and without a disc. Its start times differ by 3 seconds from one start to the next, so compare several.
 
 If the guest has locked the tray, BlueVM asks it to eject and waits a few seconds. A saved state (format 7) contains the tray and identifies the disc by its path, size and time. After a resume with another disc, the guest gets the same message as after a change.
+
+## Networks between VMs
+
+Each VM has its own runner process with its own NAT, so frames between VMs have to pass from one runner to the other. Three modules share the work:
+
+- `crates/core/src/members.rs` assigns addresses and names. It reads the members of a network from the library each time, so there is no list that can become outdated. Addresses are given out under `inventory.lock`, and those in snapshots count as taken.
+- `crates/core/src/links.rs` connects the runners through named pipes that only the user can open. A connection carries frames in one direction, each behind its length in two bytes. Whoever accepts a connection opens one back, so the order in which VMs start does not matter. Queues are limited and drop frames when full, so a paused VM never holds up others.
+- `crates/vmm/src/switch.rs` stands between the guest and the NAT. ARP never crosses a link: the switch answers for the members that run, because the NAT would claim every address. It drops frames with a foreign MAC or IP address when it sends them and again when it receives them. For private VMs it lets only DHCP, `.internal` names and answers to port forwards through to the NAT.
+
+To measure the links without guests, run `cargo test --release --locked -p bluevm-core links:: -- --ignored --nocapture`.
+
+## Resume after sign-in
+
+`crates/runner/src/signin.rs` writes the command under `RunOnce` once the memory is saved, and each start of the VM removes it. The command starts a second runner and exits, because Windows can wait for it before it shows the desktop. To test this without signing out, end the runner through the Restart Manager (`RmShutdown`), which sends the same messages, and then run the stored command by hand. The unit tests use a registry key of their own.
 
 ## Windows guests
 
@@ -288,6 +302,10 @@ For the DVD drive, insert, replace and eject discs in running guests of each dis
 Run CPU-bound workers on all eight cores for 30 minutes while verifying disk writes and transferring checksummed data over SSH. Confirm that the workers execute concurrently and check for stalls, kernel errors or mismatched data. Run ten consecutive restarts, then verify graceful shutdown. Test force-off separately on a disposable VM.
 
 With NAT enabled, check DNS, load an HTTPS page, and follow the SSH example above. Restart and reconnect. Run a second VM with a different host port, then check that reusing a busy port fails cleanly. Verify that a v0.1 VM starts offline and that switching a VM to **Off** removes the adapter.
+
+For networks between VMs, put a guest of each distribution and Windows in one network, one of them **Private**. Check ping, SSH, the names with and without `.internal`, and checksummed copies in all directions. While they copy, restart, suspend, snapshot and restore one of them, and rename it. Force one off and confirm that the others report it as unreachable within seconds. In the private guest, add a default route by hand and confirm that the internet, the LAN, `10.0.2.1`, `10.0.2.254` and DNS stay out of reach. Give a guest a second address and confirm that its packets do not arrive. Run a second network at the same time and confirm that neither sees the other. Compare the NAT throughput, the boot time and the idle CPU time of a VM without a network with the version before.
+
+For the resume after sign-in, turn the setting on for two VMs, sign out and in again, and restart Windows. Confirm that both resume without a window and one after the other, that a VM that you suspended yourself stays suspended, and that `RunOnce` contains no entry of BlueVM afterwards. Rename a shared folder of a VM while you are signed out, and confirm that the manager shows the reason.
 
 With audio enabled on each guest, confirm `lspci -nn | grep 1059`, `lsmod | grep virtio_snd`, `aplay -l` and `wpctl status` select the VirtIO Sound sink automatically. Run `speaker-test -t sine -f 440 -c 2 -l 1` and play video to verify clean stereo playback and A/V sync. Toggle **Mute** / **Unmute** in the toolbar and with **Right Ctrl + M**, close and reopen the console while audio is playing, switch the Windows default playback device mid-stream, and confirm **BlueVM — `<VM name>`** appears in the Windows Volume Mixer. Verify a v0.5 VM starts with audio **Off** and enables cleanly via **Settings** or `bluevm set <vm> --audio on`.
 

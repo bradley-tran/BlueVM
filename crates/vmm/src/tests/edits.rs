@@ -26,7 +26,7 @@ fn an_edit_applies_completely_or_not_at_all() -> Result<()> {
     fs::write(dir.join("vm.json"), vm.to_string())?;
 
     let lease = lib.acquire(id)?;
-    let network = NetworkSession::new(&lease.vm)?;
+    let network = NetworkSession::new(&lib, &lease.vm)?;
     let shares = ShareSession::new(&lease.vm)?;
     let discs = DiscSession::new(false);
     let lease = Mutex::new(lease);
@@ -53,6 +53,7 @@ fn an_edit_applies_completely_or_not_at_all() -> Result<()> {
         Edit::Network {
             mode: NetworkMode::Off,
             forwards: Some(vec![rule(free_port)]),
+            joined: Default::default(),
         },
     ] {
         assert!(change(bad).is_err());

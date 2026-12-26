@@ -37,6 +37,7 @@ mod sound;
 mod state;
 mod storage;
 mod suspend;
+mod switch;
 mod tables;
 mod tablet;
 mod topology;
@@ -52,7 +53,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 pub use audio::AudioSession;
 use bluevm_core::{
     Desktop, Disk, DisplayMode, ERROR, Edit, Firmware, InstallerId, InventoryError, LOG, Lease,
-    Security, Vm, secret::Key, windows::Patch,
+    NETWORK_NEEDS_STOP, Security, Vm, secret::Key, windows::Patch,
 };
 pub use clipboard::ClipboardSession;
 use devices::Board;
@@ -721,8 +722,8 @@ pub fn edit(
     };
     let vm = lease.vm.edited(edit, &lease.dir)?;
     ensure!(
-        vm.network.mode == lease.vm.network.mode,
-        "shut down the VM before you switch its network between NAT and Off"
+        (vm.network.mode, &vm.network.joined) == (lease.vm.network.mode, &lease.vm.network.joined),
+        NETWORK_NEEDS_STOP
     );
     let ports = network.prepare(&vm.network.forwards)?;
     let folders = shares.prepare(&vm.shares)?;

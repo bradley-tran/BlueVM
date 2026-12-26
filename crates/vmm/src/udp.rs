@@ -19,12 +19,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ETHERNET: usize = 14;
-const IP: usize = 20;
+pub const ETHERNET: usize = 14;
+pub const IP: usize = 20;
 const UDP: usize = 8;
 /// More would need IP fragments, which the NAT does not support.
 const MAX_PAYLOAD: usize = 1500 - IP - UDP;
-const PROTOCOL: u8 = 17;
+pub const PROTOCOL: u8 = 17;
 /// The guest can answer a client for this long after its last packet. Without
 /// a limit it could write to any UDP port on Windows' loopback address.
 const ANSWER_TIME: Duration = Duration::from_secs(5 * 60);
@@ -60,19 +60,19 @@ pub fn checksum(parts: &[&[u8]]) -> u16 {
     !sum as u16
 }
 
-fn word(bytes: &[u8], at: usize) -> u16 {
+pub fn word(bytes: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([bytes[at], bytes[at + 1]])
 }
 
 /// A complete UDP packet in an Ethernet frame.
-struct Datagram<'a> {
-    source: (Ipv4Addr, u16),
-    target: (Ipv4Addr, u16),
-    payload: &'a [u8],
+pub struct Datagram<'a> {
+    pub source: (Ipv4Addr, u16),
+    pub target: (Ipv4Addr, u16),
+    pub payload: &'a [u8],
 }
 
 impl<'a> Datagram<'a> {
-    fn parse(frame: &'a [u8]) -> Option<Self> {
+    pub fn parse(frame: &'a [u8]) -> Option<Self> {
         let ip = frame.get(ETHERNET..)?;
         if ip.len() < IP || frame[12..14] != [8, 0] || ip[0] >> 4 != 4 || ip[9] != PROTOCOL {
             return None;
@@ -94,7 +94,7 @@ impl<'a> Datagram<'a> {
         })
     }
 
-    fn frame(&self, source: [u8; 6], target: [u8; 6]) -> Vec<u8> {
+    pub fn frame(&self, source: [u8; 6], target: [u8; 6]) -> Vec<u8> {
         let udp_len = (UDP + self.payload.len()) as u16;
         let mut ip = [0; IP];
         ip[0] = 0x45;
