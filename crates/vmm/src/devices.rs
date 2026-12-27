@@ -6,6 +6,7 @@ use crate::{
     fwcfg::FwCfg,
     ioapic::{self, InterruptSink, IoApic},
     machine::{Mappings, Ram},
+    memory::MemoryReclaim,
     pci::{Pci, SavedPci, restore},
     question::Line,
     state::saved,
@@ -341,6 +342,8 @@ pub struct Board {
     pm_status: u16,
     pm_enable: u16,
     pub exit: Option<Exit>,
+    /// News about `Input::ReclaimMemory`.
+    pub memory_report: Option<MemoryReclaim>,
 }
 saved! {
     struct Fields of Board {
@@ -402,6 +405,7 @@ impl Board {
             pm_status: 0,
             pm_enable: 0,
             exit: None,
+            memory_report: None,
         }
     }
 
@@ -518,14 +522,22 @@ impl Board {
             // A power change that the guest already started wins. Suspending
             // cannot wait, because Windows may be signing out.
             Input::Suspend => match self.exit {
-                None | Some(Exit::Snapshot) => self.exit = Some(Exit::Suspended),
+                None | Some(Exit::Snapshot | Exit::Trim) => self.exit = Some(Exit::Suspended),
                 Some(_) => (),
             },
-            Input::Snapshot => {
-                self.exit.get_or_insert(Exit::Snapshot);
-            }
+            Input::Snapshot => match self.exit {
+                None | Some(Exit::Trim) => self.exit = Some(Exit::Snapshot),
+                Some(_) => (),
+            },
             Input::Force => self.exit = Some(Exit::Off),
             Input::Reclaim => self.pci.serial.trim(),
+            Input::ReclaimMemory => match &mut self.pci.memory {
+                Some(memory) => memory.reclaim(),
+                None => {
+                    let reason = "This works after the guest has restarted once";
+                    self.memory_report = Some(MemoryReclaim::Failed(reason.into()));
+                }
+            },
             Input::Key(scan) => self.ps.send(false, &[scan]),
             Input::Mouse(x, y, buttons) => self.ps.motion(x, y, buttons),
             Input::Tablet {
@@ -551,6 +563,12 @@ impl Board {
             tracing::warn!("{error:#}");
         }
         self.pci.poll(ram, &*self.sink);
+        if let Some(memory) = &mut self.pci.memory {
+            if memory.step(ram, &*self.sink) {
+                self.exit.get_or_insert(Exit::Trim);
+            }
+            self.memory_report = memory.take_report().or(self.memory_report.take());
+        }
         self.pci.sync_intx(&mut self.ioapic, &*self.sink);
         if self.pit[0].expired(self.clock.now()) {
             self.ioapic.pulse(2, &*self.sink);

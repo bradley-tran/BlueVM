@@ -729,6 +729,69 @@ fn live_discard() -> Result<()> {
     })
 }
 
+/// Free 1 GiB, and then fill the file cache with 1.5 GiB.
+const MEMORY: &str = r#"
+cd /mnt/shared/work
+mkdir running || exit
+trap 'touch /mnt/shared/work/finished' EXIT
+exec > output 2>&1
+set -ex
+dmesg | grep 'Free page reporting enabled'
+python3 - <<'END'
+import os, time
+data = bytearray(1 << 30)
+data[::4096] = b"x" * (1 << 18)
+open("full", "w").close()
+while not os.path.exists("free"): time.sleep(0.1)
+END
+touch freed
+until [ -e fill ]; do sleep 0.1; done
+mkfs.ext4 -qF /dev/vda
+mkdir -p /media
+mount /dev/vda /media
+head -c 1536M /dev/urandom > /media/data
+sync
+sha256sum /media/data > sum
+free -m
+touch cached
+until [ -e check ]; do sleep 0.1; done
+free -m
+echo 3 > /proc/sys/vm/drop_caches
+sha256sum -c sum
+echo passed
+"#;
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_ISO"]
+fn live_memory() -> Result<()> {
+    supervised("tests::suspend::live_memory", [4], 180, |dir, cpus| {
+        let drive = |tx: &Sender<Input>, work: &Path, _: &AtomicU32| {
+            let used = || crate::memory_in_use() >> 20;
+            let mark = |name| std::fs::write(work.join(name), "").context("write a mark");
+            let reached = |name| wait(name, 90, || work.join(name).exists());
+            start_script(tx, work)?;
+            reached("full")?;
+            let full = used();
+            mark("free")?;
+            reached("freed")?;
+            // Linux takes its time on purpose.
+            let less = wait("the freed memory", 45, || used() + 900 < full);
+            eprintln!("{full} MiB on the host with 1024 in use, {} later", used());
+            less?;
+            mark("fill")?;
+            reached("cached")?;
+            let cached = used();
+            tx.send(Input::ReclaimMemory)?;
+            let less = wait("the file cache", 30, || used() + 500 < cached);
+            eprintln!("{cached} MiB with 1536 of files, {} after", used());
+            less?;
+            mark("check")?;
+            wait("the script", 60, || work.join("finished").exists())
+        };
+        live_script(dir, cpus, MEMORY, drive, unseen).map(drop)
+    })
+}
+
 /// Xfce follows the host's DPI, until the user chooses another one.
 const SCALING: &str = r#"
 cd /mnt/shared/work

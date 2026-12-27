@@ -7,6 +7,7 @@
 use crate::{
     devices::{Board, SavedBoard},
     machine::Machine,
+    pages::MIN_RUN,
     state::{self, Reader},
     topology::Platform,
     vcpu::{self, Host, Vcpu},
@@ -14,7 +15,7 @@ use crate::{
 use anyhow::{Context, Result};
 use bluevm_core::{Lease, Snapshot, secret::Key};
 use serde::{Deserialize, Serialize};
-use std::{fs, sync::Arc, time::Instant};
+use std::{fs, ops::Range, sync::Arc, time::Instant};
 
 #[derive(Serialize, Deserialize)]
 pub struct Saved {
@@ -54,6 +55,11 @@ impl Saved {
         self.board.pci.has_tray()
     }
 
+    /// Before v0.27 no guest had the device that returns memory to Windows.
+    pub fn has_memory(&self) -> bool {
+        self.board.pci.memory.is_some()
+    }
+
     /// Before v0.18 only VMs with shared folders had the device for them.
     pub fn has_shares(&self) -> bool {
         self.board.pci.fs.is_some()
@@ -86,7 +92,7 @@ impl Saver<'_> {
     /// Save the VM and close its disk. With an error inside, the VM can run on.
     /// With one outside, it is lost.
     pub fn suspend(mut self, progress: Progress) -> Result<Result<u64>> {
-        let bytes = match self.save(progress) {
+        let bytes = match self.save(false, progress) {
             Ok(bytes) => bytes,
             Err(error) => return Ok(Err(error)),
         };
@@ -113,7 +119,7 @@ impl Saver<'_> {
         let saved = self
             .lease
             .check_snapshot(&name)
-            .and_then(|()| self.save(progress));
+            .and_then(|()| self.save(true, progress));
         let bytes = match saved {
             Ok(bytes) => bytes,
             Err(error) => return Ok((Err(error), None)),
@@ -125,12 +131,13 @@ impl Saver<'_> {
     }
 
     /// Write and publish the state. The VM is frozen afterwards. If this fails
-    /// it has not lost any time and can run on.
-    fn save(&mut self, progress: Progress) -> Result<u64> {
+    /// it has not lost any time and can run on. `runs_on` says that it will
+    /// anyway.
+    fn save(&mut self, runs_on: bool, progress: Progress) -> Result<u64> {
         let partition = &self.machine.partition;
         partition.suspend_time().context("stop guest time")?;
         self.board.pause_time();
-        let result = self.write(progress);
+        let result = self.write(runs_on, progress);
         if result.is_err() {
             self.resume_time()?;
         }
@@ -143,7 +150,7 @@ impl Saver<'_> {
         partition.resume_time().context("let guest time continue")
     }
 
-    fn write(&mut self, progress: Progress) -> Result<u64> {
+    fn write(&mut self, runs_on: bool, progress: Progress) -> Result<u64> {
         let Self {
             machine,
             board,
@@ -174,8 +181,17 @@ impl Saver<'_> {
             None => Key::create().context("encrypt the memory")?,
         };
         let blobs = board.pci.blobs();
+        let pages = machine.ram.pages().clone();
+        // The guest would otherwise take its whole RAM on Windows from now on.
+        let zeros = |run: Range<usize>| {
+            let run = run.start..run.end.min(pages.ram());
+            if runs_on && run.start + MIN_RUN <= run.end {
+                let _ = pages.discard(run);
+            }
+        };
+        let memory = machine.image();
         let result =
-            state::write(&path, &key, machine.image(), &blobs, saved, progress).and_then(|bytes| {
+            state::write(&path, &key, memory, &blobs, saved, &zeros, progress).and_then(|bytes| {
                 // Find out now whether the configuration can still be written,
                 // while the disk is open.
                 lease.save()?;

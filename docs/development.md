@@ -15,11 +15,11 @@ cargo test --workspace --locked
 
 The GUI and CLI start the `bluevm-runner.exe` beside them. After changing VM code, run `cargo build --workspace --locked` and start the VM again. Running `cargo run -p bluevm-gui` alone can leave an older runner in place. The debug profile optimizes the virtual machine monitor while keeping debug assertions enabled.
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.26.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.27.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
 ## UEFI firmware
 
-`crates/vmm/firmware` contains OVMF from EDK II `edk2-stable202611` (commit `556dcfb466e9f05affeaff881d738807f8156d3c`), built with one [small change](../scripts/build-firmware.patch). OVMF refuses to run Secure Boot without system management mode, which WHP does not have, because an administrator of the guest can then change the keys. The patch removes this check, and the README states the limit. `code.fd` is the read-only firmware, and `vars.fd` the template for the variables of a new VM. To build it again, run the script on Ubuntu or in WSL with `git`, `make`, `g++`, `python3` and `uuid-dev`. It takes a few minutes, unpacks NASM and ACPICA into its work folder and changes nothing else:
+`crates/vmm/firmware` contains OVMF from EDK II `edk2-stable202611` (commit `556dcfb466e9f05affeaff881d738807f8156d3c`), built with one [small change](../scripts/build-firmware.patch). OVMF refuses to run Secure Boot without system management mode, which WHP does not have, because an administrator of the guest can then change the keys. The patch removes this check, and [Security](security.md#tpm-and-secure-boot) states the limit. `code.fd` is the read-only firmware, and `vars.fd` the template for the variables of a new VM. To build it again, run the script on Ubuntu or in WSL with `git`, `make`, `g++`, `python3` and `uuid-dev`. It takes a few minutes, unpacks NASM and ACPICA into its work folder and changes nothing else:
 
 ```bash
 bash scripts/build-firmware.sh
@@ -113,6 +113,20 @@ To measure the links without guests, run `cargo test --release --locked -p bluev
 - **`hda.rs`** has an input stream, a converter and a pin. Input streams come first in the registers of HD Audio, so with a microphone, the registers, the interrupt bit and the position of the output move by one place.
 - Without a microphone, both devices are the same as in v0.25. The saved state has format 8.
 
+## Memory
+
+`memory.rs` is a virtio balloon in PCI slot 10. `pages.rs` allocates the RAM of the guest and returns parts of it with `DiscardVirtualMemory`. The pages stay mapped and reserved, so nothing can fail when the guest uses them again.
+
+- **The RAM consists of allocations of 64 MiB** that lie side by side. A discard in a larger allocation takes longer, and a discard cannot span two of them.
+- **Linux reports free blocks** of at least 2 MiB and does not touch them before it has the answer, so the answer only follows after the discard. A thread does that work, because 64 MiB take up to 30 ms. Linux works through its free memory in parts and waits two seconds after each, so 2 GiB take about 12 seconds.
+- **Reclaim memory** lets the balloon grow until only the reserve is left, which makes the guest drop its cache, and shrinks it at once. The balloon is otherwise empty.
+- **In Windows guests**, the search for zeros runs beside the guest and only collects candidates. `Exit::Trim` then stops the vCPUs for at most 100 ms at a time, and BlueVM discards those pages that still contain only zeros. Without the pause, the guest could write to a page between the check and the discard, and lose that data.
+- **Reading a page that nobody has used makes Windows provide memory for it.** The search therefore asks Windows first which pages exist. A snapshot has to read everything, because Windows does not say whether a missing page was never used or is in the page file. It returns the zeros while it writes the rest, so the guest does not pause longer than before.
+- `crates/runner/src/memory.rs` watches how much RAM Windows has available. The file `memory.lock` in the library lets one VM act at a time.
+- The saved state has format 9. States from formats 2 to 8 have no such device, and the guest gets it when it restarts.
+
+To see each step, set `$env:RUST_LOG='info,bluevm_vmm::memory=debug'` before you start the VM.
+
 ## Resume after sign-in
 
 `crates/runner/src/signin.rs` writes the command under `RunOnce` once the memory is saved, and each start of the VM removes it. The command starts a second runner and exits, because Windows can wait for it before it shows the desktop. To test this without signing out, end the runner through the Restart Manager (`RmShutdown`), which sends the same messages, and then run the stored command by hand. The unit tests use a registry key of their own.
@@ -143,7 +157,7 @@ A VM with Windows differs from one with Linux and UEFI firmware in these ways. T
 
 ## Measuring RAW write performance
 
-Use a disposable Debian Xfce installation with 2 vCPUs, 4096 MiB RAM and a 32 GiB disk. Install `fio` and `python3`, and ensure `build-essential`, `cmake` and `ninja-build` are absent. Cache the packages with `sudo apt-get -y --download-only --no-install-recommends install build-essential cmake ninja-build`. Copy [the benchmark script](scripts/bench-raw.sh) into the guest, then shut it down.
+Use a disposable Debian Xfce installation with 2 vCPUs, 4096 MiB RAM and a 32 GiB disk. Install `fio` and `python3`, and ensure `build-essential`, `cmake` and `ninja-build` are absent. Cache the packages with `sudo apt-get -y --download-only --no-install-recommends install build-essential cmake ninja-build`. Copy [the benchmark script](../scripts/bench-raw.sh) into the guest, then shut it down.
 
 For each measurement, clone that stopped guest and run `sudo bash bench-raw.sh` inside the fresh clone. The script times the offline package installation through the final `sync`, then runs four direct-I/O jobs against a temporary 256 MiB file in `/var/tmp`. Use the same host drive, alternate release builds within five pairs, and compare medians. Each measurement installs packages on its clone.
 
@@ -249,6 +263,8 @@ The tests that end in `_suspend` cover suspend and resume. The boot tests suspen
 
 `live_discard` writes, deletes and trims files in a Debian live guest and checks that the disk file shrinks. It takes about a minute.
 
+`live_memory` uses and frees 1 GiB in a Debian live guest, then fills its file cache and reclaims the memory. It checks both times that the test process needs less RAM on Windows, and that the cached file is intact. It takes about a minute.
+
 `live_frames` shows numbered frames at 60 Hz in a Debian live guest and checks that they arrive complete, in order and evenly spaced, with at most 12 of 1,200 missing. It takes about a minute.
 
 `live_edit` starts a Debian live guest without port forwards and shared folders, then adds, changes and removes them while it runs. It checks each step in the guest and on Windows, with TCP connections and files open, and again after a suspend and resume. It also checks that the guest cannot use a forward to reach other programs on `127.0.0.1`. It takes about a minute.
@@ -333,7 +349,7 @@ For copied files, use each distribution and Windows. Copy an empty file, 200 fil
 
 With shared folders attached on each guest (one read-only and one read-write), confirm `lspci -nn | grep 105a` and `findmnt /mnt/shared` show `bluevm` mounted automatically. Verify the read-only folder refuses writes even as `root`, and that files created, edited, renamed, `mmap`-ed and deleted in the read-write folder appear immediately on Windows. Restart the VM and confirm `/mnt/shared` remounts cleanly. While an SSH session through a forward and a file copy run, add and remove other forwards and folders in both clients. Confirm that the session and the copy continue and that the changes survive a guest restart. Move a configured Windows folder while stopped and confirm `bluevm list` still succeeds while `bluevm start` reports the missing folder.
 
-With **Virtio GPU** enabled on each guest (Debian Xfce and Ubuntu GNOME Wayland), confirm `lspci -nn | grep 1050` and `lsmod | grep virtio_gpu`. Verify the guest desktop boots cleanly at the initial resolution, then resize the console window, maximize, and toggle fullscreen (**Right Ctrl + F**); confirm the guest desktop resizes dynamically without black bars and the toolbar updates to the live resolution. Toggle **Auto-resize** / **Fixed size** and verify resizing stops while fixed and resumes when re-enabled. Start Debian Xfce, Ubuntu and Fedora KDE with Windows at 100%, 125% and 200%, and confirm that their text matches Windows within the [limits of each desktop](../README.md#display-scaling). In Ubuntu and Fedora KDE, change the scaling in Windows and maximize the console, and confirm that the guest follows and that open windows survive. Move the pointer across window edges and check the hardware cursor shape and hotspot alignment. Confirm idle CPU drops once the desktop is still and frame delivery feels smooth up to 60 fps during animation. Verify a v0.8 VM keeps **Software framebuffer** until switched via **Settings** or `bluevm set <vm> --display gpu`.
+With **Virtio GPU** enabled on each guest (Debian Xfce and Ubuntu GNOME Wayland), confirm `lspci -nn | grep 1050` and `lsmod | grep virtio_gpu`. Verify the guest desktop boots cleanly at the initial resolution, then resize the console window, maximize, and toggle fullscreen (**Right Ctrl + F**); confirm the guest desktop resizes dynamically without black bars and the toolbar updates to the live resolution. Toggle **Auto-resize** / **Fixed size** and verify resizing stops while fixed and resumes when re-enabled. Start Debian Xfce, Ubuntu and Fedora KDE with Windows at 100%, 125% and 200%, and confirm that their text matches Windows within the [limits of each desktop](display-and-sound.md#display-scaling). In Ubuntu and Fedora KDE, change the scaling in Windows and maximize the console, and confirm that the guest follows and that open windows survive. Move the pointer across window edges and check the hardware cursor shape and hotspot alignment. Confirm idle CPU drops once the desktop is still and frame delivery feels smooth up to 60 fps during animation. Verify a v0.8 VM keeps **Software framebuffer** until switched via **Settings** or `bluevm set <vm> --display gpu`.
 
 With **Shared clipboard** enabled on Ubuntu 26.04.1 LTS (out of the box) and Debian 13.8.0 Xfce (after `sudo apt install spice-vdagent`), confirm `lspci -nn | grep 1043`, `/dev/virtio-ports/com.redhat.spice.0`, and `systemctl status spice-vdagentd`. Test bidirectional multiline Unicode text (`CRLF` ↔ `LF`) and images (Windows Snipping Tool ↔ guest apps, guest screenshot ↔ Windows Paint), and confirm selecting text in a Linux terminal (`PRIMARY`) does not overwrite the Windows clipboard. Toggle **Clipboard** / **Clipboard paused** (**Right Ctrl + B**), close and reopen the console, and test `host-to-guest`, `guest-to-host`, and `off` (confirming that only `/dev/virtio-ports/org.qemu.guest_agent.0` remains when `off`). Verify a v0.9 VM keeps clipboard **Off** until switched, two running VMs do not ping-pong clipboard updates, and clipboard reconnects cleanly after a guest restart.
 

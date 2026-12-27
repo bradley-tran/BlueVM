@@ -1,10 +1,23 @@
 # Revision history of BlueVM
 
+## 0.27.0 -- 2026-12-27
+
+- **VMs give unused RAM back to Windows while they run.** Until now, a VM kept all RAM that it had ever used until it stopped. In Linux guests this happens by itself, some seconds after a program has freed its memory. You do not have to install or turn on anything. See [Give memory back to Windows](docs/disk-and-memory.md#give-memory-back-to-windows).
+- **Reclaim memory** in the manager, or `bluevm reclaim <vm> --memory`, also gets back the RAM that the guest uses to cache files. `bluevm reclaim <vm>` still frees disk space.
+- **If Windows runs low on RAM, BlueVM does this by itself**, one VM after the other. A quarter of its RAM always stays available to the guest.
+- **Windows guests** give memory back at these two moments, and pause around ten times for 0.1 seconds. After its start, a Windows 11 guest with 6 GiB went from 6.1 to 3.0 GiB. The guest tools that BlueVM installs already contain the driver.
+- If a guest needs memory again that it has given back, it waits about 2 seconds per GiB for it.
+- See how much RAM a running VM uses on Windows in the manager, with `bluevm info` and as `memory_used_bytes` in `--json`.
+- **Fix a VM that took its whole RAM on Windows after a snapshot.** This affects v0.19 to v0.26 and each snapshot of a running VM. In our test, a VM with 4 GiB went from 2.3 to 4.1 GiB and stayed there. Now it takes no more than before.
+- **The README is much shorter.** Its details are now in separate guides under [docs](README.md#documentation).
+- v0.26 cannot resume memory that v0.27 has saved. It says so, and the VM can still start without it.
+- VMs that you suspended with v0.16 or newer resume in v0.27. They give memory back once the guest has restarted. Existing VMs need no changes.
+
 ## 0.26.0 -- 2026-12-27
 
-- **Copy files into the guest: drag them from Explorer onto the console**, or run `bluevm copy Debian .\report.pdf`. This works in Linux and Windows guests and needs only the agent that the clipboard already uses. The files arrive on the desktop or in **Downloads**, and nothing is overwritten. See [Copy files into the guest](README.md#copy-files-into-the-guest).
+- **Copy files into the guest: drag them from Explorer onto the console**, or run `bluevm copy Debian .\report.pdf`. This works in Linux and Windows guests and needs only the agent that the clipboard already uses. The files arrive on the desktop or in **Downloads**, and nothing is overwritten. See [Copy files into the guest](docs/clipboard-and-files.md#copy-files-into-the-guest).
 - It follows the setting **Clipboard sharing**. For folders and for files from the guest to Windows, use shared folders as before.
-- **Use your microphone in the guest**, for calls, dictation and recordings. It is off until you check **Microphone** in **Settings** or run `bluevm set <vm> --microphone on`. BlueVM only opens it while a program in the guest records, and the console has a button to mute it. See [Microphone](README.md#microphone).
+- **Use your microphone in the guest**, for calls, dictation and recordings. It is off until you check **Microphone** in **Settings** or run `bluevm set <vm> --microphone on`. BlueVM only opens it while a program in the guest records, and the console has a button to mute it. See [Microphone](docs/display-and-sound.md#microphone).
 - An imported VM starts with its microphone off. Clones keep the setting.
 - **Fix transfers out of the guest that stopped and never continued.** This affects v0.2 to v0.25, all guests, and uploads as well as downloads from the guest through a port forward. If the guest sent faster than BlueVM could pass on, packets were lost, and the connection could hang after that. In our tests, 9 of 20 transfers of 115 to 300 MB hung. Now none of 30 does.
 - **To get this fix, shut down or suspend each running VM, install v0.26 and start the VM again.**
@@ -13,10 +26,10 @@
 
 ## 0.25.0 -- 2026-12-26
 
-- **VMs can reach each other over a network.** Enter the same name under **VM network** in **Settings**, or use `bluevm network Web nat --join lab`. The guests find each other by name, for example `web.internal`, and each keeps a fixed address. See [Networks between VMs](README.md#networks-between-vms).
+- **VMs can reach each other over a network.** Enter the same name under **VM network** in **Settings**, or use `bluevm network Web nat --join lab`. The guests find each other by name, for example `web.internal`, and each keeps a fixed address. See [Networks between VMs](docs/networking.md#networks-between-vms).
 - **Private keeps a VM away from the internet, your LAN and Windows.** It only reaches the VMs of its network. Port forwards from Windows still work.
 - See the name and address of a VM and of the others in its network in **Settings** and with `bluevm info`.
-- **Resume VMs after you sign in to Windows**, if BlueVM suspended them because you signed out or restarted the PC. This is off until you choose **Resume after sign-in** in **Settings** or run `bluevm set <vm> --resume-after-sign-in on`. The VMs run without a window. See [Resume after sign-in](README.md#resume-after-sign-in).
+- **Resume VMs after you sign in to Windows**, if BlueVM suspended them because you signed out or restarted the PC. This is off until you choose **Resume after sign-in** in **Settings** or run `bluevm set <vm> --resume-after-sign-in on`. The VMs run without a window. See [Resume after sign-in](docs/suspend-and-snapshots.md#resume-after-sign-in).
 - Clones and imports stay in the network of the original and get a free address.
 - v0.24 shows a note instead of a VM that is in a network, or has a snapshot from when it was. It works with all other VMs.
 - VMs that you suspended with v0.16 or newer resume in v0.25. Existing VMs need no changes and are in no network.
@@ -29,11 +42,11 @@
 
 ## 0.24.0 -- 2026-12-26
 
-- **Back up a VM or move it to another PC in one file.** Choose **Export** and **Import** in the manager, or use `bluevm export` and `bluevm import`. The file contains the disk, all snapshots, the UEFI settings and the TPM, so Windows with BitLocker starts without its recovery key. See [Back up and move a VM](README.md#back-up-and-move-a-vm).
+- **Back up a VM or move it to another PC in one file.** Choose **Export** and **Import** in the manager, or use `bluevm export` and `bluevm import`. The file contains the disk, all snapshots, the UEFI settings and the TPM, so Windows with BitLocker starts without its recovery key. See [Back up and move a VM](docs/clone-and-back-up.md#back-up-and-move-a-vm).
 - **A password encrypts the exported file. Nobody can recover a lost one.** Without a TPM in the VM, you can also export without a password.
 - Exports contain no saved memory, shared folders or discs. Snapshots with memory become snapshots of the disk only.
 - Check a file without importing it, with **Check file** or `bluevm import --check`.
-- **Installed VMs have a DVD drive.** Insert and eject an ISO while the VM runs, in **Settings** or with `bluevm disc`. VMs that you suspended with an older version get the drive when the guest restarts. See [DVD drive](README.md#dvd-drive).
+- **Installed VMs have a DVD drive.** Insert and eject an ISO while the VM runs, in **Settings** or with `bluevm disc`. VMs that you suspended with an older version get the drive when the guest restarts. See [DVD drive](docs/disk-and-memory.md#dvd-drive).
 - **Start a VM from the disc once**, for example with a rescue system, with **Start from disc** or `bluevm start --from-disc`.
 - **Do not copy the folder of a VM as a backup anymore.** Its TPM and saved memory only open under your Windows account on the same PC.
 - **Fix a Windows VM that rarely stopped a few seconds after its start** with `MMIO decode failed` and `unsupported 0x0f MMIO opcode 0x11`. Windows drew its start screen while it had switched the memory of the display off for a moment.
@@ -43,9 +56,9 @@
 
 ## 0.23.0 -- 2026-12-26
 
-- **VMs with UEFI firmware can have a TPM 2.0 and Secure Boot.** Both are on for new Windows VMs, so Windows 11 installs without skipping Setup's check. For Linux, turn them on in **New VM** or with `--tpm on` and `--secure-boot on`. See [TPM and Secure Boot](README.md#tpm-and-secure-boot).
+- **VMs with UEFI firmware can have a TPM 2.0 and Secure Boot.** Both are on for new Windows VMs, so Windows 11 installs without skipping Setup's check. For Linux, turn them on in **New VM** or with `--tpm on` and `--secure-boot on`. See [TPM and Secure Boot](docs/security.md#tpm-and-secure-boot).
 - Turn both on or off later for a stopped VM, in **Settings** or with `bluevm set`. This includes VMs from v0.21 and v0.22. **Turning the TPM off deletes the keys in it**, so the CLI asks first.
-- **Use disk encryption in the guest:** BitLocker in Windows, and the encryption that the installers of Ubuntu, Fedora, Debian and Pop!_OS offer. **Windows can turn it on by itself**, so keep the recovery key outside the VM. See [Disk encryption](README.md#disk-encryption).
+- **Use disk encryption in the guest:** BitLocker in Windows, and the encryption that the installers of Ubuntu, Fedora, Debian and Pop!_OS offer. **Windows can turn it on by itself**, so keep the recovery key outside the VM. See [Disk encryption](docs/security.md#disk-encryption).
 - Show the question for the disk password in the console if the guest cannot do so yet. Ubuntu 26.04, Pop!_OS and Debian from the network installer only load their driver for **Virtio GPU** from the encrypted disk, so the window stayed black.
 - **Encrypt saved memory.** This applies to suspended VMs and to snapshots with memory, for all VMs and without a setting. Only your Windows account on the same PC can open it. Memory from older versions stays readable and unencrypted until you delete it, and `bluevm snapshot list` and the manager show it.
 - **One VM that BlueVM cannot read no longer hides all others.** The manager and `bluevm list` show it with its name and the reason, for example a newer version of BlueVM or a damaged `vm.json`. With `--json`, its `state` is `Unreadable`.
@@ -57,7 +70,7 @@
 
 ## 0.22.0 -- 2026-12-25
 
-- **Install and run Windows 11.** Choose its ISO in **New VM**, together with the ISO that has the drivers for BlueVM's devices. BlueVM recognizes Windows, suggests suitable settings, and installs the drivers and guest tools during the installation. See [Windows 11 guests](README.md#windows-11-guests).
+- **Install and run Windows 11.** Choose its ISO in **New VM**, together with the ISO that has the drivers for BlueVM's devices. BlueVM recognizes Windows, suggests suitable settings, and installs the drivers and guest tools during the installation. See [Windows 11 guests](docs/windows-guests.md).
 - Windows guests have the same functions as Linux guests: port forwards, resizing, the seamless pointer, clipboard, sound, suspend, snapshots, clones and **Reclaim space**. Shared folders need WinFsp in the guest.
 - **There is no TPM and no Secure Boot. BlueVM skips Setup's check for them, and Microsoft does not support such installations.** You need your own Windows license. Leave BitLocker off, because saved memory would contain the key.
 - Pass the drivers to `bluevm create` with `--drivers <iso>`. For a Windows ISO, `--firmware`, `--cpus`, `--memory` and `--disk` have their own defaults. `bluevm images` lists the drivers, and `bluevm doctor` says whether the PC can run Windows guests.
@@ -70,7 +83,7 @@
 
 ## 0.21.0 -- 2026-12-25
 
-- **Start VMs with UEFI firmware.** Choose **UEFI** under **Firmware** in **New VM**, or pass `--firmware uefi` to `bluevm create`. The guest then shows its own boot menu, for example to go back to an older kernel. The console passes keys to it without a click. See [UEFI firmware](README.md#uefi-firmware).
+- **Start VMs with UEFI firmware.** Choose **UEFI** under **Firmware** in **New VM**, or pass `--firmware uefi` to `bluevm create`. The guest then shows its own boot menu, for example to go back to an older kernel. The console passes keys to it without a click. See [UEFI firmware](docs/linux-guests.md#uefi-firmware).
 - Start Linux systems that BlueVM cannot start directly, such as those with systemd-boot or a unified kernel image. For an ISO without a suitable menu entry, **New VM** suggests UEFI and says why.
 - Snapshots, restores and clones include the firmware's settings, such as the boot order. Suspend and resume also work in the firmware and in the boot menu.
 - Show the firmware of a VM in the manager, in `bluevm info` and as `firmware` with `--json`.
@@ -82,7 +95,7 @@
 
 ## 0.20.0 -- 2026-12-25
 
-- Start more Linux distributions after their default installation: AlmaLinux 10, openSUSE Tumbleweed, Arch Linux, CachyOS and MX Linux. The Debian network installer is now tested as well. All of them stay unverified images that you have to allow. See [Use another Linux ISO](README.md#use-another-linux-iso) for the tested versions.
+- Start more Linux distributions after their default installation: AlmaLinux 10, openSUSE Tumbleweed, Arch Linux, CachyOS and MX Linux. The Debian network installer is now tested as well. All of them stay unverified images that you have to allow. See [Use another Linux ISO](docs/linux-guests.md#use-another-linux-iso) for the tested versions.
 - Read the installed kernel from XFS, Btrfs and FAT as well as ext4, also on LVM volumes. On Btrfs, BlueVM follows subvolumes and snapshots, so `snapper rollback` works.
 - Read Limine and Syslinux menus, and GRUB menus that are split into several files.
 - Start Ubuntu that was installed with LVM, and Debian or Ubuntu with a separate `/boot`. BlueVM cannot enlarge a root on LVM.
@@ -99,7 +112,7 @@
 
 ## 0.19.0 -- 2026-12-24
 
-- Take snapshots while a VM runs. They include the memory, so a restore brings back all open programs. The guest pauses while its memory is saved, for about 2 seconds per 1.4 GB in our tests, or longer on a slow drive. Its network connections stay open. Use **Snapshots** in the manager or `bluevm snapshot create`. See [Snapshots](README.md#snapshots).
+- Take snapshots while a VM runs. They include the memory, so a restore brings back all open programs. The guest pauses while its memory is saved, for about 2 seconds per 1.4 GB in our tests, or longer on a slow drive. Its network connections stay open. Use **Snapshots** in the manager or `bluevm snapshot create`. See [Snapshots](docs/suspend-and-snapshots.md#snapshots).
 - Go back to a snapshot in one step while the VM runs. BlueVM first keeps the present state as a **Before restore** snapshot, unless you opt out. A VM that was running then runs again.
 - Create, restore, delete and consolidate also work while a VM is suspended. You can delete snapshots of a running VM.
 - Restoring memory also restores the hardware settings that belong to it, and BlueVM lists them first. Port forwards, shared folders and a larger disk stay as they are now.
@@ -112,7 +125,7 @@
 
 ## 0.18.0 -- 2026-12-24
 
-- Change port forwards and shared folders while a VM runs. Use **Settings** in the manager, `bluevm share`, `bluevm network` or the new `bluevm forward list|add|remove`. The guest does not have to restart, and the changes also survive a restart. All other settings still need a shutdown. See [Port forwards](README.md#port-forwards) and [Shared folders](README.md#shared-folders).
+- Change port forwards and shared folders while a VM runs. Use **Settings** in the manager, `bluevm share`, `bluevm network` or the new `bluevm forward list|add|remove`. The guest does not have to restart, and the changes also survive a restart. All other settings still need a shutdown. See [Port forwards](docs/networking.md#port-forwards) and [Shared folders](docs/clipboard-and-files.md#shared-folders).
 - Removing a TCP forward only stops new connections. Open ones, such as an SSH session, continue. Removing a shared folder takes effect at once. Windows can then rename or eject it, and guest programs with open files there get an error.
 - Forward UDP ports, for example with `bluevm forward add <vm> 5353:53/udp`.
 - Fix a guest that stops early in its boot with `IO-APIC + timer doesn't work!` while the PC is busy. With all processors under load, 10 of 20 starts of Linux Mint failed before this change. Now all 20 succeed.
@@ -128,12 +141,12 @@
 - Take less processor time from the guest. With **Virtio GPU**, BlueVM no longer compares every frame with the one before.
 - Add opt-in counters for the console's frames with `RUST_LOG=bluevm=info,bluevm_runner=debug`.
 - VMs that you suspended with v0.16 resume in v0.17. Existing VMs need no changes for the smoother picture.
-- Scale GNOME, KDE Plasma and Xfce to match Windows. With **Virtio GPU**, they now use the display scaling of the monitor that shows the console, for example 125%, instead of 100%. GNOME and Plasma also follow while they run, for example when you move the console to another monitor. There is nothing to install in the guest. **Existing VMs change their scale as well.** A DPI that you chose in Xfce stays, but in GNOME and Plasma, you may have to choose your own scale again. See [Display scaling](README.md#display-scaling) for the limits of each desktop.
+- Scale GNOME, KDE Plasma and Xfce to match Windows. With **Virtio GPU**, they now use the display scaling of the monitor that shows the console, for example 125%, instead of 100%. GNOME and Plasma also follow while they run, for example when you move the console to another monitor. There is nothing to install in the guest. **Existing VMs change their scale as well.** A DPI that you chose in Xfce stays, but in GNOME and Plasma, you may have to choose your own scale again. See [Display scaling](docs/display-and-sound.md#display-scaling) for the limits of each desktop.
 - Keep the picture sharp if the guest is a few pixels smaller than the console. BlueVM used to stretch it, and now leaves a narrow border.
 
 ## 0.16.0 -- 2026-12-24
 
-- Give a VM a larger disk with **Disk (GiB)** in **Settings** or `bluevm set <vm> --disk <GiB>`. At the next start, BlueVM extends the guest's root partition and the guest extends its file system. A swap partition behind the root moves to the new end. Layouts that BlueVM does not recognize stay as they are, with an explanation. See [Disk space](README.md#disk-space).
+- Give a VM a larger disk with **Disk (GiB)** in **Settings** or `bluevm set <vm> --disk <GiB>`. At the next start, BlueVM extends the guest's root partition and the guest extends its file system. A swap partition behind the root moves to the new end. Layouts that BlueVM does not recognize stay as they are, with an explanation. See [Disk space](docs/disk-and-memory.md#disk-space).
 - Give deleted files' space back to Windows. The virtual disk now supports TRIM (discard and write zeroes), so the weekly `fstrim` of the guests frees space on the host drive. This works for existing VMs and above snapshots.
 - Free that space immediately with **Reclaim space** in the manager or `bluevm reclaim <vm>`, which report how much Windows got back. This uses the QEMU guest agent. Fedora Workstation includes it. Debian and Ubuntu need the `qemu-guest-agent` package.
 - Show how much space a VM takes on Windows in the manager, `info` and `list --json` (`disk_used_bytes`).
@@ -143,7 +156,7 @@
 
 ## 0.15.0 -- 2026-12-24
 
-- Suspend a running VM and resume it later, even after Windows has restarted. Use **Suspend** and **Resume** in the manager, or `bluevm suspend` and `bluevm start`. The guest needs no support for this, so it also works during an installation. See [Suspend and resume](README.md#suspend-and-resume).
+- Suspend a running VM and resume it later, even after Windows has restarted. Use **Suspend** and **Resume** in the manager, or `bluevm suspend` and `bluevm start`. The guest needs no support for this, so it also works during an installation. See [Suspend and resume](docs/suspend-and-snapshots.md#suspend-and-resume).
 - Suspend running VMs automatically when you sign out, shut down or restart Windows. Until now they lost power.
 - Stop the manager and the console from holding up a sign-out. They now draw with Vulkan or Direct3D 12 only, because OpenGL kept a hidden window that never answered Windows.
 - Set the guest's clock after a resume through the QEMU guest agent. Fedora Workstation includes the agent. Debian and Ubuntu need the `qemu-guest-agent` package.
@@ -155,7 +168,7 @@
 ## 0.14.0 -- 2026-12-24
 
 - Add Fedora Workstation 45 as a verified installer alongside Debian and Ubuntu. Its default layout works, with `/boot` on a separate ext4 partition and the root on Btrfs.
-- Use other Linux ISOs after an explicit opt-in: **Use this unverified image** in the manager or `create --allow-unverified`. BlueVM starts the first usable entry in the ISO's own boot menu. It records the file's SHA-256 and refuses to boot the ISO if the file changes. See [Use another Linux ISO](README.md#use-another-linux-iso).
+- Use other Linux ISOs after an explicit opt-in: **Use this unverified image** in the manager or `create --allow-unverified`. BlueVM starts the first usable entry in the ISO's own boot menu. It records the file's SHA-256 and refuses to boot the ISO if the file changes. See [Use another Linux ISO](docs/linux-guests.md#use-another-linux-iso).
 - Boot installed Fedora and unverified guests through their Boot Loader Specification entries or `grub.cfg`, following the default entry that the guest has saved.
 - Explain why an installed system cannot start, for example because `/boot` is on Btrfs or encrypted, and start the installer again.
 - Tell guests that they run in a virtual machine. On GNOME, **Shut down** now powers off the guest. Without this, Fedora suspended and its screen stayed black.
@@ -170,7 +183,7 @@
 - Bound outstanding block requests to 256 and their payloads to 64 MiB per device. A busy worker now leaves requests on the guest queue until space is available. Guest flushes, snapshot storage and existing VM settings are preserved.
 - Add opt-in block I/O counters with `RUST_LOG=bluevm_vmm::block=debug` and a [Debian package installation and disk benchmark](scripts/bench-raw.sh).
 - In five paired tests on one Windows host, a cached Debian Xfce toolchain install finished faster in every pair. Median time dropped from 12.02 s to 9.22 s (23%). Sequential throughput varied by workload. See the [test setup and measurements](docs/development.md#measuring-raw-write-performance).
-- Install Ubuntu Desktop faster. On one Windows host, three complete installations with updates took 665 to 759 seconds. Two on v0.13.0 took 1,187 and 1,301 seconds. See [what changed](README.md#ubuntu-installation-speed) and [the measurements](docs/development#measuring-a-full-ubuntu-installation).
+- Install Ubuntu Desktop faster. On one Windows host, three complete installations with updates took 665 to 759 seconds. Two on v0.13.0 took 1,187 and 1,301 seconds. See [what changed](docs/linux-guests.md#ubuntu-installation-speed) and [the measurements](docs/development.md#measuring-a-full-ubuntu-installation).
 - Decompress the installer's files on every CPU, just ahead of its single-threaded copy.
 - Keep repeated package lookups in memory while the installer selects updates. The same packages are installed.
 - Defer guest flushes while an installer ISO is attached. If the host crashes during installation, the VM must be installed again. Installed systems keep durable flushes.

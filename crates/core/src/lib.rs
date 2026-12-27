@@ -661,6 +661,15 @@ impl Library {
         file.lock()?;
         Ok(file)
     }
+    /// The turn to return memory to Windows, unless another VM has it. It ends
+    /// when the file is closed.
+    pub fn try_memory_turn(&self) -> Result<Option<File>> {
+        match lock(&self.0.join("memory.lock")) {
+            Ok(file) => Ok(Some(file)),
+            Err(e) if e.is::<InventoryError>() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
     pub fn open() -> Result<Self> {
         let root = match std::env::var_os("BLUEVM_HOME") {
             Some(path) => PathBuf::from(path),

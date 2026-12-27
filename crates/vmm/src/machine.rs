@@ -1,23 +1,19 @@
 use crate::{
-    flash, tables,
+    flash,
+    pages::Pages,
+    tables,
     topology::Platform,
     video::{Picture, VRAM},
 };
 use anyhow::{Context, Result, bail, ensure};
 use bluevm_core::Resolution;
-use std::{
-    ptr::NonNull,
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering},
-    },
+use std::sync::{
+    Arc, Mutex, PoisonError,
+    atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering},
 };
 use whp::{
     ExitReason, Partition, PartitionConfig, PartitionProperty, ProcessorFeatures, Register64 as R,
     RegisterSegment as S, RegisterTable, SyntheticProcessorFeatures, abi::*,
-};
-use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
 };
 
 pub const LOW_LIMIT: usize = 0xc000_0000;
@@ -155,17 +151,13 @@ fn partition(
 /// With UEFI firmware, that region is the memory of `Video` instead. The FCH
 /// page and the flash chip follow it.
 pub struct Ram {
-    base: NonNull<u8>,
+    /// Shared with the thread that returns unused memory to Windows.
+    pages: Arc<Pages>,
     pub len: usize,
     pub display: Framebuffer,
     /// Size of the flash chip, if there is one.
     flash: usize,
 }
-// SAFETY: Backing storage is allocated once with VirtualAlloc and freed only on
-// Drop after the WHP partition and all vCPU threads have stopped. All guest RAM
-// accesses are atomic and synchronized via `Mutex<Board>`.
-unsafe impl Send for Ram {}
-unsafe impl Sync for Ram {}
 impl Ram {
     #[cfg(test)]
     pub(crate) fn new(len: usize) -> Result<Self> {
@@ -176,22 +168,16 @@ impl Ram {
         if flash != 0 {
             display.mapped_len = VRAM;
         }
-        ensure!(len.is_multiple_of(4096), "RAM length must be page aligned");
-        // SAFETY: Windows returns a private, zeroed, page-aligned allocation.
-        let ptr = unsafe {
-            VirtualAlloc(
-                std::ptr::null(),
-                len + display.mapped_len + FCH_LEN + flash,
-                MEM_RESERVE | MEM_COMMIT,
-                PAGE_READWRITE,
-            )
-        };
+        let pages = Pages::new(len, display.mapped_len + FCH_LEN + flash)?;
         Ok(Self {
-            base: NonNull::new(ptr.cast()).context("insufficient memory for VM")?,
+            pages: Arc::new(pages),
             len,
             display,
             flash,
         })
+    }
+    pub fn pages(&self) -> &Arc<Pages> {
+        &self.pages
     }
     fn flash_offset(&self) -> usize {
         self.len + self.display.mapped_len + FCH_LEN
@@ -210,8 +196,8 @@ impl Ram {
         let addr = flash::BASE as usize + flash::VARS;
         self.map_part(p, code, addr, self.flash - flash::VARS, 5)
     }
-    /// Show a part of the allocation to the guest. `access` has 1 for read, 2
-    /// for write and 4 for execute.
+    /// Show a part of the memory to the guest. `access` has 1 for read, 2 for
+    /// write and 4 for execute.
     fn map_part(
         &self,
         p: &Partition,
@@ -220,14 +206,15 @@ impl Ram {
         size: usize,
         access: u32,
     ) -> Result<()> {
-        if size != 0 {
+        // A range that spans several allocations cannot be mapped at once.
+        for part in self.pages.split(offset..offset + size) {
             // SAFETY: Machine drops the partition before freeing the backing storage.
             unsafe {
                 p.map_range(
                     None,
-                    self.base.as_ptr().add(offset),
-                    size,
-                    addr as u64,
+                    self.pages.at(part.start),
+                    part.len(),
+                    (addr + part.start - offset) as u64,
                     WHV_MAP_GPA_RANGE_FLAGS(access),
                 )?;
             }
@@ -242,7 +229,7 @@ impl Ram {
         // SAFETY: the checked region is initialized, writable and remains
         // mapped for this borrow. No ordinary references into it exist.
         Ok(unsafe {
-            std::slice::from_raw_parts(self.base.as_ptr().add(self.flash_offset() + at).cast(), len)
+            std::slice::from_raw_parts(self.pages.at(self.flash_offset() + at).cast(), len)
         })
     }
     pub fn put_flash(&self, at: usize, data: &[u8]) -> Result<()> {
@@ -257,7 +244,8 @@ impl Ram {
         }
         Ok(())
     }
-    fn ptr(&self, gpa: u64, len: usize) -> Result<*mut u8> {
+    /// Where a range of guest RAM is in `pages`.
+    pub fn offset(&self, gpa: u64, len: usize) -> Result<usize> {
         let addr = usize::try_from(gpa)?;
         let (offset, limit) = if addr >= HIGH_BASE {
             (addr - HIGH_BASE + LOW_LIMIT, self.len)
@@ -268,8 +256,10 @@ impl Ram {
             offset <= limit && len <= limit - offset,
             "bad guest range {gpa:#x} + {len:#x}"
         );
-        // SAFETY: both the start and end were checked against the allocation.
-        Ok(unsafe { self.base.as_ptr().add(offset) })
+        Ok(offset)
+    }
+    fn ptr(&self, gpa: u64, len: usize) -> Result<*mut u8> {
+        self.offset(gpa, len).map(|offset| self.pages.at(offset))
     }
     pub fn check_range(&self, addr: u64, len: usize) -> Result<()> {
         self.ptr(addr, len).map(|_| ())
@@ -359,7 +349,7 @@ impl Ram {
             // SAFETY: the page-aligned framebuffer follows RAM in the
             // allocation, and the picture is inside it.
             let pixels = unsafe {
-                std::slice::from_raw_parts(self.base.as_ptr().add(start).cast::<AtomicU32>(), width)
+                std::slice::from_raw_parts(self.pages.at(start).cast::<AtomicU32>(), width)
             };
             for (px, src) in line.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
                 let pixel = src.load(Ordering::Relaxed);
@@ -370,14 +360,6 @@ impl Ram {
                 };
                 *px = [r, g, b, 255];
             }
-        }
-    }
-}
-impl Drop for Ram {
-    fn drop(&mut self) {
-        // SAFETY: the partition no longer references this allocation.
-        unsafe {
-            VirtualFree(self.base.as_ptr().cast(), 0, MEM_RELEASE);
         }
     }
 }
@@ -468,10 +450,12 @@ impl Machine {
     /// All memory of the VM, including the framebuffer. vCPU threads borrow the
     /// machine, so none can run while this exclusive borrow lasts.
     pub fn image(&mut self) -> &mut [u8] {
-        let len = self.ram.flash_offset() + self.ram.flash;
-        // SAFETY: the allocation is initialized and exactly this long. Nothing
-        // else accesses it while `self` is borrowed exclusively.
-        unsafe { std::slice::from_raw_parts_mut(self.ram.base.as_ptr(), len) }
+        let pages = &self.ram.pages;
+        // SAFETY: the memory is initialized and exactly this long. Nothing else
+        // accesses it while `self` is borrowed exclusively: the thread that
+        // returns memory to Windows only does so when the guest runs, or while
+        // `Pci::quiesce` waits for it.
+        unsafe { std::slice::from_raw_parts_mut(pages.at(0), pages.len()) }
     }
     /// Start in real mode with the last 16 bytes below 4 GiB, like a processor
     /// after a reset.
@@ -628,10 +612,10 @@ mod tests {
             assert_eq!(ram.display.mapped_len, (w * h * 4).next_multiple_of(65536));
             assert!(ram.read::<1>(FB_BASE as u64).is_err());
             // SAFETY: this test owns the aligned framebuffer, with no WHP mappings.
-            unsafe { AtomicU32::from_ptr(ram.base.as_ptr().add(ram.len).cast()) }
+            unsafe { AtomicU32::from_ptr(ram.pages.at(ram.len).cast()) }
                 .store(0x01234567, Ordering::Relaxed);
             // SAFETY: the final visible pixel is inside this test allocation.
-            unsafe { AtomicU32::from_ptr(ram.base.as_ptr().add(ram.len + w * h * 4 - 4).cast()) }
+            unsafe { AtomicU32::from_ptr(ram.pages.at(ram.len + w * h * 4 - 4).cast()) }
                 .store(0x00abcdef, Ordering::Relaxed);
             ram.frame(ram.display.picture(), &mut frame);
             assert_eq!(frame.len(), w * h * 4);

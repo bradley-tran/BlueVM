@@ -73,6 +73,7 @@ fn library(running: bool) -> App {
         },
         error: None,
         used: Some(13_636_403_200),
+        memory: running.then_some(1_992_294_400),
         unencrypted: Vec::new(),
     };
     drop(app.update(Msg::Loaded(Ok(Inventory {
@@ -260,6 +261,17 @@ fn running_controls() {
     );
     // A live session has nothing on the disk to clean up.
     assert!(ui.find("Reclaim space").is_err());
+    assert!(ui.find("4096 MiB    ·    1.9 GiB used on Windows").is_ok());
+    drop(ui);
+    // Drop the Task before it can reach a runner.
+    click(&mut app, "Reclaim memory");
+    assert_eq!(app.notice.as_deref(), Some("Returning unused memory…"));
+    assert!(Simulator::new(app.view()).find("Reclaim memory").is_err());
+    let mut app = library(true);
+    // A runner of an older version does not say how much it uses.
+    app.items[0].memory = None;
+    let mut ui = Simulator::new(app.view());
+    assert!(ui.find("4096 MiB").is_ok() && ui.find("Reclaim memory").is_err());
     drop(ui);
     click(&mut app, "Force off");
     assert_eq!(app.page, Page::Force);

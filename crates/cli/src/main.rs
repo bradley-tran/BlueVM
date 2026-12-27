@@ -204,7 +204,12 @@ enum Command {
         files: Vec<PathBuf>,
     },
     /// Free the space on Windows that a running guest does not use anymore.
-    Reclaim { name: String },
+    Reclaim {
+        name: String,
+        /// Return memory instead of disk space. The guest drops cached files.
+        #[arg(long)]
+        memory: bool,
+    },
     /// Give up a suspended VM's saved memory, so that it boots normally.
     Discard {
         name: String,
@@ -244,7 +249,14 @@ fn members(lib: &Library, vm: &Vm) -> Option<(Member, Vec<Member>)> {
 async fn details(lib: &Library, vm: &Vm) -> serde_json::Value {
     let dir = lib.dir(vm.id);
     let mut item = json!(vm);
-    item["state"] = json!(control::state(lib, vm.id).await.label());
+    let state = control::state(lib, vm.id).await;
+    item["state"] = json!(state.label());
+    let memory = match state {
+        // Older runners do not know this.
+        control::State::Running => control::memory(vm.id).await.ok(),
+        _ => None,
+    };
+    item["memory_used_bytes"] = json!(memory.map(|memory| memory.used));
     item["firmware"] = json!(vm.firmware());
     item["tpm"] = json!(vm.security().tpm);
     item["secure_boot"] = json!(vm.security().secure_boot);
@@ -314,6 +326,10 @@ async fn show(lib: &Library, vm: &Vm, json: bool) {
     println!("Guest      {}", vm.guest_name());
     if let Some(custom) = &vm.custom_iso {
         println!("SHA-256    {}  (unverified)", custom.sha256);
+    }
+    if let Some(used) = item["memory_used_bytes"].as_u64() {
+        let used = size_label(used);
+        println!("Memory     {} MiB  ({used} used on Windows)", vm.memory_mib);
     }
     if let Ok(used) = lib.disk_usage(vm.id) {
         let used = size_label(used);
@@ -656,7 +672,25 @@ async fn execute(args: Args) -> Result<()> {
         }
         Command::Info { name } => show(&lib, &lib.find(&name)?, json).await,
         Command::Copy { name, files } => copy::run(lib, name, files, json).await?,
-        Command::Reclaim { name } => {
+        Command::Reclaim { name, memory: true } => {
+            let vm = lib.find(&name)?;
+            if !json {
+                eprintln!("Returning unused memory of {}…", vm.name);
+            }
+            let bytes = control::reclaim_memory(vm.id).await?;
+            if json {
+                println!("{}", json!({"id":vm.id,"result":"Reclaimed","bytes":bytes}));
+            } else if bytes < 1 << 20 {
+                println!("{} had no memory to return", vm.name);
+            } else {
+                println!(
+                    "Windows got {} of memory back from {}",
+                    size_label(bytes),
+                    vm.name
+                );
+            }
+        }
+        Command::Reclaim { name, .. } => {
             let vm = lib.find(&name)?;
             if !json {
                 eprintln!("Freeing unused disk space of {}…", vm.name);
@@ -1050,7 +1084,11 @@ mod tests {
         assert!(parse(&["copy", "vm"]).is_err());
         assert!(matches!(
             parse(&["reclaim", "vm"]).unwrap().command,
-            Command::Reclaim { name } if name == "vm"
+            Command::Reclaim { name, memory: false } if name == "vm"
+        ));
+        assert!(matches!(
+            parse(&["reclaim", "vm", "--memory"]).unwrap().command,
+            Command::Reclaim { name, memory: true } if name == "vm"
         ));
         assert!(matches!(
             parse(&["set", "vm", "--resolution", "1600x900"])

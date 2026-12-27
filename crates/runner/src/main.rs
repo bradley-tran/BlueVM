@@ -2,16 +2,17 @@
 #![allow(linker_messages)]
 #![windows_subsystem = "windows"]
 mod console;
+mod memory;
 mod session;
 mod signin;
 use anyhow::{Context, Result, bail, ensure};
 use bluevm_core::{
     AudioMode, ClipboardMode, Desktop, DisplayMode, ERROR, Edit, Firmware, Lease, Library,
     Resolution, Uuid,
-    control::{self, Action, CopyStatus, Request},
+    control::{self, Action, CopyStatus, MemoryStatus, Request},
 };
 use bluevm_vmm::{
-    CursorUpdate, DisplayState, Exit, FileSession, Input, LiveSnapshot, Microphone,
+    CursorUpdate, DisplayState, Exit, FileSession, Input, LiveSnapshot, MemoryReclaim, Microphone,
     MicrophoneState, NoPicture, Reclaim, Rect, Started,
 };
 use bytes::Bytes;
@@ -195,7 +196,7 @@ impl Shared {
             }
             Started::NotSuspended => self.suspending.store(false, Ordering::SeqCst),
             // Windows can have asked for a suspend meanwhile, which comes next.
-            Started::Snapshot => (),
+            Started::Snapshot | Started::Paused => (),
         }
         self.ready.store(true, Ordering::SeqCst);
         if self.suspending.load(Ordering::SeqCst) {
@@ -359,6 +360,33 @@ impl Shared {
         }
     }
 
+    /// `DisplayState::memory` gets the result. A second request waits for the
+    /// same one.
+    fn reclaim_memory(&self) -> Result<()> {
+        let mut state = self.display.memory.lock().unwrap();
+        if *state != MemoryReclaim::Running {
+            *state = MemoryReclaim::Running;
+            self.tx.send(Input::ReclaimMemory)?;
+        }
+        Ok(())
+    }
+
+    fn memory_status(&self) -> MemoryStatus {
+        let state = self.display.memory.lock().unwrap().clone();
+        MemoryStatus {
+            used: bluevm_vmm::memory_in_use(),
+            running: state == MemoryReclaim::Running,
+            returned: match state {
+                MemoryReclaim::Done(bytes) => bytes,
+                _ => 0,
+            },
+            error: match state {
+                MemoryReclaim::Failed(reason) => Some(reason),
+                _ => None,
+            },
+        }
+    }
+
     fn handle(&self, action: Action) -> Result<Vec<u8>> {
         if matches!(action, Action::SnapshotStatus) {
             return self.snapshot_status();
@@ -400,6 +428,8 @@ impl Shared {
             Action::SnapshotStatus => return self.snapshot_status(),
             Action::CopyStatus => return self.files.status().0.encode(),
             Action::CancelCopy => self.files.cancel(),
+            Action::ReclaimMemory => self.reclaim_memory()?,
+            Action::MemoryStatus => return self.memory_status().encode(),
             Action::Preview => {
                 let frame = self.frame.lock().unwrap().clone();
                 return Ok(frame.map(|f| preview(&f)).unwrap_or_default());
@@ -497,6 +527,9 @@ fn run() -> Result<()> {
     let exit = || std::process::exit(0);
     if let Err(error) = session::listen(state.clone(), exit) {
         tracing::error!(%error, "cannot suspend the VM when Windows signs out");
+    }
+    if let Err(error) = memory::watch(state.clone(), lib.clone()) {
+        tracing::error!(%error, "cannot return memory when Windows needs it");
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
