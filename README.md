@@ -57,7 +57,9 @@ If BlueVM cannot start the installed system, it starts the installer again and e
 | MX Linux 25.4 Fluxbox | Tested with a regular installation on the entire disk. The live session does not mount shared folders by itself. |
 | Debian 13.8 network installer | Tested with the default installation. |
 | Other distributions | Not tested. Without systemd, [mount shared folders](#shared-folders) yourself. |
-| Windows, BSD | Not supported. |
+| BSD | Not supported. |
+
+For Windows, see [Windows 11 guests](#windows-11-guests).
 
 ## UEFI firmware
 
@@ -82,7 +84,7 @@ If an ISO has no menu entry that BlueVM can start directly, **New VM** selects U
 - **Larger disk:** BlueVM extends the root partition only if it can read the guest's boot menu, and the guest extends the file system only with systemd 256 or newer. Otherwise the manager says what to run in the guest.
 - **`serial.log`** contains the messages of the firmware and boot loader, but usually none of the kernel. To see them, start the guest's kernel with `console=ttyS0`.
 - **The guest sees KVM.** `systemd-detect-virt` prints `kvm`, because the firmware and Linux only trust the clocks of hypervisors that they know. None of KVM's features are available.
-- **Not available:** Secure Boot, a TPM, network boot, legacy BIOS and systems other than Linux. Do not use disk encryption, because saved memory would contain the key. The [faster Ubuntu installation](#ubuntu-installation-speed) needs direct start.
+- **Not available:** Secure Boot, a TPM, network boot, legacy BIOS and systems other than Linux and [Windows](#windows-11-guests). Do not use disk encryption, because saved memory would contain the key. The [faster Ubuntu installation](#ubuntu-installation-speed) needs direct start.
 
 **v0.20 and older stop listing the whole library once it contains a VM with UEFI firmware.** Existing VMs do not change.
 
@@ -139,7 +141,49 @@ Suspend saves the memory of a running VM to disk and stops it. Resume continues 
 - **Clock:** BlueVM sets the guest's clock after a resume if the guest runs the QEMU guest agent. Fedora Workstation includes it. On Debian and Ubuntu, run `sudo apt install qemu-guest-agent` once. Without the agent, the clock is behind until the guest synchronizes it.
 - **Same PC:** a saved state only resumes on the same processor, with the disk exactly as it was. BlueVM refuses anything else and keeps the saved state.
 
-**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it. v0.16 and newer refuse a state from v0.15 and keep it, so you can still resume it with v0.15. v0.21 resumes VMs that were suspended with v0.16 or newer. Do not resume a VM with an older version than the one that suspended it.
+**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it. v0.16 and newer refuse a state from v0.15 and keep it, so you can still resume it with v0.15. v0.22 resumes VMs that were suspended with v0.16 or newer. Do not resume a VM with an older version than the one that suspended it.
+
+## Windows 11 guests
+
+BlueVM can install and run Windows 11 for x64 processors. You need two files:
+
+1. **The Windows 11 ISO.** Download **Windows 11 Disk Image (ISO) for x64 devices** from [Microsoft](https://www.microsoft.com/software-download/windows11), and compare its SHA-256 with the one on that page.
+2. **The drivers for BlueVM's devices.** Windows has none of its own for them. Download [virtio-win-0.1.302.iso](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/virtio-win-0.1.302-1/virtio-win-0.1.302.iso) (837 MB) from the Fedora project. BlueVM checks its SHA-256.
+
+Before you install:
+
+- **BlueVM has no TPM and no Secure Boot, and skips Setup's check for them.** Microsoft [does not support such installations](https://support.microsoft.com/windows/ways-to-install-windows-11-e0edbbfb-cfc5-4011-868b-2ce77ac7c70e) and does not promise updates for them. Monthly updates installed in our test. The yearly version upgrade checks again, and BlueVM does not help with it.
+- **You need your own Windows license.**
+- **v0.21 and older stop listing the whole library once it contains a VM with Windows.** Existing VMs do not change.
+
+### Install Windows
+
+Choose the Windows ISO in **New VM**. BlueVM recognizes it, selects UEFI firmware and suggests 4 vCPUs, 6144 MiB of RAM and a disk of 64 GiB. Choose the ISO with the drivers as well, and allow the unverified image. Or use the CLI, which has the same defaults:
+
+```powershell
+.\bluevm.exe create Win11 --iso .\Win11_26H2_English_x64.iso --drivers .\virtio-win-0.1.302.iso --allow-unverified
+.\bluevm.exe start Win11
+```
+
+1. Windows Setup starts by itself. Choose the language, the edition and the empty disk, as on a PC. Setup restarts the VM several times.
+2. BlueVM installs the drivers during Setup, so the network works when Windows asks for an account.
+3. At the first login, a script installs the tools for the clipboard, the clock, resizing and **Reclaim space**, and sets the time zone of your PC, which Setup does not ask for. This takes one or two minutes, and the clock shows another time until then. Afterwards, restart Windows once.
+
+The VM has two more DVD drives for this, one with the drivers and one with the answers for Setup. BlueVM removes them once the tools have answered. The Windows ISO is not modified, and the VM does not need it anymore after Setup's first restart.
+
+### What works, and what differs from Linux
+
+- **As with Linux:** port forwards, resizing, the seamless pointer, the clipboard for text and images, [suspend and resume](#suspend-and-resume), [snapshots](#snapshots), clones, **Reclaim space** and **Shut down**.
+- **Shared folders** need [WinFsp](https://winfsp.dev). Install it once in the guest and restart. All folders then appear on one drive, usually `Z:`. It shows the free space of the folder that has the most.
+- **Larger disk:** BlueVM does not change the partitions of Windows. Extend the volume in the guest's **Disk Management** after the next start. Setup puts a recovery partition behind it, which you have to remove first.
+- **Snapshots grow once a month.** Windows then optimizes its drive and moves many files, which a VM with snapshots stores a second time. In our test, this added more than 15 GB. If you keep snapshots, turn off the schedule in the guest's **Defragment and Optimize Drives**. Deleted files free their space on the host without it.
+- **Display scaling** does not follow the host. Choose it in the guest's display settings.
+- **Leave BitLocker and device encryption off.** Saved memory would contain the key.
+- **A clone is the same Windows installation**, with the same computer name, accounts and license. Change the name before you connect both to a network.
+- **Speed:** there is no 3D acceleration, so the guest's processors draw everything.
+- **Not tested:** Windows 10 and Windows Server. Their ISOs take the same path, and BlueVM says so. Windows for ARM is refused.
+
+If the PC's processor or its Windows version lacks what Windows guests need, `bluevm doctor` says so. They use the clock and timers of Hyper-V, which Windows Hypervisor Platform passes on.
 
 ## Clone a VM
 
@@ -156,7 +200,7 @@ Use a name or UUID for the source and snapshot. The clone inherits the source's 
 
 The clone gets its own VM ID, virtual MAC address and independent sparse RAW disk with no snapshot history. You can delete either VM without affecting the other. BlueVM clears shared folders and port forwards. Add them separately after cloning.
 
-**Linux identities are copied.** Both disks contain the same hostname, machine ID, accounts, credentials and SSH host keys. If the clone needs a separate identity, start with networking and clipboard off and change the guest settings before connecting it.
+**Identities are copied.** Both disks contain the same hostname, machine ID, accounts, credentials and SSH host keys. If the clone needs a separate identity, start with networking and clipboard off and change the guest settings before connecting it.
 
 Allow up to the virtual disk capacity in free space. Progress includes empty regions skipped on sparse disks. The source stays busy while the initiating client copies the disk. Use **Cancel** or press **Ctrl+C** in the CLI. Closing the manager asks before canceling. With `--json`, stdout contains the same result as `info --json` on success. Warnings and errors go to stderr.
 
@@ -175,7 +219,7 @@ Shut down the guest, open **Settings** and enter a larger **Disk (GiB)**, or use
 .\bluevm.exe start Debian
 ```
 
-At the next start, BlueVM extends the guest's root partition, and the guest extends its file system while it boots. `df -h /` then shows the new size. There is nothing to do in the guest.
+At the next start, BlueVM extends the guest's root partition, and the guest extends its file system while it boots. `df -h /` then shows the new size. There is nothing to do in the guest, except [in Windows](#what-works-and-what-differs-from-linux).
 
 - **Supported layouts:** the root has to be on ext4, Btrfs or XFS and has to be the last partition, or be followed only by a swap partition. BlueVM moves that swap partition to the new end of the disk. It keeps its size and UUID. The default installations of Debian, Ubuntu, Fedora, Linux Mint, Arch Linux, openSUSE Tumbleweed, CachyOS and MX Linux fit.
 - **Other layouts stay unchanged**, for example with a separate `/home` after the root, or with the root on LVM as in the default installation of AlmaLinux. The disk is larger, but its new space is unused. The manager and `last-error.txt` give the reason. Extend the partitions inside the guest, for example with GParted.
@@ -187,7 +231,7 @@ Back up important disks first. BlueVM writes the changes in an order that surviv
 
 ### Give space back to Windows
 
-When a guest deletes files, their space stays allocated on Windows until the guest reports it as unused. Linux does that once a week through `fstrim.timer`, which the supported installers turn on. To do it now, choose **Reclaim space** while the VM runs, or use the CLI:
+When a guest deletes files, their space stays allocated on Windows until the guest reports it as unused. Linux does that once a week through `fstrim.timer`, which the supported installers turn on. Windows does it by itself. To do it now, choose **Reclaim space** while the VM runs, or use the CLI:
 
 ```powershell
 .\bluevm.exe reclaim Debian
@@ -286,7 +330,7 @@ In the guest, run `nproc` to check the available CPU count and `lscpu -e` to see
 
 ## Display and input
 
-New VMs use the modern **`virtio-gpu` 2D** display adapter (`1af4:1050`) by default. All guests use Linux DRM/KMS with dynamic resizing, flush-driven updates up to 60 fps, and a hardware cursor overlay. **VMs created with v0.1–v0.8 keep the Software framebuffer** until you switch them. Choose **Display → Display adapter** and **Initial resolution** (or **Guest resolution** in framebuffer mode) in **New VM** or **Settings**. Changes require a stopped VM and take effect at the next start.
+New VMs use the modern **`virtio-gpu` 2D** display adapter (`1af4:1050`) by default. Linux guests use DRM/KMS with dynamic resizing, flush-driven updates up to 60 fps, and a hardware cursor overlay. In Windows guests, the adapter starts as a plain framebuffer and changes to the same mode when the driver loads. **VMs created with v0.1–v0.8 keep the Software framebuffer** until you switch them. Choose **Display → Display adapter** and **Initial resolution** (or **Guest resolution** in framebuffer mode) in **New VM** or **Settings**. Changes require a stopped VM and take effect at the next start.
 
 BlueVM supports 1280×720, 1600×900 and 1920×1080 as initial or fixed resolutions, defaulting to 1280×720. In **Virtio GPU** mode, the guest starts at the selected resolution. When you open or reconnect the console, each guest pixel occupies one physical screen pixel, even with Windows display scaling above 100%. The toolbar takes up additional space. If the console would be too large for the host display, BlueVM scales down the view while keeping the guest resolution.
 
@@ -304,8 +348,8 @@ In **Software framebuffer** mode, guest resolution is fixed at boot and the cons
 - Select **Fullscreen** or press **Right Ctrl + F** to toggle fullscreen. Hold the pointer at the top edge briefly to reveal the toolbar.
 - In **Seamless** mode the pointer moves freely between Windows and Linux. Clicks, dragging, and vertical scrolling work inside the displayed desktop. A click also focuses the guest keyboard, which only the boot menus of a VM with [UEFI firmware](#uefi-firmware) get without one. Press **Right Ctrl** to release the keyboard. Changing windows releases held keys and buttons.
 - The mouse mode button switches between automatic and captured input. Automatic mode uses **Auto · PS/2** until the guest activates the virtio tablet. For relative mouse movement, select **Captured**, click the guest, and press **Right Ctrl** when finished. Scrolling requires seamless mode. All three verified images include the tablet driver.
-- With **Virtio GPU**, every guest except Debian shows its first frame when the kernel loads the GPU driver. This keeps the desktop on a single display so the dock and top bar stay visible.
-- Once **Virtio GPU** is active, frames are presented only on guest flushes (up to 60 fps visible, once per second when closed) and cursor movement updates an independent overlay. The console draws only when something has changed. The guest's desktop is still rendered by its CPUs, so large animations can stay below 60 fps, especially in GNOME. A monitor whose refresh rate is not a multiple of 60 Hz, such as 144 Hz, shows some frames slightly longer than others. During early Debian boot or in **Software framebuffer** mode, the display samples the linear framebuffer at 30 fps visible and once per second when closed. Click the running VM's preview in the manager to reconnect.
+- With **Virtio GPU**, a guest that starts directly shows its first frame when the kernel loads the GPU driver. This keeps the desktop on a single display so the dock and top bar stay visible.
+- Once **Virtio GPU** is active, frames are presented only on guest flushes (up to 60 fps visible, once per second when closed) and cursor movement updates an independent overlay. The console draws only when something has changed. The guest's desktop is still rendered by its CPUs, so large animations can stay below 60 fps, especially in GNOME. A monitor whose refresh rate is not a multiple of 60 Hz, such as 144 Hz, shows some frames slightly longer than others. In **Software framebuffer** mode, the display samples the linear framebuffer at 30 fps visible and once per second when closed. Click the running VM's preview in the manager to reconnect.
 
 ### Display scaling
 
@@ -332,7 +376,7 @@ Xfce cannot detect a monitor's DPI. BlueVM passes the setting on the kernel comm
 
 ## Audio
 
-New VMs enable **Audio** playback by default using a virtual `virtio-snd` device (`1af4:1059`). **VMs created with v0.1–v0.5 keep audio off** until you enable it. Shut down the guest, open **Settings → Audio**, and choose **On** or **Off**. The CLI also accepts `--audio on|off` on `create` and `set`.
+New VMs enable **Audio** playback by default using a virtual `virtio-snd` device (`1af4:1059`). Windows guests get an Intel HD Audio device instead, because Windows has a driver for it. **VMs created with v0.1–v0.5 keep audio off** until you enable it. Shut down the guest, open **Settings → Audio**, and choose **On** or **Off**. The CLI also accepts `--audio on|off` on `create` and `set`.
 
 ```powershell
 .\bluevm.exe create Debian --iso .\debian-live-13.8.0-amd64-xfce.iso --audio on
@@ -362,6 +406,7 @@ Choose **Settings → Clipboard** in the manager or pass `--clipboard <bidirecti
 
 - **Ubuntu Desktop 26.04.1 LTS** ships `spice-vdagent` pre-installed and works out of the box (including GNOME Wayland via Mutter's XWayland clipboard mirroring).
 - **Fedora Workstation 45** also ships `spice-vdagent`. It starts when you log in.
+- **Windows** gets the agent at the first login.
 - **Debian 13.8.0 Xfce** requires installing the standard package once inside the guest: `sudo apt update && sudo apt install spice-vdagent`. `systemd`/`udev` starts `spice-vdagentd` automatically when `/dev/virtio-ports/com.redhat.spice.0` is present.
 - Text line endings normalize automatically between Windows (`CRLF`) and Linux (`LF`). Images convert between Linux `PNG`/`BMP` and Windows registered `PNG`, `CF_DIB`, and `CF_DIBV5`, with a 16 MiB payload limit. Only the standard `CLIPBOARD` selection is synced; X11 `PRIMARY` / `SECONDARY` mouse-highlight selections are ignored.
 - Clipboard sync automatically pauses whenever the console window is closed and resumes when reopened. Use **Clipboard** / **Clipboard paused** in the console toolbar or press **Right Ctrl + B** to pause or resume sync live; the pause state persists across console close/reopen and guest reboots within a VM session.
@@ -386,6 +431,7 @@ In **New VM** or **Settings**, open **Shared folders**, choose **Add shared fold
 ```
 
 - BlueVM passes `systemd.mount-extra=bluevm:/mnt/shared:virtiofs:defaults,nofail` to every guest, so the share root mounts automatically at `/mnt/shared` without editing `/etc/fstab`. With [UEFI firmware](#uefi-firmware), it passes the same as the systemd credential `fstab.extra`. Each folder appears at `/mnt/shared/<name>`. Without shared folders, `/mnt/shared` is empty.
+- **Windows guests** need [WinFsp](https://winfsp.dev) and show the folders on a drive of their own.
 - **In a running guest, changes take effect at once.** An open file manager may only show them after a refresh. If you remove a folder or choose another Windows path for it, programs with open files there get the error `Stale file handle`. If you make a folder read-only, programs can no longer write to files that they had open. Close files in the guest first, so that nothing unsaved is lost.
 - A VM that was suspended with v0.17 or older while it had no shared folders gets its first one after the guest restarts.
 - **A guest without systemd**, for example Void or Alpine, does not mount the folders by itself. Neither does the live session of MX Linux. Run `sudo mkdir -p /mnt/shared && sudo mount -t virtiofs bluevm /mnt/shared`. To repeat that at every start, add the line `bluevm /mnt/shared virtiofs defaults,nofail 0 0` to `/etc/fstab`.
@@ -434,8 +480,8 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 
 ## Limits and troubleshooting
 
-- BlueVM boots Linux, directly or with [UEFI firmware](#uefi-firmware), with a `virtio-gpu` 2D display (or optional fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices.
-- Disk encryption, guests other than Linux, Secure Boot, a TPM, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), microphone/audio capture, per-endpoint host audio selection, rich-text/HTML or file drag-and-drop clipboard transfers and USB are outside v0.21.
+- BlueVM boots Linux, directly or with [UEFI firmware](#uefi-firmware), and [Windows 11](#windows-11-guests), with a `virtio-gpu` 2D display (or optional fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices.
+- Disk encryption, guests other than Linux and Windows, Secure Boot, a TPM, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), microphone/audio capture, per-endpoint host audio selection, rich-text/HTML or file drag-and-drop clipboard transfers and USB are outside v0.22.
 - All 1–8 vCPU guests require WHP Local APIC (`xAPIC`) emulation. BlueVM provides a 24-pin Intel `82093AA` I/O APIC (`0xfec0_0000`), ACPI `DSDT` `_PRT` INTx routing (GSIs 16–23), and per-device MSI-X vectors across all vCPUs. All Virtio devices use the modern Virtio 1.0 PCI transport, including multi-queue `virtio-blk` (`1af4:1042`, one queue and vector per vCPU on `/dev/vda`), `virtio-net` (`1af4:1041`, split RX/TX vectors), and `virtio-rng` (`1af4:1044`, host entropy via Windows `BCryptGenRandom`). CPU hotplug and affinity controls are unavailable.
 - Networking supports IPv4 NAT and local TCP and UDP forwards. IPv6 forwarding, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.

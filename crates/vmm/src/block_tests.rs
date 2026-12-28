@@ -1,7 +1,10 @@
 use super::*;
 use crate::ioapic::{Msi, TestSink};
+use crate::storage::Stats;
 use crate::virtio::MSIX_CAP_OFF;
 use std::fs::File;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::{thread, time::Duration};
 
 fn put_desc(
     ram: &Ram,

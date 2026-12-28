@@ -12,6 +12,18 @@ const CLOCKS: u32 = 0x4000_0010;
 /// MSR that says how far software has moved the time stamp counter.
 const TSC_ADJUST: u32 = 0x3b;
 
+/// What the guest believes to run on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Platform {
+    /// BlueVM starts the kernel itself.
+    Direct,
+    /// UEFI firmware, which cannot measure the clocks.
+    Uefi(Clocks),
+    /// UEFI firmware on Hyper-V. The hypervisor of the host provides its
+    /// features, and also describes them and the clocks to the guest.
+    HyperV(u64),
+}
+
 /// Frequencies of the time stamp counter and the local APIC's timer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Clocks {
@@ -19,28 +31,36 @@ pub struct Clocks {
     pub apic_hz: u64,
 }
 
-pub fn leaves(vendor: whp::abi::WHV_PROCESSOR_VENDOR, uefi: bool) -> Vec<u32> {
-    let mut leaves = vec![1, 4, 0xb, 0x1f, HYPERVISOR];
+pub fn leaves(vendor: whp::abi::WHV_PROCESSOR_VENDOR, platform: Platform) -> Vec<u32> {
+    let mut leaves = vec![1, 4, 0xb, 0x1f];
     // Leave reserved fields in the extended leaves alone on Intel.
     if vendor != whp::abi::WHvProcessorVendorIntel {
         leaves.extend([0x80000008, 0x8000001d, 0x8000001e]);
     }
-    if uefi {
-        leaves.push(7);
-        leaves.extend(HYPERVISOR + 1..=CLOCKS);
+    match platform {
+        Platform::Direct => leaves.push(HYPERVISOR),
+        Platform::Uefi(_) => {
+            leaves.push(7);
+            leaves.extend(HYPERVISOR..=CLOCKS);
+        }
+        Platform::HyperV(_) => (),
     }
     leaves
 }
 
 fn topology(
     cpus: u32,
-    clocks: Option<Clocks>,
+    platform: Platform,
     id: u32,
     function: u32,
     index: u32,
     mut regs: [u32; 4],
 ) -> [u32; 4] {
     let bits = cpus.next_power_of_two().ilog2();
+    let clocks = match platform {
+        Platform::Uefi(clocks) => Some(clocks),
+        Platform::Direct | Platform::HyperV(_) => None,
+    };
     match function {
         1 => {
             regs[1] = (regs[1] & 0xffff) | (cpus << 16) | (id << 24);
@@ -102,13 +122,13 @@ fn topology(
 pub fn emulate(
     vp: &Processor<'_>,
     cpus: u32,
-    clocks: Option<Clocks>,
+    platform: Platform,
     ctx: &WHV_X64_CPUID_ACCESS_CONTEXT,
     next: u64,
 ) -> anyhow::Result<()> {
     let [a, b, c, d] = topology(
         cpus,
-        clocks,
+        platform,
         vp.index(),
         ctx.Rax as u32,
         ctx.Rcx as u32,
@@ -147,6 +167,7 @@ pub fn emulate_msr(
             &[value & 0xffff_ffff, value >> 32, next].map(|v| v.as_abi()),
         )?,
         None => {
+            tracing::debug!(msr = format!("{:#x}", ctx.MsrNumber), ?value, "unknown MSR");
             // A general protection fault with the error code 0.
             let fault = 1 | 1 << 8 | 13 << 16;
             vp.set_register(Register128::PendingEvent, fault)?;
@@ -163,7 +184,7 @@ mod tests {
     fn one_package_without_smt() {
         for n in 1..=bluevm_core::MAX_CPUS {
             for id in 0..n {
-                let query = |f, i| topology(n, None, id, f, i, [0; 4]);
+                let query = |f, i| topology(n, Platform::Direct, id, f, i, [0; 4]);
                 let [_, b, c, d] = query(1, 0);
                 assert_eq!(b >> 24, id);
                 assert_eq!((b >> 16) & 255, n);
@@ -185,34 +206,37 @@ mod tests {
 
     #[test]
     fn cache_and_feature_masks() {
-        assert!(!leaves(whp::abi::WHvProcessorVendorIntel, false).contains(&0x80000008));
-        assert!(leaves(whp::abi::WHvProcessorVendorAmd, false).contains(&0x80000008));
+        assert!(!leaves(whp::abi::WHvProcessorVendorIntel, Platform::Direct).contains(&0x80000008));
+        assert!(leaves(whp::abi::WHvProcessorVendorAmd, Platform::Direct).contains(&0x80000008));
         let data = [0x21, 0x1234, 0x5678, 0x9876];
         assert_eq!(
-            topology(4, None, 2, 4, 0, data),
+            topology(4, Platform::Direct, 2, 4, 0, data),
             [0x21 | 3 << 26, data[1], data[2], data[3]]
         );
         for leaf in [4, 0x8000001d] {
-            let l3 = topology(4, None, 2, leaf, 0, [0x63, 0, 0, 0]);
+            let l3 = topology(4, Platform::Direct, 2, leaf, 0, [0x63, 0, 0, 0]);
             assert_eq!((l3[0] >> 14) & 0xfff, 3);
-            assert_eq!(topology(4, None, 2, leaf, 4, [0; 4]), [0; 4]);
+            assert_eq!(topology(4, Platform::Direct, 2, leaf, 4, [0; 4]), [0; 4]);
         }
-        assert_eq!(topology(4, None, 2, 7, 0, data), data);
-        let [last, b, c, d] = topology(4, None, 2, HYPERVISOR, 0, data);
+        assert_eq!(topology(4, Platform::Direct, 2, 7, 0, data), data);
+        let [last, b, c, d] = topology(4, Platform::Direct, 2, HYPERVISOR, 0, data);
         assert_eq!(last, HYPERVISOR);
         assert_eq!([b, c, d].map(u32::to_le_bytes).concat(), b"BlueVMBlueVM");
-        let v = topology(4, None, 2, 1, 0, [u32::MAX; 4]);
+        let v = topology(4, Platform::Direct, 2, 1, 0, [u32::MAX; 4]);
         assert_eq!(v, [u32::MAX, 0x0204ffff, !(1 << 21), u32::MAX]);
-        assert_eq!(topology(1, None, 0, 1, 0, [u32::MAX; 4])[3], !(1 << 28));
+        assert_eq!(
+            topology(1, Platform::Direct, 0, 1, 0, [u32::MAX; 4])[3],
+            !(1 << 28)
+        );
     }
 
     #[test]
     fn uefi_guests_can_trust_the_clocks() {
-        let clocks = Some(Clocks {
+        let platform = Platform::Uefi(Clocks {
             tsc_hz: 2_894_561_000,
             apic_hz: 200_000_000,
         });
-        let query = |f, i| topology(2, clocks, 1, f, i, [0x10; 4]);
+        let query = |f, i| topology(2, platform, 1, f, i, [0x10; 4]);
         let [last, b, c, d] = query(HYPERVISOR, 0);
         assert_eq!(last, CLOCKS);
         assert_eq!([b, c, d].map(u32::to_le_bytes).concat(), b"KVMKVMKVM\0\0\0");
@@ -221,8 +245,8 @@ mod tests {
         assert_eq!(query(7, 0), [0x10, 0x12, 0x10, 0x10]);
         assert_eq!(query(7, 1), [0x10; 4]);
         for leaf in [7, CLOCKS] {
-            assert!(leaves(whp::abi::WHvProcessorVendorIntel, true).contains(&leaf));
-            assert!(!leaves(whp::abi::WHvProcessorVendorIntel, false).contains(&leaf));
+            assert!(leaves(whp::abi::WHvProcessorVendorIntel, platform).contains(&leaf));
+            assert!(!leaves(whp::abi::WHvProcessorVendorIntel, Platform::Direct).contains(&leaf));
         }
         // It reads as 0 and stays 0. All other accesses fault.
         assert_eq!(msr(TSC_ADJUST, None), Some(0));

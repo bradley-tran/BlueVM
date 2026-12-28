@@ -356,6 +356,7 @@ fn live_edit() -> Result<()> {
         let vm = lib.create(
             "Edit".into(),
             iso.into(),
+            None,
             false,
             Firmware::Direct,
             bluevm_core::Resources {

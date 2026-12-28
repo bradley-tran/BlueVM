@@ -123,6 +123,7 @@ fn secondary(m: &Machine, id: u32, board: &Mutex<Board>, stop: &AtomicBool) -> R
     let vp = m.partition.vp(id);
     let mut runner = vp.runner();
     while !stop.load(Ordering::Acquire) {
+        wake(&vp, m)?;
         let exit = runner.run()?;
         if emulate(&vp, m, board, exit, stop)? {
             stop.store(true, Ordering::Release);
@@ -227,9 +228,7 @@ fn primary(
             if let Some(picture) = picture {
                 m.ram.frame(picture, &mut frame);
             } else if changed.is_none() {
-                frame.clear();
-                let pixels = w as usize * h as usize;
-                frame.extend(std::iter::repeat_n([0, 0, 0, 255], pixels).flatten());
+                blank(&mut frame, w as usize * h as usize);
             }
             tracing::trace!(visible = active, width = w, height = h, "presenting frame");
             present(w, h, changed, &mut frame);
@@ -267,6 +266,7 @@ fn primary(
             }
         }
 
+        wake(&vp, m)?;
         let exit = runner.run()?;
         match exit.reason {
             ExitReason::InterruptWindow(_) => {
@@ -281,6 +281,46 @@ fn primary(
         }
     }
     Ok(board.lock().unwrap().exit.unwrap_or(Exit::Off))
+}
+
+/// A black picture. This is not part of the generic function that needs it,
+/// because the debug runner would compile it without optimization and then take
+/// longer for a picture than there is until the next one.
+fn blank(frame: &mut Vec<u8>, pixels: usize) {
+    frame.clear();
+    frame.extend(std::iter::repeat_n([0, 0, 0, 255], pixels).flatten());
+}
+
+/// End the sleep of a vCPU that has an interrupt pending. The hypervisor does
+/// so by itself, but not for a Hyper-V timer that expires while the vCPU is not
+/// running, such as between two calls of `run`. Windows would then stand still
+/// until the next input.
+fn wake(vp: &Processor<'_>, m: &Machine) -> Result<()> {
+    /// `HLT`, which only ends if interrupts are on.
+    const HALTED: u64 = 1 << 1;
+    /// Windows read the register `HV_X64_MSR_GUEST_IDLE`.
+    const IDLE: u64 = 1 << 2;
+    const INTERRUPTS_ON: u64 = 1 << 9;
+    if !matches!(m.platform, topology::Platform::HyperV(_)) {
+        return Ok(());
+    }
+    let (activity, flags) = get_registers!(vp, [R::InternalActivityState, R::Rflags])?;
+    if activity & IDLE != 0 || activity & HALTED != 0 && flags & INTERRUPTS_ON != 0 {
+        let apic = vp.get_apic()?;
+        let word = |at: usize| u32::from_le_bytes(apic[at..at + 4].try_into().unwrap());
+        // Requested interrupts, 32 in each part. The upper half of a vector is
+        // its priority, and it must exceed that of the current task.
+        let highest = (0..8u32)
+            .rev()
+            .find_map(|i| match word(0x200 + i as usize * 16) {
+                0 => None,
+                bits => Some(i * 32 + bits.ilog2()),
+            });
+        if highest.is_some_and(|vector| vector >> 4 > word(0x80) >> 4 & 0xf) {
+            vp.set_register(R::InternalActivityState, activity & !(HALTED | IDLE))?;
+        }
+    }
+    Ok(())
 }
 
 /// `rep insb`, with which UEFI firmware reads its configuration. Handles one
@@ -392,7 +432,7 @@ fn emulate(
             // WHP has already advanced RIP past the APIC EOI write.
             board.lock().unwrap().eoi(eoi.InterruptVector);
         }
-        ExitReason::Cpuid(info) => topology::emulate(vp, m.cpus, m.clocks, info, next)?,
+        ExitReason::Cpuid(info) => topology::emulate(vp, m.cpus, m.platform, info, next)?,
         ExitReason::MsrAccess(info) => topology::emulate_msr(vp, info, next)?,
         ExitReason::Canceled | ExitReason::Halt => (),
         other => bail!("guest stopped at {:#x}: {other:?}", context.Rip),

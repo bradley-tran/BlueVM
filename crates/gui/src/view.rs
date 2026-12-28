@@ -188,7 +188,18 @@ fn downloads<'a>() -> Ui<'a> {
         images = images
             .push(row![info, download_link(image.download_url, "Download ISO")].align_y(Center));
     }
-    images.into()
+    let info = column![
+        text("Windows 11").size(15).font(strong()),
+        hint(format!(
+            "{} GiB RAM    ·    x64 ISO and license from Microsoft",
+            windows::DEFAULT_MEMORY_MIB / 1024
+        ))
+    ]
+    .spacing(2)
+    .width(Fill);
+    images
+        .push(row![info, download_link(windows::DOWNLOAD_PAGE, "Open website")].align_y(Center))
+        .into()
 }
 
 fn welcome<'a>() -> Ui<'a> {
@@ -481,7 +492,25 @@ impl App {
                 .align_y(Center),
             ));
         }
-        if !vm.installed {
+        if let Some(windows) = vm.windows.as_ref().filter(|_| !vm.installed) {
+            let disk = vm.disk_gib;
+            let mut guide = column![
+                text(format!(
+                    "Choose the edition that you have a license for, and the {disk} GiB disk. Windows restarts several times. BlueVM installs the drivers before the first sign-in and the guest tools right after it."
+                ))
+                .size(14),
+                text(windows::IMAGE_WARNING).size(14).style(text::warning),
+            ]
+            .spacing(7);
+            if let Some(custom) = &vm.custom_iso {
+                guide = guide.push(hint(format!("SHA-256  {}", custom.sha256)));
+            }
+            for path in [&vm.iso, &windows.drivers] {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                guide = guide.push(hint(name.into_owned()));
+            }
+            body = body.push(section('\u{e946}', "Install Windows", guide));
+        } else if !vm.installed {
             let disk = format!("the {} GiB virtual disk (/dev/vda)", vm.disk_gib);
             let (title, instructions) = match vm.installer_id {
                 InstallerId::Debian => (
@@ -538,6 +567,7 @@ impl App {
                 value(
                     "Audio",
                     match vm.audio {
+                        AudioMode::On if vm.windows.is_some() => "On    ·    HD Audio",
                         AudioMode::On => "On    ·    Virtio sound",
                         AudioMode::Off => "Off",
                     }
@@ -623,11 +653,17 @@ impl App {
         body = body.push(section('\u{e774}', "Network", net));
         let mut shared = Column::new().spacing(10);
         if vm.shares.is_empty() {
-            shared = shared.push(value("Folders", "None")).push(hint(
-                "Add host folders in Settings to share files at /mnt/shared.",
-            ));
+            shared = shared
+                .push(value("Folders", "None"))
+                .push(hint(match vm.windows {
+                    Some(_) => "Add host folders in Settings to share files with the guest.",
+                    None => "Add host folders in Settings to share files at /mnt/shared.",
+                }));
         } else {
-            shared = shared.push(value("Guest path", GUEST_SHARE_ROOT));
+            shared = shared.push(match vm.windows {
+                Some(_) => hint(windows::SHARES_NOTE),
+                None => value("Guest path", GUEST_SHARE_ROOT),
+            });
             for (i, share) in vm.shares.iter().enumerate() {
                 let mode = if share.read_only {
                     "Read-only"
@@ -977,21 +1013,49 @@ impl App {
         .spacing(8);
         if !usable {
             let reason = match f.firmware {
+                Firmware::Direct if f.is_windows() => windows::NEEDS_UEFI,
                 Firmware::Direct => bluevm_core::NEEDS_UEFI,
                 Firmware::Uefi => bluevm_core::NEEDS_DIRECT,
             };
             content = content.push(text(reason).size(13).style(text::danger));
         } else if f.firmware == Firmware::Uefi {
-            if detected.is_some_and(|d| !d.direct) {
+            if detected.is_some_and(|d| !d.direct && d.windows.is_none()) {
                 content = content.push(hint(bluevm_core::NEEDS_UEFI));
             }
-            content = content.push(
-                text(bluevm_core::UEFI_WARNING)
-                    .size(13)
-                    .style(text::warning),
-            );
+            let warning = match f.is_windows() {
+                true => windows::LICENSE_NOTE,
+                false => bluevm_core::UEFI_WARNING,
+            };
+            content = content.push(text(warning).size(13).style(text::warning));
         }
         (content.into(), usable)
+    }
+    /// Where the drivers for a new Windows guest are.
+    fn drivers(&self) -> Ui<'_> {
+        let image = &windows::DRIVERS;
+        column![
+            label("Windows drivers"),
+            row![
+                text_input("Path to ISO", &self.form.drivers)
+                    .on_input(Msg::Drivers)
+                    .size(15)
+                    .padding(8),
+                action("Browse…", Msg::PickDrivers).style(outline)
+            ]
+            .spacing(10),
+            row![
+                hint(format!(
+                    "{}    ·    {:.1} GB    ·    SHA-256 checked",
+                    image.filename,
+                    image.size_bytes as f64 / 1e9
+                )),
+                space().width(Fill),
+                download_link(image.download_url, "Download ISO")
+            ]
+            .align_y(Center),
+        ]
+        .spacing(8)
+        .into()
     }
     fn form_view(&self) -> Ui<'_> {
         let f = &self.form;
@@ -1030,11 +1094,7 @@ impl App {
                     "Independent disk with no snapshot history. Allow up to {} GiB of free space.",
                     f.disk
                 )))
-                .push(
-                    text(bluevm_core::CLONE_WARNING)
-                        .size(14)
-                        .style(text::warning),
-                );
+                .push(text(item.vm.clone_warning()).size(14).style(text::warning));
             if item.state != State::Stopped {
                 valid = false;
                 general = general.push(
@@ -1081,13 +1141,18 @@ impl App {
                 }
                 Some(Ok(Candidate::Custom(label))) if creating => {
                     valid &= f.allow_unverified;
+                    let media = f.detected().and_then(|image| image.windows.as_ref());
+                    let warning = match media {
+                        Some(_) => windows::IMAGE_WARNING,
+                        None => bluevm_core::UNVERIFIED_WARNING,
+                    };
+                    general = general.push(hint(format!("{label}    ·    Not a verified image")));
+                    if media.is_some_and(|media| !media.tested) {
+                        general =
+                            general.push(text(windows::UNTESTED).size(13).style(text::warning));
+                    }
                     general = general
-                        .push(hint(format!("{label}    ·    Not a verified image")))
-                        .push(
-                            text(bluevm_core::UNVERIFIED_WARNING)
-                                .size(13)
-                                .style(text::warning),
-                        )
+                        .push(text(warning).size(13).style(text::warning))
                         .push(
                             checkbox(f.allow_unverified)
                                 .label("Use this unverified image")
@@ -1102,7 +1167,7 @@ impl App {
                 }
                 _ => {
                     general = general.push(hint(if creating {
-                        "Choose a supported image or another Linux ISO.".into()
+                        "Choose a supported image, or an ISO of Windows 11 or another Linux.".into()
                     } else {
                         format!(
                             "Required image    {}",
@@ -1112,6 +1177,10 @@ impl App {
                         )
                     }));
                 }
+            }
+            if f.is_windows() {
+                valid &= !f.drivers.trim().is_empty();
+                general = general.push(rule::horizontal(1)).push(self.drivers());
             }
             if creating {
                 let (firmware, usable) = self.firmware();
@@ -1125,7 +1194,9 @@ impl App {
                         iced::widget::Row::with_children(
                             INSTALLERS
                                 .iter()
-                                .map(|image| download_link(image.download_url, image.name)),
+                                .map(|image| (image.download_url, image.name))
+                                .chain([(windows::DOWNLOAD_PAGE, "Windows 11")])
+                                .map(|(url, name)| download_link(url, name)),
                         )
                         .spacing(8)
                         .wrap(),
@@ -1186,10 +1257,7 @@ impl App {
         if let Some(w) = bluevm_core::cpu_warning(f.cpus) {
             hardware = hardware.push(text(w).size(14).style(text::warning))
         }
-        if let Some(id) = f.installer()
-            && let (Ok(resources), Ok(disk)) = (f.resources(), f.disk_size())
-            && let Some(warning) = id.warning(f.cpus, resources.memory_mib, disk)
-        {
+        if let Some(warning) = f.resource_warning() {
             hardware = hardware.push(text(warning).size(13).style(text::warning));
         }
         if let Err(e) = f.resources() {
@@ -1204,7 +1272,10 @@ impl App {
             hardware = hardware.push(hint(if creating {
                 "The sparse disk grows as the guest writes data."
             } else {
-                "A larger disk is ready to use after the next start. It cannot shrink again."
+                match f.is_windows() {
+                    true => "Extend the partition in Windows' Disk Management after the next start. The disk cannot shrink again.",
+                    false => "A larger disk is ready to use after the next start. It cannot shrink again.",
+                }
             }))
         } else {
             hardware = hardware.push(value("Virtual disk", format!("{} GiB", f.disk)))
@@ -1270,6 +1341,8 @@ impl App {
             column![
                 label("Clipboard sharing"),
                 hint(match f.clipboard {
+                    ClipboardMode::Bidirectional if f.is_windows() =>
+                        "Shares text and images both ways while the console is open.",
                     ClipboardMode::Bidirectional =>
                         "Shares text and images both ways while the console is open. Ubuntu includes spice-vdagent; Debian needs sudo apt install spice-vdagent.",
                     ClipboardMode::HostToGuest =>
@@ -1376,9 +1449,10 @@ impl App {
             .on_press_maybe((f.shares.len() < MAX_SHARES).then_some(Msg::AddShare));
         let mut shared = column![
             row![
-                container(hint(
-                    "Exposed under /mnt/shared/<name> inside the guest. New folders start read-only."
-                ))
+                container(hint(match f.is_windows() {
+                    true => windows::SHARES_NOTE,
+                    false => "Exposed under /mnt/shared/<name> inside the guest. New folders start read-only.",
+                }))
                 .width(Fill),
                 add_share
             ]

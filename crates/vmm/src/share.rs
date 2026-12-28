@@ -8,7 +8,10 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use async_channel::{Receiver, Sender, bounded};
 use bluevm_core::{SharedFolder, Vm, validate_shares};
-use fuse::{ReplySender, Request, Session};
+use fuse::{
+    ReplySender, Request, Session,
+    protocol::{FUSE_LOOKUP, fuse_in_header},
+};
 use std::{
     io::{self, IoSlice},
     sync::{Arc, Mutex},
@@ -20,6 +23,8 @@ const CHANNEL_CAPACITY: usize = 512;
 /// Holds validated shared-folder configuration across guest reboots.
 pub struct ShareSession {
     live: Mutex<Live>,
+    /// The guest shows all folders as one drive.
+    drive: bool,
 }
 
 struct Live {
@@ -51,6 +56,7 @@ impl ShareSession {
                 shares: vm.shares.clone(),
                 guest: Guest::Worker(None),
             }),
+            drive: vm.windows.is_some(),
         })
     }
 
@@ -94,7 +100,7 @@ impl ShareSession {
 
     pub(crate) fn device(&self, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Fs> {
         let mut live = lock(&self.live);
-        let fs = AggregateFs::new(&live.shares)?;
+        let fs = AggregateFs::new(&live.shares)?.with_drive(self.drive);
         let session = Session::new(fs.clone());
         let (cmd_tx, cmd_rx) = bounded(CHANNEL_CAPACITY);
         let (done_tx, done_rx) = bounded(CHANNEL_CAPACITY);
@@ -172,6 +178,19 @@ impl ReplySender for VecReplySender {
     }
 }
 
+/// The request's ID and the folder of a lookup of ".". Windows opens the root
+/// of its drive with it. Linux never asks for that name, and `fuse` refuses it.
+fn looks_up_itself(request: &[u8]) -> Option<(u64, u64)> {
+    let field = |at| {
+        Some(u64::from_le_bytes(
+            request.get(at..at + 8)?.try_into().ok()?,
+        ))
+    };
+    let lookup = request.get(4..8)? == FUSE_LOOKUP.to_le_bytes();
+    let itself = request.get(size_of::<fuse_in_header>()..)? == b".\0";
+    (lookup && itself).then_some((field(8)?, field(16)?))
+}
+
 fn worker_loop(
     fs: AggregateFs,
     session: Session,
@@ -203,9 +222,20 @@ fn worker_loop(
                 max_reply,
             } => {
                 let mut reply = VecReplySender::new(max_reply);
-                match Request::new(data.as_slice()) {
-                    Ok(req) => session.dispatch(req, &mut reply, None),
-                    Err(err) => tracing::warn!(%err, "invalid FUSE request"),
+                let itself = looks_up_itself(&data).filter(|_| session.is_initialized());
+                if let Some((unique, node)) = itself {
+                    let sent = match fs.lookup_itself(node) {
+                        Ok(entry) => reply.send_arg(unique, entry),
+                        Err(err) => reply.send_error(unique, err.value()),
+                    };
+                    if let Err(err) = sent {
+                        tracing::warn!(%err, "cannot answer a FUSE request");
+                    }
+                } else {
+                    match Request::new(data.as_slice()) {
+                        Ok(req) => session.dispatch(req, &mut reply, None),
+                        Err(err) => tracing::warn!(%err, "invalid FUSE request"),
+                    }
                 }
                 if done_tx
                     .send_blocking(FsDone {

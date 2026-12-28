@@ -6,6 +6,7 @@ use whp::{
     abi::{
         WHV_MEMORY_ACCESS_CONTEXT, WHV_VP_EXIT_CONTEXT, WHvMemoryAccessWrite,
         WHvTranslateGvaFlagValidateExecute, WHvTranslateGvaFlagValidateRead,
+        WHvTranslateGvaFlagValidateWrite,
     },
 };
 
@@ -32,6 +33,7 @@ const FLAG_CF: u64 = 1 << 0;
 const FLAG_PF: u64 = 1 << 2;
 const FLAG_ZF: u64 = 1 << 6;
 const FLAG_SF: u64 = 1 << 7;
+const FLAG_DF: u64 = 1 << 10;
 const FLAG_OF: u64 = 1 << 11;
 
 #[derive(Debug, Clone, Copy)]
@@ -95,9 +97,24 @@ enum Op {
     AluMemImm { op: AluOp, imm: u64, size: usize },
 }
 
+/// `movs` and `stos`. They work on memory only, and `rep` repeats them.
+#[derive(Debug, Clone, Copy)]
+struct Row {
+    /// Read each value from `[rsi]`, or else use `rax`.
+    copy: bool,
+    repeat: bool,
+    size: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Action {
+    One(Op),
+    Row(Row),
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Decoded {
-    op: Op,
+    action: Action,
     len: usize,
 }
 
@@ -207,12 +224,15 @@ fn decode(bytes: &[u8], mode: Mode) -> Result<Decoded> {
     let mut pos = 0usize;
     let mut op_override = false;
     let mut addr_override = false;
+    let mut repeat = false;
+    let mut segment = false;
     let mut rex: Option<u8> = None;
 
     while pos < bytes.len() {
         let b = bytes[pos];
         match b {
             0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0xf0 => {
+                segment |= matches!(b, 0x64 | 0x65);
                 pos += 1;
             }
             0x66 => {
@@ -224,6 +244,7 @@ fn decode(bytes: &[u8], mode: Mode) -> Result<Decoded> {
                 pos += 1;
             }
             0xf2 | 0xf3 => {
+                repeat = true;
                 pos += 1;
             }
             0x40..=0x4f if mode.is_64 => {
@@ -267,6 +288,22 @@ fn decode(bytes: &[u8], mode: Mode) -> Result<Decoded> {
     };
 
     let opcode = read_u8(bytes, &mut pos)?;
+    if let 0xa4 | 0xa5 | 0xaa | 0xab = opcode {
+        // Elsewhere, segments would change the addresses.
+        ensure!(
+            addr_size == 8 && !segment,
+            "unsupported form of MMIO opcode {opcode:#x}"
+        );
+        let row = Row {
+            copy: opcode < 0xa8,
+            repeat,
+            size: if opcode & 1 == 0 { 1 } else { op_size },
+        };
+        return Ok(Decoded {
+            action: Action::Row(row),
+            len: pos,
+        });
+    }
     let op = match opcode {
         0x88 => {
             let modrm = skip_modrm_mem(bytes, &mut pos, addr_size)?;
@@ -484,7 +521,10 @@ fn decode(bytes: &[u8], mode: Mode) -> Result<Decoded> {
         other => bail!("unsupported MMIO opcode {other:#x}"),
     };
 
-    Ok(Decoded { op, len: pos })
+    Ok(Decoded {
+        action: Action::One(op),
+        len: pos,
+    })
 }
 
 fn mask(size: usize) -> u64 {
@@ -587,8 +627,87 @@ fn eval_alu(op: AluOp, lhs: u64, rhs: u64, size: usize, rflags: &mut u64) -> Opt
     }
 }
 
+/// Move the next values of a row. `memory` takes virtual addresses. Return
+/// whether the instruction is complete, or else it starts again.
+fn execute_row(
+    row: Row,
+    gps: &mut [u64; 16],
+    rflags: u64,
+    mut memory: impl FnMut(u64, &mut [u8], bool) -> Result<()>,
+) -> Result<bool> {
+    const RAX: usize = 0;
+    const RCX: usize = 1;
+    const RSI: usize = 6;
+    const RDI: usize = 7;
+    /// Interrupts wait for this many values at most.
+    const BATCH: u64 = 512;
+    let step = match rflags & FLAG_DF {
+        0 => row.size as u64,
+        _ => (row.size as u64).wrapping_neg(),
+    };
+    let count = if row.repeat { gps[RCX] } else { 1 };
+    for _ in 0..count.min(BATCH) {
+        let mut value = gps[RAX].to_le_bytes();
+        let value = &mut value[..row.size];
+        if row.copy {
+            memory(gps[RSI], value, false)?;
+            gps[RSI] = gps[RSI].wrapping_add(step);
+        }
+        memory(gps[RDI], value, true)?;
+        gps[RDI] = gps[RDI].wrapping_add(step);
+    }
+    if row.repeat {
+        gps[RCX] -= count.min(BATCH);
+    }
+    Ok(count <= BATCH)
+}
+
+/// Access a virtual address, which can be RAM or a device. `last` remembers a
+/// page and its place for reading and writing.
+fn access(
+    vp: &Processor<'_>,
+    ram: &Ram,
+    last: &mut [Option<(u64, u64)>; 2],
+    gva: u64,
+    data: &mut [u8],
+    write: bool,
+    bus: &mut impl FnMut(u64, &mut [u8], bool) -> Result<()>,
+) -> Result<()> {
+    // A value in RAM can lie in two pages.
+    let first = data.len().min((0x1000 - (gva & 0xfff)) as usize);
+    let (here, next) = data.split_at_mut(first);
+    for (gva, data) in [(gva, here), (gva.wrapping_add(first as u64), next)] {
+        if data.is_empty() {
+            continue;
+        }
+        let (page, offset) = (gva & !0xfff, gva & 0xfff);
+        let last = &mut last[usize::from(write)];
+        let place = match *last {
+            Some((known, place)) if known == page => place,
+            _ => {
+                let flags = match write {
+                    true => WHvTranslateGvaFlagValidateWrite,
+                    false => WHvTranslateGvaFlagValidateRead,
+                };
+                let place = vp
+                    .translate_gva(page, flags)?
+                    .map_err(|code| anyhow::anyhow!("no memory at {gva:#x}: {code:?}"))?;
+                *last = Some((page, place));
+                place
+            }
+        };
+        let gpa = place + offset;
+        match (ram.check_range(gpa, data.len()), write) {
+            (Err(_), _) => bus(gpa, data, write)?,
+            (Ok(()), true) => ram.put(gpa, data)?,
+            (Ok(()), false) => ram.get(gpa, data)?,
+        }
+    }
+    Ok(())
+}
+
 fn execute(
-    decoded: Decoded,
+    op: Op,
     gpa: u64,
     gps: &mut [u64; 16],
     rflags: &mut u64,
@@ -606,7 +725,7 @@ fn execute(
         bus(gpa, &mut buf[..size], true)
     };
     let mut dirty_reg = None;
-    match decoded.op {
+    match op {
         Op::StoreReg {
             reg,
             high_byte,
@@ -691,40 +810,62 @@ fn execute(
     Ok((dirty_reg, *rflags != old_flags))
 }
 
-fn fetch_instruction(
+/// The longest instruction of the processor.
+const LONGEST: usize = 15;
+
+/// Read the rest of an instruction at `start`, page by page. It ends early if
+/// there is nothing behind the bytes that are already there.
+fn complete(
+    bytes: &mut Vec<u8>,
+    start: u64,
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<()>,
+) -> Result<()> {
+    while bytes.len() < LONGEST {
+        let at = start.wrapping_add(bytes.len() as u64);
+        let len = (LONGEST - bytes.len()).min(0x1000 - (at & 0xfff) as usize);
+        let mut part = [0; LONGEST];
+        match read(at, &mut part[..len]) {
+            Ok(()) => bytes.extend_from_slice(&part[..len]),
+            Err(_) if !bytes.is_empty() => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Find out what the guest wants to do. WHP passes on the instruction, but only
+/// up to the end of its first page, or nothing at all.
+fn fetch(
     vp: &Processor<'_>,
     ram: &Ram,
     ctx: &WHV_VP_EXIT_CONTEXT,
     mem: &WHV_MEMORY_ACCESS_CONTEXT,
-) -> Result<(Vec<u8>, usize)> {
-    if mem.InstructionByteCount > 0 {
-        let count = usize::from(mem.InstructionByteCount).min(mem.InstructionBytes.len());
-        return Ok((mem.InstructionBytes[..count].to_vec(), count));
+) -> Result<Decoded> {
+    let mode = Mode::from_ctx(ctx);
+    let count = usize::from(mem.InstructionByteCount).min(mem.InstructionBytes.len());
+    let mut bytes = mem.InstructionBytes[..count].to_vec();
+    if let Ok(decoded) = decode(&bytes, mode) {
+        return Ok(decoded);
     }
-    let gva_base = if ctx.ExecutionState.EferLma() && (ctx.Cs.Attributes & (1 << 13)) != 0 {
-        ctx.Rip
-    } else {
-        ctx.Cs.Base.wrapping_add(ctx.Rip)
+    let start = match mode.is_64 {
+        true => ctx.Rip,
+        false => ctx.Cs.Base.wrapping_add(ctx.Rip),
     };
-    let mut out = Vec::with_capacity(15);
-    while out.len() < 15 {
-        let gva = gva_base.wrapping_add(out.len() as u64);
-        let page_rem = (0x1000 - (gva & 0xfff)) as usize;
-        let take = (15 - out.len()).min(page_rem);
-        let gpa = match vp.translate_gva(
-            gva,
-            WHvTranslateGvaFlagValidateRead | WHvTranslateGvaFlagValidateExecute,
-        )? {
-            Ok(gpa) => gpa,
-            Err(_) if !out.is_empty() => break,
-            Err(code) => bail!("failed to translate instruction GVA {gva:#x}: {code:?}"),
-        };
-        let mut chunk = [0u8; 15];
-        ram.get(gpa, &mut chunk[..take])?;
-        out.extend_from_slice(&chunk[..take]);
-    }
-    let n = out.len();
-    Ok((out, n))
+    complete(&mut bytes, start, |gva, part| {
+        let flags = WHvTranslateGvaFlagValidateRead | WHvTranslateGvaFlagValidateExecute;
+        let gpa = vp
+            .translate_gva(gva, flags)?
+            .map_err(|code| anyhow::anyhow!("no instruction at {gva:#x}: {code:?}"))?;
+        ram.get(gpa, part)
+    })?;
+    decode(&bytes, mode).map_err(|e| {
+        let is_write = mem.AccessInfo.AccessType() == WHvMemoryAccessWrite;
+        anyhow::anyhow!(
+            "MMIO decode failed at rip={:#x} gpa={:#x} write={is_write} bytes={bytes:02x?}: {e}",
+            ctx.Rip,
+            mem.Gpa,
+        )
+    })
 }
 
 pub fn emulate(
@@ -734,18 +875,7 @@ pub fn emulate(
     mem: &WHV_MEMORY_ACCESS_CONTEXT,
     mut bus: impl FnMut(u64, &mut [u8], bool) -> Result<()>,
 ) -> Result<()> {
-    let mode = Mode::from_ctx(ctx);
-    let (bytes, _) = fetch_instruction(vp, ram, ctx, mem)?;
-    let decoded = decode(&bytes, mode).map_err(|e| {
-        let is_write = mem.AccessInfo.AccessType() == WHvMemoryAccessWrite;
-        anyhow::anyhow!(
-            "MMIO decode failed at rip={:#x} gpa={:#x} write={is_write} bytes={:02x?}: {e}",
-            ctx.Rip,
-            mem.Gpa,
-            bytes
-        )
-    })?;
-
+    let decoded = fetch(vp, ram, ctx, mem)?;
     let mut names = [R::Rax.as_abi(); 16];
     let mut values = [whp::abi::WHV_REGISTER_VALUE::default(); 16];
     for (i, reg) in GP_REGS.iter().enumerate() {
@@ -758,7 +888,20 @@ pub fn emulate(
     }
     let mut rflags = ctx.Rflags;
 
-    let (dirty_reg, flags_dirty) = execute(decoded, mem.Gpa, &mut gps, &mut rflags, &mut bus)?;
+    let op = match decoded.action {
+        Action::One(op) => op,
+        Action::Row(row) => {
+            let mut last = [None; 2];
+            let done = execute_row(row, &mut gps, rflags, |gva, data, write| {
+                access(vp, ram, &mut last, gva, data, write, &mut bus)
+            })?;
+            let len = if done { decoded.len as u64 } else { 0 };
+            let registers = [R::Rcx, R::Rsi, R::Rdi, R::Rip].map(|r| r.as_abi());
+            let values = [gps[1], gps[6], gps[7], ctx.Rip.wrapping_add(len)];
+            return Ok(vp.set_registers(&registers, &values.map(|v| v.as_abi()))?);
+        }
+    };
+    let (dirty_reg, flags_dirty) = execute(op, mem.Gpa, &mut gps, &mut rflags, &mut bus)?;
 
     let next_rip = ctx.Rip.wrapping_add(decoded.len as u64);
     let mut out_names = Vec::with_capacity(3);
@@ -800,7 +943,10 @@ mod tests {
         mem: &mut [u8],
     ) -> usize {
         let decoded = decode(bytes, mode).unwrap();
-        execute(decoded, 0, gps, rflags, |_, data, write| {
+        let Action::One(op) = decoded.action else {
+            panic!("not a single value")
+        };
+        execute(op, 0, gps, rflags, |_, data, write| {
             if write {
                 mem[..data.len()].copy_from_slice(data);
             } else {
@@ -985,5 +1131,89 @@ mod tests {
         );
         assert_eq!(gps[1], 0xff);
         assert_eq!(mem[0], 0x22);
+    }
+
+    /// Windows copies the registers of a device this way.
+    #[test]
+    fn an_instruction_can_continue_on_the_next_page() {
+        // mov eax, dword ptr [rax+0x24], as Windows has it at the end of a page
+        let start = 0xffff_f807_5407_4ffe_u64;
+        let memory = |at: u64, part: &mut [u8]| {
+            assert_eq!(at & 0xfff, 0, "the first page is known");
+            assert_eq!(part.len(), 13);
+            part.fill(0xcc);
+            part[0] = 0x24;
+            Ok(())
+        };
+        let mut bytes = vec![0x8b, 0x40];
+        assert!(decode(&bytes, M64).is_err());
+        complete(&mut bytes, start, memory).unwrap();
+        assert_eq!(bytes.len(), LONGEST);
+        assert_eq!(decode(&bytes, M64).unwrap().len, 3);
+
+        // Everything is missing, and there are two pages to read.
+        let mut parts = vec![];
+        let mut bytes = vec![];
+        let read = |at: u64, part: &mut [u8]| {
+            parts.push((at & 0xfff, part.len()));
+            Ok(())
+        };
+        complete(&mut bytes, start, read).unwrap();
+        assert_eq!(parts, [(0xffe, 2), (0, 13)]);
+
+        // Without a second page, the bytes of the first one have to do.
+        let mut bytes = vec![0x89, 0x18];
+        complete(&mut bytes, start, |_, _| bail!("no memory")).unwrap();
+        assert_eq!(decode(&bytes, M64).unwrap().len, 2);
+        assert!(complete(&mut vec![], start, |_, _| bail!("no memory")).is_err());
+    }
+
+    #[test]
+    fn rows_of_values() {
+        let mut memory: Vec<u8> = (0..=255).cycle().take(8192).collect();
+        let mut run = |bytes: &[u8], gps: &mut [u64; 16], flags| {
+            let decoded = decode(bytes, M64).unwrap();
+            let Action::Row(row) = decoded.action else {
+                panic!("not a row")
+            };
+            let mut exits = 1;
+            while !execute_row(row, gps, flags, |at, data, write| {
+                let place = &mut memory[at as usize..][..data.len()];
+                match write {
+                    true => place.copy_from_slice(data),
+                    false => data.copy_from_slice(place),
+                }
+                Ok(())
+            })
+            .unwrap()
+            {
+                exits += 1;
+            }
+            (decoded.len, exits)
+        };
+        let mut gps = [0; 16];
+        // rep movsd
+        (gps[1], gps[6], gps[7]) = (1000, 4, 4096);
+        assert_eq!(run(&[0xf3, 0xa5], &mut gps, 2), (2, 2));
+        assert_eq!((gps[1], gps[6], gps[7]), (0, 4004, 8096));
+        // Without rep, rcx stays as it is.
+        gps[1] = 77;
+        assert_eq!(run(&[0x48, 0xa5], &mut gps, 2), (2, 1));
+        assert_eq!((gps[1], gps[6], gps[7]), (77, 4012, 8104));
+        // rep stosw, backwards
+        (gps[0], gps[1], gps[7]) = (0x1234_abcd, 3, 100);
+        assert_eq!(run(&[0xf3, 0x66, 0xab], &mut gps, 2 | FLAG_DF), (3, 1));
+        assert_eq!((gps[1], gps[7]), (0, 94));
+        // rep movsb of nothing
+        assert_eq!(run(&[0xf3, 0xa4], &mut gps, 2), (2, 1));
+        assert_eq!((gps[6], gps[7]), (4012, 94));
+
+        assert!((0..4000).all(|i| memory[4096 + i] == (i + 4) as u8));
+        assert_eq!(memory[96..102], [0xcd, 0xab, 0xcd, 0xab, 0xcd, 0xab]);
+        assert_eq!((memory[95], memory[102]), (95, 102));
+        for unsupported in [&[0x64, 0xa5][..], &[0x67, 0xa5]] {
+            assert!(decode(unsupported, M64).is_err());
+        }
+        assert!(decode(&[0xa5], M32).is_err());
     }
 }

@@ -13,13 +13,15 @@ use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
 
 /// Change this whenever a saved device or the file layout changes. Guest
 /// memory is only valid together with exactly these devices.
-const NEWEST_FORMAT: u32 = 4;
+const NEWEST_FORMAT: u32 = 5;
 /// v0.16 and v0.17. Everything that their states lack has a default.
 const OLDEST_FORMAT: u32 = 2;
 /// What v0.18 and newer write for a VM without firmware.
 pub const DIRECT: u32 = 3;
 /// v0.21 with the devices of UEFI firmware.
 pub const UEFI: u32 = 4;
+/// v0.22 with a Windows guest: Hyper-V features and SATA drives.
+pub const WINDOWS: u32 = 5;
 const MAGIC: [u8; 8] = *b"BLUEVMST";
 const PAGE: usize = 4096;
 const CHUNK_PAGES: usize = 1024;

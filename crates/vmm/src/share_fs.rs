@@ -357,6 +357,7 @@ pub(crate) struct AggregateFs {
     /// By slot. Never locked before the state.
     volumes: Arc<RwLock<BTreeMap<usize, Arc<ShareVolume>>>>,
     state: Arc<Mutex<FsState>>,
+    drive: bool,
 }
 
 impl AggregateFs {
@@ -366,9 +367,31 @@ impl AggregateFs {
         let fs = Self {
             volumes: Default::default(),
             state: Arc::new(Mutex::new(FsState::new())),
+            drive: false,
         };
         fs.update(shares, volumes);
         Ok(fs)
+    }
+
+    /// Windows has one drive for all folders. It reports an error for a drive
+    /// without a size, and copies nothing to one without free space. So the
+    /// drive gets the numbers of the folder with the most free space.
+    pub(crate) fn with_drive(self, drive: bool) -> Self {
+        Self { drive, ..self }
+    }
+
+    fn root_statfs(&self) -> fuse_kstatfs {
+        let empty = |blocks| fuse_kstatfs::new(blocks, 0, 0, 0, 0, 512, 255, 512);
+        if !self.drive {
+            return empty(0);
+        }
+        let volumes = self.volumes.read().unwrap().clone();
+        let stats = volumes
+            .values()
+            .filter_map(|vol| vol.volume.stat_fs(Path::new("")).ok());
+        stats
+            .max_by_key(|stat| u128::from(stat.available_block_count) * stat.block_size as u128)
+            .map_or_else(|| empty(1), |stat| statfs_to_fuse(&stat))
     }
 
     /// Switch to other folders between two requests. `opened` contains those
@@ -624,6 +647,25 @@ impl AggregateFs {
             ATTRIBUTE_TIMEOUT,
             stat_to_fuse_attr(stat, guest_ino),
         ))
+    }
+
+    /// The lookup of a folder's name for itself.
+    pub(crate) fn lookup_itself(&self, node_id: u64) -> lx::Result<fuse_entry_out> {
+        if node_id == FUSE_ROOT_ID {
+            return Ok(fuse_entry_out::new(
+                FUSE_ROOT_ID,
+                ENTRY_TIMEOUT,
+                ATTRIBUTE_TIMEOUT,
+                self.synthetic_root_attr(),
+            ));
+        }
+        let (vol_idx, path, _) = self.get_inode(node_id)?;
+        let vol = self.volume(vol_idx)?;
+        let stat = vol.volume.lstat(&path)?;
+        if stat.mode & lx::S_IFMT != lx::S_IFDIR {
+            return Err(lx::Error::ENOTDIR);
+        }
+        self.entry_for_stat(&vol, path, &stat)
     }
 
     fn lookup_share_root(&self, vol: &ShareVolume) -> lx::Result<fuse_entry_out> {
@@ -1216,7 +1258,7 @@ impl Fuse for AggregateFs {
 
     fn statfs(&self, request: &Request) -> lx::Result<fuse_kstatfs> {
         if request.node_id() == FUSE_ROOT_ID {
-            return Ok(fuse_kstatfs::new(0, 0, 0, 0, 0, 512, 255, 512));
+            return Ok(self.root_statfs());
         }
         let (vol_idx, rel_path, _) = self.get_inode(request.node_id())?;
         Ok(statfs_to_fuse(
