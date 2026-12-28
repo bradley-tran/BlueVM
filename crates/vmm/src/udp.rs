@@ -48,7 +48,7 @@ pub struct Relay {
 }
 
 /// The Internet checksum over 16-bit words.
-fn checksum(parts: &[&[u8]]) -> u16 {
+pub fn checksum(parts: &[&[u8]]) -> u16 {
     // Only the last part can have an odd length.
     let words = parts.iter().flat_map(|part| part.chunks(2));
     let mut sum: u32 = words
@@ -259,6 +259,16 @@ pub mod tests {
         let datagram = Datagram {
             source: (GUEST.1, from),
             target: (GATEWAY.1, to),
+            payload,
+        };
+        datagram.frame(GUEST.0, GATEWAY.0)
+    }
+
+    /// A packet from the guest through the gateway to any address.
+    pub fn to_address(target: (Ipv4Addr, u16), payload: &[u8]) -> Vec<u8> {
+        let datagram = Datagram {
+            source: (GUEST.1, 1000),
+            target,
             payload,
         };
         datagram.frame(GUEST.0, GATEWAY.0)
