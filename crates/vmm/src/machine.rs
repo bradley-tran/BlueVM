@@ -92,6 +92,9 @@ impl Ram {
         // SAFETY: both the start and end were checked against the allocation.
         Ok(unsafe { self.base.as_ptr().add(offset) })
     }
+    pub fn check_range(&self, addr: u64, len: usize) -> Result<()> {
+        self.ptr(addr, len).map(|_| ())
+    }
     pub fn put(&self, addr: u64, data: &[u8]) -> Result<()> {
         // SAFETY: device buffers live outside guest memory, and the vCPU is stopped.
         unsafe {

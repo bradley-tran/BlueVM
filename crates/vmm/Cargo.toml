@@ -7,8 +7,12 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-channel.workspace = true
 bluevm-core.workspace = true
+consomme.workspace = true
 ext4-view.workspace = true
+pal_async.workspace = true
+socket2.workspace = true
 tracing.workspace = true
 whp.workspace = true
 windows-sys.workspace = true

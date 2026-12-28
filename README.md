@@ -7,9 +7,9 @@ BlueVM is an experimental Windows 11 x64 virtual machine manager. Its Rust engin
 1. Enable CPU virtualization in firmware. Run `optionalfeatures.exe`, select **Windows Hypervisor Platform**, then restart Windows if prompted.
 2. Extract the Windows x64 ZIP. Keep `bluevm-gui.exe`, `bluevm.exe` and `bluevm-runner.exe` together. From PowerShell in that folder, run `.\bluevm.exe doctor`. This executes a tiny guest and checks its serial output.
 3. Download [Debian Live 13.8.0 Xfce amd64](https://cdimage.debian.org/debian-cd/13.8.0-live/amd64/iso-hybrid/debian-live-13.8.0-amd64-xfce.iso) from Debian. Older images may move to the [Debian CD archive](https://cdimage.debian.org/mirror/cdimage/archive/). BlueVM checks the file size and SHA-256 before use. This is the only supported installer.
-4. Open **bluevm-gui.exe**, choose **New VM**, name the VM, and browse to the ISO. The defaults are 4 GiB RAM and a 32 GiB sparse RAW disk on NTFS. Leave enough free host space for the disk to grow. Choose **Create VM**, then **Start VM**.
+4. Open **bluevm-gui.exe**, choose **New VM**, name the VM, and browse to the ISO. The defaults are 4 GiB RAM, a 32 GiB sparse RAW disk on NTFS and IPv4 NAT. Choose **Network → Off** for an offline VM. Leave enough free host space for the disk to grow. Choose **Create VM**, then **Start VM**.
 5. Wait for the live Xfce desktop. Click inside the console to capture input. Press **Right Ctrl** to release it. Double-click **Install Debian**. In the partitioning step, check that the target is the new virtual disk `/dev/vda`. Choose **Erase disk** on that disk. Keep the default unencrypted ext4 layout. The read-only `/dev/vdb` is the installer.
-6. Complete the installer offline and restart or shut down. On the next start, BlueVM reads the installed kernel and initrd from the root partition. The ISO is no longer needed. A file created in the installed system persists across shutdowns. Files in the live session are temporary.
+6. Complete the installer and restart or shut down. On the next start, BlueVM reads the installed kernel and initrd from the root partition. The ISO is no longer needed. A file created in the installed system persists across shutdowns. Files in the live session are temporary.
 
 Expected [SHA-256](https://cdimage.debian.org/debian-cd/13.8.0-live/amd64/iso-hybrid/SHA256SUMS) for `debian-live-13.8.0-amd64-xfce.iso`
 
@@ -36,10 +36,35 @@ Closing either window or exiting the CLI leaves the VM running in the current Wi
 
 Use `stop Debian --force` only when necessary. It cuts power and can lose guest data. `delete Debian` permanently removes a stopped VM and its disk after name confirmation. `--yes` skips the prompt.
 
+## Networking
+
+New VMs use **NAT** from the first live boot. **VMs created with v0.1 stay offline** until you enable NAT. Shut down the VM before changing **Settings → Network**. **Off** removes the adapter and disables all saved forwards. You can also select `--network nat` or `--network off` during CLI creation.
+
+Each VM has its own virtual Ethernet network. DHCP assigns `10.0.2.2/24` with gateway `10.0.2.1`. [OpenVMM Consomme](https://openvmm.dev/guide/reference/backends/consomme.html) uses Windows sockets for outbound IPv4 traffic and provides DNS. No additional network driver or virtual switch is required. Guests can reach LAN services accessible through the host. Choose **Off** for workloads that should have no network access.
+
+### Connect from Windows over SSH
+
+1. In **New VM** or **Settings**, choose **NAT** and **Add TCP forward**. Enter host port `2222` and guest port `22`. Save and start the VM.
+2. In the installed Debian guest, run `sudo apt update`, then `sudo apt install openssh-server`. Check the service with `systemctl status ssh`.
+3. From Windows, run `ssh -p 2222 username@127.0.0.1` with your Debian login name.
+
+The CLI also accepts repeated `--forward HOST:GUEST` options on `create` and `network`. Supplying rules replaces the entire list. Changing the mode alone preserves the list.
+
+```powershell
+.\bluevm.exe network Debian nat --forward 2222:22 --forward 8080:80
+.\bluevm.exe info Debian --json
+.\bluevm.exe network Debian off
+.\bluevm.exe network Debian nat
+.\bluevm.exe network Debian nat --clear-forwards
+```
+
+Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local processes can connect, so use authentication on guest services. Ports must be 1–65535, with unique host ports and unique guest ports per VM. Choose different host ports for concurrently running VMs. A busy port stops startup and the error identifies the rule to change. The runner keeps its ports across guest restarts and releases them on exit.
+
 ## Limits and troubleshooting
 
 - BlueVM directly boots Linux with one CPU, a fixed 1280×720 software framebuffer, PS/2 input and virtio-pci block devices. The console scales the display to fit its window.
-- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, networking, GPU acceleration, audio, USB, snapshots and saved memory are outside v0.1.
+- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, GPU acceleration, audio, USB, snapshots and saved memory are outside v0.2.
+- Networking supports IPv4 NAT and local TCP forwards. IPv6 forwarding, UDP port forwards, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside Debian, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.
 - A first boot can take several minutes on slower hosts. If the display stays blank, check `serial.log` and `last-error.txt` in the directory reported by `info`. Set `RUST_LOG=info` before starting for more detail in `runner.log`.
 - The default library is `%LOCALAPPDATA%\BlueVM\VMs\<uuid>`. Set `BLUEVM_HOME` in both clients to use a different parent of `VMs`. Settings and deletion require a stopped VM. Windows releases the runner's file locks on process exit.
@@ -59,16 +84,18 @@ cargo test --workspace --locked
 .\scripts\package.ps1
 ```
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.1.0-windows-x64.zip` with binaries, source, lockfile, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.2.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
-On a WHP host with at least 4 GiB free RAM, run the hardware tests separately. The live test uses a temporary sparse disk, verifies that both devices appear, checks framebuffer output, and waits for systemd.
+On a WHP host with at least 4 GiB free RAM, run the hardware tests separately. The live tests boot with NAT and Off using temporary sparse disks. They check the network adapter, both block devices, framebuffer output and systemd startup.
 
 ```powershell
 $env:BLUEVM_TEST_ISO = (Resolve-Path .\debian-live-13.8.0-amd64-xfce.iso).Path
-cargo test --locked -p bluevm-vmm --lib -- --include-ignored
+cargo test --locked -p bluevm-vmm --lib -- --include-ignored --test-threads=1
 ```
 
 For release validation, install the reference ISO, close and reopen the console from the other client, and test keyboard and mouse capture. After installation, shut down and make the ISO unavailable. Start from disk, create a file in the guest, shut down again, and verify its contents on the next boot.
+
+With NAT enabled, check DNS, load an HTTPS page, and follow the SSH example above. Restart and reconnect. Run a second VM with a different host port, then check that reusing a busy port fails cleanly. Verify that a v0.1 VM starts offline and that switching a VM to **Off** removes the adapter.
 
 ## Code organization
 

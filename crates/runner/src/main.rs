@@ -101,9 +101,11 @@ fn run() -> Result<()> {
         }
         let _completion = Completion(worker.clone());
         let result = (|| {
+            let network = bluevm_vmm::NetworkSession::new(&lease.vm)?;
             loop {
                 let exit = bluevm_vmm::run(
                     &mut lease,
+                    &network,
                     &rx,
                     |frame| {
                         // Keep one latest frame. A static desktop should not

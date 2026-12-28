@@ -4,7 +4,7 @@ mod tests;
 mod view;
 use anyhow::{Context, Result};
 use bluevm_core::{
-    Library, Uuid, Vm,
+    Forward, Library, Network, NetworkMode, Uuid, Vm,
     control::{self, Action},
 };
 use iced::{Subscription, Task, Theme, widget::image};
@@ -70,6 +70,25 @@ struct Form {
     iso: String,
     ram: String,
     disk: String,
+    mode: NetworkMode,
+    forwards: Vec<(String, String)>,
+}
+impl Form {
+    fn network(&self) -> Result<Network> {
+        let network = Network {
+            mode: self.mode,
+            forwards: self
+                .forwards
+                .iter()
+                .enumerate()
+                .map(|(i, (host, guest))| {
+                    Forward::parse(host, guest).with_context(|| format!("TCP forward {}", i + 1))
+                })
+                .collect::<Result<_>>()?,
+        };
+        network.validate()?;
+        Ok(network)
+    }
 }
 impl Default for Form {
     fn default() -> Self {
@@ -78,6 +97,8 @@ impl Default for Form {
             iso: String::new(),
             ram: "4096".into(),
             disk: "32".into(),
+            mode: NetworkMode::Nat,
+            forwards: vec![],
         }
     }
 }
@@ -106,6 +127,11 @@ enum Msg {
     Iso(String),
     Ram(String),
     Disk(String),
+    Network(NetworkMode),
+    AddForward,
+    RemoveForward(usize),
+    HostPort(usize, String),
+    GuestPort(usize, String),
     Pick,
     Picked(Option<PathBuf>),
     Start,
@@ -254,6 +280,14 @@ impl App {
                         iso: i.vm.iso.display().to_string(),
                         ram: i.vm.memory_mib.to_string(),
                         disk: i.vm.disk_gib.to_string(),
+                        mode: i.vm.network.mode,
+                        forwards: i
+                            .vm
+                            .network
+                            .forwards
+                            .iter()
+                            .map(|f| (f.host.to_string(), f.guest.to_string()))
+                            .collect(),
                     }
                 }
             }
@@ -261,6 +295,21 @@ impl App {
             Msg::Iso(v) => self.form.iso = v,
             Msg::Ram(v) => self.form.ram = v,
             Msg::Disk(v) => self.form.disk = v,
+            Msg::Network(mode) => self.form.mode = mode,
+            Msg::AddForward => self.form.forwards.push(Default::default()),
+            Msg::RemoveForward(i) if i < self.form.forwards.len() => {
+                self.form.forwards.remove(i);
+            }
+            Msg::HostPort(i, v) => {
+                if let Some(rule) = self.form.forwards.get_mut(i) {
+                    rule.0 = v;
+                }
+            }
+            Msg::GuestPort(i, v) => {
+                if let Some(rule) = self.form.forwards.get_mut(i) {
+                    rule.1 = v;
+                }
+            }
             Msg::Pick => {
                 return Task::perform(
                     async {
@@ -302,11 +351,13 @@ impl App {
                             return blocking(move || {
                                 let lib = Library::open()?;
                                 if page == Page::Create {
+                                    let network = form.network()?;
                                     let vm = lib.create(
                                         form.name,
                                         form.iso.into(),
                                         form.ram.parse().context("Enter memory in MiB")?,
                                         form.disk.parse().context("Enter disk size in GiB")?,
+                                        network,
                                     )?;
                                     return Ok((
                                         vm.id,
@@ -318,9 +369,15 @@ impl App {
                                     lib.delete(id)?;
                                     Ok((id, "VM and disk deleted.".into()))
                                 } else {
+                                    let network = form.network()?;
                                     let iso = PathBuf::from(form.iso);
                                     let changed = lib.get(id)?.iso != iso;
-                                    lib.settings(id, form.ram.parse()?, changed.then_some(iso))?;
+                                    lib.settings(
+                                        id,
+                                        form.ram.parse()?,
+                                        changed.then_some(iso),
+                                        network,
+                                    )?;
                                     Ok((id, "Settings saved.".into()))
                                 }
                             })

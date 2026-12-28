@@ -21,6 +21,7 @@ fn library(running: bool) -> App {
         disk_gib: 32,
         iso: bluevm_core::ISO_NAME.into(),
         installed: false,
+        network: Network::offline(),
     };
     drop(app.update(Msg::Loaded(Ok(vec![Item {
         vm,
@@ -36,6 +37,7 @@ fn creation_and_confirmation_can_be_canceled() {
     click(&mut app, "Create a VM");
     assert_eq!(app.page, Page::Create);
     assert_eq!(app.form.ram, "4096");
+    assert_eq!(app.form.network().unwrap(), Network::default());
     click(&mut app, "Cancel");
     assert_eq!(app.page, Page::Home);
     let mut app = library(false);
@@ -44,6 +46,25 @@ fn creation_and_confirmation_can_be_canceled() {
     click(&mut app, "Cancel");
     assert!(app.selected().is_some());
     assert_eq!(app.page, Page::Home);
+}
+
+#[test]
+fn edit_and_preserve_disabled_forwards() {
+    let mut app = library(false);
+    drop(app.update(Msg::Navigate(Page::Edit)));
+    assert_eq!(app.form.mode, NetworkMode::Off);
+    drop(app.update(Msg::Network(NetworkMode::Nat)));
+    click(&mut app, "Add TCP forward");
+    assert!(app.form.network().is_err());
+    drop(app.update(Msg::HostPort(0, "2222".into())));
+    drop(app.update(Msg::GuestPort(0, "22".into())));
+    drop(app.update(Msg::Network(NetworkMode::Off)));
+    assert_eq!(
+        app.form.network().unwrap().forwards,
+        vec!["2222:22".parse::<Forward>().unwrap()]
+    );
+    click(&mut app, "Remove");
+    assert_eq!(app.form.network().unwrap(), Network::offline());
 }
 
 #[test]
@@ -61,7 +82,15 @@ fn running_controls() {
 #[ignore = "writes local design review snapshots under target"]
 fn render_views() {
     let mut app = library(false);
-    for (page, name) in [(Page::Home, "library"), (Page::Create, "create")] {
+    app.items[0].vm.network = Network {
+        mode: NetworkMode::Nat,
+        forwards: vec!["2222:22".parse().unwrap()],
+    };
+    for (page, name) in [
+        (Page::Home, "library-v02"),
+        (Page::Create, "create-v02"),
+        (Page::Edit, "network-v02"),
+    ] {
         drop(app.update(Msg::Navigate(page)));
         let mut ui = Simulator::with_size(
             iced::Settings {
