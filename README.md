@@ -86,7 +86,11 @@ In either guest, run `nproc` to check the available CPU count and `lscpu -e` to 
 
 New VMs use the modern **`virtio-gpu` 2D** display adapter (`1af4:1050`) by default, unifying Debian and Ubuntu on Linux DRM/KMS with dynamic resizing, flush-driven updates up to 60 fps, and a hardware cursor overlay. **VMs created with v0.1–v0.8 keep the Software framebuffer** until you switch them. Choose **Display → Display adapter** and **Initial resolution** (or **Guest resolution** in framebuffer mode) in **New VM** or **Settings**. Changes require a stopped VM and take effect at the next start.
 
-BlueVM supports 1280×720, 1600×900 and 1920×1080 as initial or fixed resolutions, defaulting to 1280×720. In **Virtio GPU** mode, resizing or fullscreening the console dynamically requests a matching guest resolution (640×480 up to 3840×2160, aligned to 8×2 pixels) after a short debounce. Use **Auto-resize** / **Fixed size** in the console toolbar to toggle dynamic resizing at runtime. In **Software framebuffer** mode, guest resolution is fixed at boot and the console scales to fit its window.
+BlueVM supports 1280×720, 1600×900 and 1920×1080 as initial or fixed resolutions, defaulting to 1280×720. In **Virtio GPU** mode, the guest starts at the selected resolution. When you open or reconnect the console, each guest pixel occupies one physical screen pixel, even with Windows display scaling above 100%. The toolbar takes up additional space. If the console would be too large for the host display, BlueVM scales down the view while keeping the guest resolution.
+
+With **Auto-resize** enabled, BlueVM requests a matching guest resolution shortly after you resize the window, move it to a monitor with different scaling or toggle fullscreen. The request uses the available physical pixels, aligned to 8×2 pixels within 640×480 to 3840×2160. If the guest desktop keeps its old resolution, as Debian Xfce can do, select the new resolution in the guest's display settings. Choose **Fixed size** in the toolbar to pause resize requests.
+
+In **Software framebuffer** mode, guest resolution is fixed at boot and the console scales to fit its window.
 
 ```powershell
 .\bluevm.exe create Desktop --iso .\debian-live-13.8.0-amd64-xfce.iso --display gpu --resolution 1600x900
