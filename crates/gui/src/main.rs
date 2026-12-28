@@ -4,9 +4,9 @@ mod tests;
 mod view;
 use anyhow::{Context, Result};
 use bluevm_core::{
-    AudioMode, DEFAULT_CPUS, DisplayMode, Forward, GUEST_SHARE_ROOT, INSTALLERS, InstallerId,
-    Library, MAX_SHARES, Network, NetworkMode, Resolution, Resources, ShareAccess, SharedFolder,
-    Uuid, Vm,
+    AudioMode, ClipboardMode, DEFAULT_CPUS, DisplayMode, Forward, GUEST_SHARE_ROOT, INSTALLERS,
+    InstallerId, Library, MAX_SHARES, Network, NetworkMode, Resolution, Resources, ShareAccess,
+    SharedFolder, Uuid, Vm,
     control::{self, Action, State},
     suggest_share_name, validate_shares,
 };
@@ -105,6 +105,7 @@ struct Form {
     display: DisplayMode,
     resolution: Resolution,
     audio: AudioMode,
+    clipboard: ClipboardMode,
     disk: String,
     mode: NetworkMode,
     forwards: Vec<(String, String)>,
@@ -123,6 +124,7 @@ impl Form {
             display: self.display,
             resolution: self.resolution,
             audio: self.audio,
+            clipboard: self.clipboard,
         })
     }
     fn disk_size(&self) -> Result<u32> {
@@ -174,6 +176,7 @@ impl Default for Form {
             display: DisplayMode::default(),
             resolution: Resolution::default(),
             audio: AudioMode::default(),
+            clipboard: ClipboardMode::default(),
             disk: "32".into(),
             mode: NetworkMode::Nat,
             forwards: vec![],
@@ -216,6 +219,7 @@ enum Msg {
     Display(DisplayMode),
     Resolution(Resolution),
     Audio(AudioMode),
+    Clipboard(ClipboardMode),
     Ram(String),
     Disk(String),
     Network(NetworkMode),
@@ -441,6 +445,7 @@ impl App {
                         display: i.vm.display,
                         resolution: i.vm.resolution,
                         audio: i.vm.audio,
+                        clipboard: i.vm.clipboard,
                         disk: i.vm.disk_gib.to_string(),
                         mode: i.vm.network.mode,
                         forwards: i
@@ -528,6 +533,7 @@ impl App {
             Msg::Display(d) => self.form.display = d,
             Msg::Resolution(r) => self.form.resolution = r,
             Msg::Audio(a) => self.form.audio = a,
+            Msg::Clipboard(c) => self.form.clipboard = c,
             Msg::Ram(v) => {
                 self.form.ram_edited = true;
                 self.form.ram = v
@@ -650,6 +656,7 @@ impl App {
                                             display: resources.display,
                                             resolution: resources.resolution,
                                             audio: resources.audio,
+                                            clipboard: resources.clipboard,
                                         },
                                         disk,
                                         network,

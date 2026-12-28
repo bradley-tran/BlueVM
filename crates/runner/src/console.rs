@@ -47,6 +47,7 @@ enum Msg {
     Fullscreen,
     MouseMode,
     AutoResize,
+    ToggleClipboard,
     ToggleMute,
 }
 
@@ -237,7 +238,7 @@ impl Console {
         }
         let (id, task) = window::open(window::Settings {
             size: INITIAL,
-            min_size: Some(Size::new(720., 380.)),
+            min_size: Some(Size::new(840., 380.)),
             position: window::Position::Centered,
             ..Default::default()
         });
@@ -491,6 +492,9 @@ impl Console {
             if code == Code::KeyF && down && !repeat {
                 return self.update(Msg::Fullscreen);
             }
+            if code == Code::KeyB && down && !repeat && self.shared.clipboard.is_enabled() {
+                return self.update(Msg::ToggleClipboard);
+            }
             if code == Code::KeyM && down && !repeat && self.shared.audio == AudioMode::On {
                 return self.update(Msg::ToggleMute);
             }
@@ -527,6 +531,15 @@ impl Console {
                         auto_resize = self.auto_resize,
                         "console auto-resize toggled"
                     );
+                }
+            }
+            Msg::ToggleClipboard => {
+                if self.shared.clipboard.is_enabled() {
+                    let paused = !self
+                        .shared
+                        .clipboard_paused
+                        .fetch_xor(true, Ordering::AcqRel);
+                    tracing::debug!(paused, "console clipboard pause toggled");
                 }
             }
             Msg::ToggleMute => {
@@ -707,6 +720,18 @@ impl Console {
                     .on_press(Msg::AutoResize),
             );
         }
+        if self.shared.clipboard.is_enabled() {
+            let label = if self.shared.clipboard_paused.load(Ordering::Acquire) {
+                "Clipboard paused"
+            } else {
+                "Clipboard"
+            };
+            controls = controls.push(
+                button(text(label).size(14))
+                    .style(button::secondary)
+                    .on_press(Msg::ToggleClipboard),
+            );
+        }
         if self.shared.audio == AudioMode::On {
             let label = if self.shared.muted.load(Ordering::Acquire) {
                 "Unmute"
@@ -752,11 +777,16 @@ impl Console {
 mod tests {
     use super::*;
     fn console() -> (Console, mpsc::Receiver<Input>) {
-        console_with(DisplayMode::Gpu, AudioMode::On)
+        console_with(
+            DisplayMode::Gpu,
+            AudioMode::On,
+            ClipboardMode::Bidirectional,
+        )
     }
     fn console_with(
         display_mode: DisplayMode,
         audio: AudioMode,
+        clipboard: ClipboardMode,
     ) -> (Console, mpsc::Receiver<Input>) {
         let (tx, rx) = mpsc::channel();
         let state = Arc::new(Shared {
@@ -764,6 +794,8 @@ mod tests {
             resolution: Resolution::HdPlus,
             audio,
             muted: Arc::new(AtomicBool::new(false)),
+            clipboard,
+            clipboard_paused: Arc::new(AtomicBool::new(false)),
             display: DisplayState::default(),
             boot: 0.into(),
             frame: Mutex::new(None),
@@ -799,7 +831,7 @@ mod tests {
             drop(ui.update(actions.into_iter().next().unwrap()));
         }
         let (mut ui, _) = console();
-        ui.size = Size::new(720., 380.);
+        ui.size = Size::new(840., 380.);
         click(&mut ui, "Seamless");
         assert!(ui.manual && !ui.seamless);
         click(&mut ui, "Captured");
@@ -808,6 +840,10 @@ mod tests {
         assert!(!ui.auto_resize);
         click(&mut ui, "Fixed size");
         assert!(ui.auto_resize);
+        click(&mut ui, "Clipboard");
+        assert!(ui.shared.clipboard_paused.load(Ordering::Acquire));
+        click(&mut ui, "Clipboard paused");
+        assert!(!ui.shared.clipboard_paused.load(Ordering::Acquire));
         click(&mut ui, "Mute");
         assert!(ui.shared.muted.load(Ordering::Acquire));
         click(&mut ui, "Unmute");
@@ -818,6 +854,8 @@ mod tests {
         ui.moved(Point::new(10., 0.));
         ui.edge = Some(Instant::now() - Duration::from_secs(1));
         drop(ui.tick());
+        click(&mut ui, "Clipboard");
+        assert!(ui.shared.clipboard_paused.load(Ordering::Acquire));
         click(&mut ui, "Mute");
         assert!(ui.shared.muted.load(Ordering::Acquire));
         click(&mut ui, "Exit fullscreen");
@@ -828,19 +866,28 @@ mod tests {
         let (mut ui, _) = console();
         drop(ui.shortcut(Code::ControlRight, true, false));
         drop(ui.shortcut(Code::KeyM, true, false));
+        drop(ui.shortcut(Code::KeyB, true, false));
         assert!(ui.shared.muted.load(Ordering::Acquire));
+        assert!(ui.shared.clipboard_paused.load(Ordering::Acquire));
         drop(ui.shortcut(Code::KeyM, true, true));
+        drop(ui.shortcut(Code::KeyB, true, true));
         assert!(ui.shared.muted.load(Ordering::Acquire));
+        assert!(ui.shared.clipboard_paused.load(Ordering::Acquire));
         drop(ui.shortcut(Code::ControlRight, false, false));
         drop(ui.update(Msg::Event(Event::Window(window::Event::Closed))));
         assert!(ui.shared.muted.load(Ordering::Acquire));
+        assert!(ui.shared.clipboard_paused.load(Ordering::Acquire));
         drop(ui.open());
         assert!(ui.shared.muted.load(Ordering::Acquire));
+        assert!(ui.shared.clipboard_paused.load(Ordering::Acquire));
 
-        let (mut offline, _) = console_with(DisplayMode::Framebuffer, AudioMode::Off);
+        let (mut offline, _) =
+            console_with(DisplayMode::Framebuffer, AudioMode::Off, ClipboardMode::Off);
         drop(offline.shortcut(Code::ControlRight, true, false));
         drop(offline.shortcut(Code::KeyM, true, false));
+        drop(offline.shortcut(Code::KeyB, true, false));
         assert!(!offline.shared.muted.load(Ordering::Acquire));
+        assert!(!offline.shared.clipboard_paused.load(Ordering::Acquire));
         let mut simulator = iced_test::Simulator::with_size(
             iced::Settings {
                 default_font: iced::Font::with_name("Segoe UI"),
@@ -851,6 +898,8 @@ mod tests {
         );
         assert!(simulator.find("Mute").is_err());
         assert!(simulator.find("Unmute").is_err());
+        assert!(simulator.find("Clipboard").is_err());
+        assert!(simulator.find("Clipboard paused").is_err());
         assert!(simulator.find("Auto-resize").is_err());
         assert!(simulator.find("Fixed size").is_err());
     }

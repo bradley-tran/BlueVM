@@ -348,6 +348,9 @@ impl Board {
         if let Some(irq) = self.pci.poll_fs(ram) {
             self.pics.raise(irq);
         }
+        if let Some(irq) = self.pci.poll_serial(ram) {
+            self.pics.raise(irq);
+        }
         if let Some(irq) = self.pci.poll_network(ram)? {
             self.pics.raise(irq);
         }

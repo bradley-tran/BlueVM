@@ -765,6 +765,7 @@ mod tests {
             display: bluevm_core::DisplayMode::Framebuffer,
             resolution: Resolution::Hd,
             audio: AudioMode::Off,
+            clipboard: bluevm_core::ClipboardMode::Off,
             disk_gib: 16,
             installer_id: Default::default(),
             iso: "unused.iso".into(),
@@ -836,6 +837,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )?;
         assert_eq!(no_fs.elcr_high(), 0x0e);
         no_fs.access(&ram, 0xcf8, 4, Some(0x8000_0000 | (6 << 11)))?;
@@ -847,6 +849,7 @@ mod tests {
             None,
             None,
             Some(fs),
+            None,
             None,
         )?;
         assert_eq!(with_fs.elcr_high(), 0x0e | (1 << (IRQ - 8)));

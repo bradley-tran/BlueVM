@@ -2,7 +2,7 @@
 mod console;
 use anyhow::{Context, Result, ensure};
 use bluevm_core::{
-    AudioMode, DisplayMode, ERROR, Library, Resolution, Uuid,
+    AudioMode, ClipboardMode, DisplayMode, ERROR, Library, Resolution, Uuid,
     control::{self, Action},
 };
 use bluevm_vmm::{CursorUpdate, DisplayState, Exit, Input};
@@ -85,6 +85,8 @@ struct Shared {
     resolution: Resolution,
     audio: AudioMode,
     muted: Arc<AtomicBool>,
+    clipboard: ClipboardMode,
+    clipboard_paused: Arc<AtomicBool>,
     display: DisplayState,
     boot: AtomicU64,
     frame: Mutex<Option<Frame>>,
@@ -138,6 +140,8 @@ fn run() -> Result<()> {
         resolution: lease.vm.resolution,
         audio: lease.vm.audio,
         muted: Arc::new(AtomicBool::new(false)),
+        clipboard: lease.vm.clipboard,
+        clipboard_paused: Arc::new(AtomicBool::new(false)),
         display: DisplayState::default(),
         boot: 0.into(),
         frame: Mutex::new(None),
@@ -175,6 +179,8 @@ fn run() -> Result<()> {
             let network = bluevm_vmm::NetworkSession::new(&lease.vm)?;
             let audio = bluevm_vmm::AudioSession::new(&lease.vm, worker.muted.clone());
             let shares = bluevm_vmm::ShareSession::new(&lease.vm)?;
+            let clipboard =
+                bluevm_vmm::ClipboardSession::new(&lease.vm, worker.clipboard_paused.clone());
             let (recycle, pool) = mpsc::sync_channel(3);
             loop {
                 let exit = bluevm_vmm::run(
@@ -182,6 +188,7 @@ fn run() -> Result<()> {
                     &network,
                     &audio,
                     &shares,
+                    &clipboard,
                     &rx,
                     &worker.display,
                     |width, height, frame| {

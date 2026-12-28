@@ -481,6 +481,15 @@ impl App {
                     }
                 ),
                 value(
+                    "Clipboard",
+                    match vm.clipboard {
+                        ClipboardMode::Bidirectional => "Bidirectional    ·    Virtio serial",
+                        ClipboardMode::HostToGuest => "Host to guest    ·    Virtio serial",
+                        ClipboardMode::GuestToHost => "Guest to host    ·    Virtio serial",
+                        ClipboardMode::Off => "Off",
+                    }
+                ),
+                value(
                     "Storage",
                     format!(
                         "{} GiB    ·    {}",
@@ -954,6 +963,29 @@ impl App {
         ]
         .align_y(Center)
         .spacing(12);
+        let clipboard = row![
+            column![
+                label("Clipboard sharing"),
+                hint(match f.clipboard {
+                    ClipboardMode::Bidirectional =>
+                        "Shares text and images both ways while the console is open. Ubuntu includes spice-vdagent; Debian needs sudo apt install spice-vdagent.",
+                    ClipboardMode::HostToGuest =>
+                        "Copies from Windows into the guest while the console is open. Guest copies stay inside the VM.",
+                    ClipboardMode::GuestToHost =>
+                        "Copies from the guest into Windows while the console is open. Windows copies stay on the host.",
+                    ClipboardMode::Off =>
+                        "No virtio-serial clipboard device. Copy and paste between Windows and the guest is disabled.",
+                })
+            ]
+            .spacing(5)
+            .width(Fill),
+            pick_list(ClipboardMode::ALL, Some(f.clipboard), Msg::Clipboard)
+                .width(155)
+                .padding(8)
+                .text_size(15)
+        ]
+        .align_y(Center)
+        .spacing(12);
         let mut net = column![
             row![
                 label("Adapter"),
@@ -1094,6 +1126,7 @@ impl App {
             section('\u{e950}', "Hardware", hardware),
             section('\u{e7f4}', "Display", display),
             section('\u{e767}', "Audio", audio),
+            section('\u{e77f}', "Clipboard", clipboard),
             section('\u{e774}', "Network", net),
             section('\u{e8b7}', "Shared folders", shared),
         ]
