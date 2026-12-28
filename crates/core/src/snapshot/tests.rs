@@ -20,6 +20,7 @@ fn setup() -> Result<(tempfile::TempDir, Library, Uuid)> {
         iso: "unavailable.iso".into(),
         installed: true,
         network: Network::offline(),
+        shares: Vec::new(),
         storage: None,
     })?;
     Ok((temp, lib, id))

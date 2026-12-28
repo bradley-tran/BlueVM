@@ -43,6 +43,7 @@ fn whp_secondary_exit() -> Result<()> {
                 None,
                 None,
                 None,
+                None,
             )?;
             let mut board = Board::new(pci, serial.try_clone()?);
             let (_tx, rx) = std::sync::mpsc::channel();
@@ -155,6 +156,24 @@ fn check_boot(
 ) -> Result<()> {
     let expect_nic = config.mode == bluevm_core::NetworkMode::Nat;
     let expect_audio = audio_mode == bluevm_core::AudioMode::On;
+    let expect_shares = expect_nic;
+    let share_dir = if expect_shares {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("marker.txt"), b"bluevm-v07")?;
+        Some(dir)
+    } else {
+        None
+    };
+    let shares_cfg = share_dir
+        .as_ref()
+        .map(|d| {
+            vec![bluevm_core::SharedFolder {
+                name: "shared".into(),
+                path: d.path().to_path_buf(),
+                read_only: true,
+            }]
+        })
+        .unwrap_or_default();
     let iso = std::env::var_os("BLUEVM_TEST_ISO").context("BLUEVM_TEST_ISO")?;
     let resolution = bluevm_core::Resolution::ALL[(cpus as usize - 1) % 3];
     let (width, height) = resolution.dimensions();
@@ -169,6 +188,7 @@ fn check_boot(
         },
         32,
         config,
+        shares_cfg,
     )?;
     let mut lease = lib.acquire(vm.id)?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -177,10 +197,12 @@ fn check_boot(
     let log = lease.dir.join(LOG);
     let network = NetworkSession::new(&lease.vm)?;
     let audio = AudioSession::new(&lease.vm, Arc::new(AtomicBool::new(false)));
+    let shares = ShareSession::new(&lease.vm)?;
     let result = run(
         &mut lease,
         &network,
         &audio,
+        &shares,
         &rx,
         &DisplayState::default(),
         |data| {
@@ -219,6 +241,7 @@ fn check_boot(
             && output.contains(&format!("vesafb: mode is {width}x{height}x32"))
             && output.contains("[1af4:1052]")
             && output.contains("[1af4:1059]") == expect_audio
+            && output.contains("[1af4:105a]") == expect_shares
             && output.contains("Run /init")
             && output.contains("[vda]")
             && output.contains("[vdb]")

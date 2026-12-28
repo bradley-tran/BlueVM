@@ -4,9 +4,10 @@ mod tests;
 mod view;
 use anyhow::{Context, Result};
 use bluevm_core::{
-    AudioMode, DEFAULT_CPUS, Forward, Library, Network, NetworkMode, Resolution, Resources, Uuid,
-    Vm,
+    AudioMode, DEFAULT_CPUS, Forward, GUEST_SHARE_ROOT, Library, MAX_SHARES, Network, NetworkMode,
+    Resolution, Resources, ShareAccess, SharedFolder, Uuid, Vm,
     control::{self, Action, State},
+    suggest_share_name, validate_shares,
 };
 use iced::{Subscription, Task, Theme, widget::image};
 use std::{path::PathBuf, time::Duration};
@@ -78,6 +79,21 @@ struct Item {
     error: Option<String>,
 }
 #[derive(Debug, Clone)]
+struct ShareDraft {
+    name: String,
+    path: String,
+    read_only: bool,
+}
+impl Default for ShareDraft {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            path: String::new(),
+            read_only: true,
+        }
+    }
+}
+#[derive(Debug, Clone)]
 struct Form {
     name: String,
     iso: String,
@@ -88,6 +104,7 @@ struct Form {
     disk: String,
     mode: NetworkMode,
     forwards: Vec<(String, String)>,
+    shares: Vec<ShareDraft>,
 }
 impl Form {
     fn resources(&self) -> Result<Resources> {
@@ -123,6 +140,19 @@ impl Form {
         network.validate()?;
         Ok(network)
     }
+    fn shares(&self) -> Result<Vec<SharedFolder>> {
+        let shares: Vec<SharedFolder> = self
+            .shares
+            .iter()
+            .map(|draft| SharedFolder {
+                name: draft.name.clone(),
+                path: PathBuf::from(draft.path.clone()),
+                read_only: draft.read_only,
+            })
+            .collect();
+        validate_shares(&shares)?;
+        Ok(shares)
+    }
 }
 impl Default for Form {
     fn default() -> Self {
@@ -136,6 +166,7 @@ impl Default for Form {
             disk: "32".into(),
             mode: NetworkMode::Nat,
             forwards: vec![],
+            shares: vec![],
         }
     }
 }
@@ -178,6 +209,13 @@ enum Msg {
     RemoveForward(usize),
     HostPort(usize, String),
     GuestPort(usize, String),
+    AddShare,
+    RemoveShare(usize),
+    ShareName(usize, String),
+    SharePath(usize, String),
+    ShareAccess(usize, ShareAccess),
+    PickShare(usize),
+    PickedShare(usize, Option<PathBuf>),
     Pick,
     Picked(Option<PathBuf>),
     Start,
@@ -389,6 +427,16 @@ impl App {
                             .iter()
                             .map(|f| (f.host.to_string(), f.guest.to_string()))
                             .collect(),
+                        shares: i
+                            .vm
+                            .shares
+                            .iter()
+                            .map(|s| ShareDraft {
+                                name: s.name.clone(),
+                                path: s.path.display().to_string(),
+                                read_only: s.read_only,
+                            })
+                            .collect(),
                     }
                 }
             }
@@ -414,6 +462,47 @@ impl App {
             Msg::GuestPort(i, v) => {
                 if let Some(rule) = self.form.forwards.get_mut(i) {
                     rule.1 = v;
+                }
+            }
+            Msg::AddShare if self.form.shares.len() < MAX_SHARES => {
+                self.form.shares.push(ShareDraft::default());
+            }
+            Msg::RemoveShare(i) if i < self.form.shares.len() => {
+                self.form.shares.remove(i);
+            }
+            Msg::ShareName(i, v) => {
+                if let Some(share) = self.form.shares.get_mut(i) {
+                    share.name = v;
+                }
+            }
+            Msg::SharePath(i, v) => {
+                if let Some(share) = self.form.shares.get_mut(i) {
+                    share.path = v;
+                }
+            }
+            Msg::ShareAccess(i, access) => {
+                if let Some(share) = self.form.shares.get_mut(i) {
+                    share.read_only = access.is_read_only();
+                }
+            }
+            Msg::PickShare(i) => {
+                return Task::perform(
+                    async move {
+                        let path = rfd::AsyncFileDialog::new()
+                            .pick_folder()
+                            .await
+                            .map(|f| f.path().to_owned());
+                        (i, path)
+                    },
+                    |(i, path)| Msg::PickedShare(i, path),
+                );
+            }
+            Msg::PickedShare(i, Some(path)) => {
+                if let Some(share) = self.form.shares.get_mut(i) {
+                    if share.name.trim().is_empty() {
+                        share.name = suggest_share_name(&path);
+                    }
+                    share.path = path.display().to_string();
                 }
             }
             Msg::Pick => {
@@ -463,6 +552,7 @@ impl App {
                                 let lib = Library::open()?;
                                 if page == Page::Create {
                                     let network = form.network()?;
+                                    let shares = form.shares()?;
                                     let resources = form.resources()?;
                                     let disk = form.disk_size()?;
                                     let vm = lib.create(
@@ -471,6 +561,7 @@ impl App {
                                         resources,
                                         disk,
                                         network,
+                                        shares,
                                     )?;
                                     return Ok((
                                         vm.id,
@@ -510,10 +601,17 @@ impl App {
                                     Ok((id, "VM and disk deleted.".into()))
                                 } else {
                                     let network = form.network()?;
+                                    let shares = form.shares()?;
                                     let resources = form.resources()?;
                                     let iso = PathBuf::from(form.iso);
                                     let changed = lib.get(id)?.iso != iso;
-                                    lib.settings(id, resources, changed.then_some(iso), network)?;
+                                    lib.settings(
+                                        id,
+                                        resources,
+                                        changed.then_some(iso),
+                                        network,
+                                        shares,
+                                    )?;
                                     Ok((id, "Settings saved.".into()))
                                 }
                             })

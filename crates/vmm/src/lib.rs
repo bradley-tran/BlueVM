@@ -4,10 +4,13 @@ mod block;
 mod boot;
 mod cpu;
 mod devices;
+mod fs;
 mod machine;
 mod net;
 mod pci;
 mod queue;
+mod share;
+mod share_fs;
 mod sound;
 mod tablet;
 mod topology;
@@ -18,6 +21,7 @@ use devices::Board;
 use machine::Machine;
 pub use machine::{doctor, smoke_test};
 pub use net::NetworkSession;
+pub use share::ShareSession;
 use std::{
     fs::File,
     sync::{
@@ -61,10 +65,12 @@ pub enum Exit {
     Reboot,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     lease: &mut Lease,
     network: &NetworkSession,
     audio: &AudioSession,
+    shares: &ShareSession,
     rx: &Receiver<Input>,
     display: &DisplayState,
     mut present: impl FnMut(&mut Vec<u8>),
@@ -86,16 +92,30 @@ pub fn run(
         (boot::live(&mut f)?, Some(f))
     };
     let disk = Arc::into_inner(disk).context("boot reader still holds the disk")?;
-    let pci = pci::Pci::new(disk, iso, network.adapter()?, audio.device()?)?;
+    let machine = Machine::new(lease.vm.memory_mib, lease.vm.cpus, lease.vm.resolution)?;
+    let weak_partition = Arc::downgrade(&machine.partition);
+    let boot_thread = std::thread::current();
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if let Some(p) = weak_partition.upgrade() {
+            let _ = p.vp(0).cancel_run();
+        }
+        boot_thread.unpark();
+    });
+    let pci = pci::Pci::new(
+        disk,
+        iso,
+        network.adapter()?,
+        audio.device()?,
+        shares.device(wake)?,
+    )?;
     let serial = File::options()
         .create(true)
         .append(true)
         .open(lease.dir.join(LOG))?;
     let mut board = Board::new(pci, serial);
-    let machine = Machine::new(lease.vm.memory_mib, lease.vm.cpus, lease.vm.resolution)?;
-    boot::load(&machine, &boot)?;
+    boot::load(&machine, &boot, shares.is_active())?;
     drop(boot);
-    tracing::info!(id=%lease.vm.id,installed=lease.vm.installed,cpus=machine.cpus,"starting VM");
+    tracing::info!(id=%lease.vm.id,installed=lease.vm.installed,cpus=machine.cpus,shares=shares.is_active(),"starting VM");
     let result = cpu::run(&machine, &mut board, rx, display, &mut present, ready);
     display.tablet_ready.store(false, Ordering::Release);
     board.pci.close().context("close system disk")?;

@@ -134,12 +134,14 @@ fn run() -> Result<()> {
         let result = (|| {
             let network = bluevm_vmm::NetworkSession::new(&lease.vm)?;
             let audio = bluevm_vmm::AudioSession::new(&lease.vm, worker.muted.clone());
+            let shares = bluevm_vmm::ShareSession::new(&lease.vm)?;
             let (recycle, pool) = mpsc::sync_channel(3);
             loop {
                 let exit = bluevm_vmm::run(
                     &mut lease,
                     &network,
                     &audio,
+                    &shares,
                     &rx,
                     &worker.display,
                     |frame| {

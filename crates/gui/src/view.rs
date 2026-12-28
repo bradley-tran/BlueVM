@@ -492,6 +492,41 @@ impl App {
             ))
         }
         body = body.push(section('\u{e774}', "Network", net));
+        let mut shared = Column::new().spacing(10);
+        if vm.shares.is_empty() {
+            shared = shared.push(value("Folders", "None")).push(hint(
+                "Add host folders in Settings to share files at /mnt/shared.",
+            ));
+        } else {
+            shared = shared.push(value("Guest path", GUEST_SHARE_ROOT));
+            for (i, share) in vm.shares.iter().enumerate() {
+                let mode = if share.read_only {
+                    "Read-only"
+                } else {
+                    "Read-write"
+                };
+                shared = shared.push(value(
+                    if i == 0 { "Folders" } else { "" },
+                    format!(
+                        "{}    ·    {mode}    ·    {}",
+                        share.name,
+                        share.path.display()
+                    ),
+                ));
+                if !share.path.is_dir() {
+                    shared = shared.push(
+                        text(format!(
+                            "Folder “{}” was not found at {}. Fix or remove it before starting.",
+                            share.name,
+                            share.path.display()
+                        ))
+                        .size(13)
+                        .style(text::warning),
+                    );
+                }
+            }
+        }
+        body = body.push(section('\u{e8b7}', "Shared folders", shared));
         if item.state == State::Stopped {
             body = body.push(
                 row![
@@ -868,12 +903,91 @@ impl App {
             valid = false;
             net = net.push(text(format!("{e:#}")).style(text::danger).size(13));
         }
+        let add_share = button(text("Add shared folder").font(strong()).size(14))
+            .style(outline)
+            .padding([8, 15])
+            .on_press_maybe((f.shares.len() < MAX_SHARES).then_some(Msg::AddShare));
+        let mut shared = column![
+            row![
+                container(hint(
+                    "Exposed under /mnt/shared/<name> inside Debian. New folders start read-only."
+                ))
+                .width(Fill),
+                add_share
+            ]
+            .spacing(12)
+            .align_y(Center)
+        ]
+        .spacing(10);
+        if !f.shares.is_empty() {
+            shared = shared.push(
+                row![
+                    container(label("Name")).width(135),
+                    container(label("Host folder")).width(Fill),
+                    space().width(90),
+                    container(label("Access")).width(118),
+                    space().width(76)
+                ]
+                .spacing(8),
+            );
+        }
+        let mut has_rw = false;
+        for (i, share) in f.shares.iter().enumerate() {
+            has_rw |= !share.read_only;
+            let access = if share.read_only {
+                ShareAccess::ReadOnly
+            } else {
+                ShareAccess::ReadWrite
+            };
+            shared = shared.push(
+                row![
+                    text_input("docs", &share.name)
+                        .on_input(move |v| Msg::ShareName(i, v))
+                        .width(135)
+                        .size(14)
+                        .padding(8),
+                    text_input(r"C:\Users\me\Docs", &share.path)
+                        .on_input(move |v| Msg::SharePath(i, v))
+                        .width(Fill)
+                        .size(14)
+                        .padding(8),
+                    action("Browse…", Msg::PickShare(i))
+                        .style(outline)
+                        .width(90),
+                    pick_list(ShareAccess::ALL, Some(access), move |a| {
+                        Msg::ShareAccess(i, a)
+                    })
+                    .width(118)
+                    .text_size(14)
+                    .padding(8),
+                    action("Remove", Msg::RemoveShare(i))
+                        .style(button::text)
+                        .width(76)
+                ]
+                .spacing(8)
+                .align_y(Center),
+            );
+        }
+        if has_rw {
+            shared = shared.push(
+                text(
+                    "Read-write folders allow Debian to modify and delete Windows files directly.",
+                )
+                .size(13)
+                .style(text::warning),
+            );
+        }
+        if let Err(e) = f.shares() {
+            valid = false;
+            shared = shared.push(text(format!("{e:#}")).style(text::danger).size(13));
+        }
         let body = column![
             section('\u{e946}', "General", general),
             section('\u{e950}', "Hardware", hardware),
             section('\u{e7f4}', "Display", display),
             section('\u{e767}', "Audio", audio),
             section('\u{e774}', "Network", net),
+            section('\u{e8b7}', "Shared folders", shared),
         ]
         .spacing(12);
         let save = button(

@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "bluevm-core",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "futures-executor",
@@ -288,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-gui"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "bluevm-core",
@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-runner"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "bluevm-core",
@@ -317,13 +317,16 @@ dependencies = [
 
 [[package]]
 name = "bluevm-vmm"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "async-channel",
  "bluevm-core",
  "consomme",
  "ext4-view",
+ "fuse",
+ "lx",
+ "lxutil",
  "pal_async",
  "socket2",
  "tempfile",
@@ -1022,6 +1025,21 @@ name = "funty"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6d5a32815ae3f33302d95fdcb2ce17862f8c65363dcfd29360480ba1001fc9c"
+
+[[package]]
+name = "fuse"
+version = "0.0.0"
+source = "git+https://github.com/microsoft/openvmm?rev=79aaf2c142d1b933bbdb91af0512593919ce897e#79aaf2c142d1b933bbdb91af0512593919ce897e"
+dependencies = [
+ "bitfield-struct",
+ "libc",
+ "lx",
+ "parking_lot",
+ "thiserror 2.0.21",
+ "tracelimit",
+ "tracing",
+ "zerocopy",
+]
 
 [[package]]
 name = "futures"
@@ -1854,6 +1872,37 @@ name = "lru"
 version = "0.16.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f66e8d5d03f609abc3a39e6f08e4164ebf1447a732906d39eb9b99b7919ef39"
+
+[[package]]
+name = "lx"
+version = "0.0.0"
+source = "git+https://github.com/microsoft/openvmm?rev=79aaf2c142d1b933bbdb91af0512593919ce897e#79aaf2c142d1b933bbdb91af0512593919ce897e"
+dependencies = [
+ "bitfield-struct",
+ "static_assertions",
+ "thiserror 2.0.21",
+ "zerocopy",
+]
+
+[[package]]
+name = "lxutil"
+version = "0.0.0"
+source = "git+https://github.com/microsoft/openvmm?rev=79aaf2c142d1b933bbdb91af0512593919ce897e#79aaf2c142d1b933bbdb91af0512593919ce897e"
+dependencies = [
+ "arrayvec",
+ "bitfield-struct",
+ "headervec",
+ "libc",
+ "lx",
+ "pal",
+ "parking_lot",
+ "static_assertions",
+ "thiserror 2.0.21",
+ "tracing",
+ "widestring",
+ "windows 0.62.2",
+ "zerocopy",
+]
 
 [[package]]
 name = "malloc_buf"

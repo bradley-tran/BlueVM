@@ -42,7 +42,7 @@ pub fn run(
     present: &mut impl FnMut(&mut Vec<u8>),
     ready: impl FnOnce(),
 ) -> Result<Exit> {
-    let partition = &m.partition;
+    let partition = m.partition.as_ref();
     let cpus = m.cpus;
     let stop = &AtomicBool::new(false);
     let joined = &AtomicBool::new(false);
@@ -201,7 +201,7 @@ fn primary(
                 }
             }
         } else if halted {
-            thread::sleep(Duration::from_micros(500));
+            thread::park_timeout(Duration::from_micros(500));
             continue;
         }
         let exit = runner.run()?;
