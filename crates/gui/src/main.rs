@@ -16,7 +16,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -32,8 +32,8 @@ fn main() -> iced::Result {
         .subscription(|app| {
             Subscription::batch([
                 window::close_requests().map(Msg::Close),
-                if app.clone_job.is_some() {
-                    iced::time::every(Duration::from_millis(120)).map(|_| Msg::CloneTick)
+                if app.clone_job.is_some() || app.saving.is_some() {
+                    iced::time::every(Duration::from_millis(120)).map(|_| Msg::Tick)
                 } else {
                     Subscription::none()
                 },
@@ -248,6 +248,8 @@ struct App {
     preview: Option<image::Handle>,
     pending: bool,
     clone_job: Option<Arc<CloneJob>>,
+    /// Percentage of the snapshot that a running VM saves.
+    saving: Option<Arc<AtomicU8>>,
     close_request: Option<window::Id>,
     loading: bool,
     reload: bool,
@@ -260,7 +262,7 @@ enum Msg {
     Close(window::Id),
     KeepCloning,
     CancelClone,
-    CloneTick,
+    Tick,
     Refresh,
     Loaded(Result<Vec<Item>, String>),
     Select(Uuid),
@@ -309,14 +311,53 @@ enum Msg {
 /// was opened.
 async fn change(id: Option<Uuid>, form: Form) -> Result<(Uuid, String)> {
     let id = id.context("select a VM")?;
+    let lib = Library::open()?;
     let edit = Edit::Replace {
         forwards: form.network()?.forwards,
         shares: form.shares()?,
     };
-    let note = match control::edit(&Library::open()?, id, edit).await? {
+    let applied = control::edit(&lib, id, edit).await?;
+    if lib.get(id)?.name != form.name {
+        control::edit(&lib, id, Edit::Rename(form.name)).await?;
+    }
+    let note = match applied {
         Applied::Stopped => "Settings saved.".into(),
         Applied::Live => "Settings saved. The running guest uses them now.".into(),
         Applied::Later(text) => format!("Settings saved. {text}"),
+    };
+    Ok((id, note))
+}
+
+/// Take, restore or delete a snapshot of a VM in any state.
+async fn snapshots(
+    page: Page,
+    id: Option<Uuid>,
+    name: String,
+    keep: bool,
+    progress: Arc<AtomicU8>,
+) -> Result<(Uuid, String)> {
+    let id = id.context("select a VM")?;
+    let lib = Library::open()?;
+    let note = match page {
+        Page::Restore(target) => {
+            let restored = lib.get(id)?.snapshot(&target.to_string())?.name.clone();
+            let kept = control::restore(&lib, id, target, keep).await?;
+            let state = control::state(&lib, id).await.label();
+            let mut note = format!("Restored “{restored}”. The VM is {state}.");
+            if let Some(kept) = kept {
+                note += &format!(" Saved “{}”.", kept.name);
+            }
+            note
+        }
+        Page::DeleteSnapshot(target) => {
+            control::edit(&lib, id, Edit::DeleteSnapshot(target)).await?;
+            "Snapshot deleted.".into()
+        }
+        _ => {
+            let progress = |percent| progress.store(percent, Ordering::Relaxed);
+            let s = control::snapshot(&lib, id, name, progress).await?;
+            format!("Created snapshot “{}”.", s.name)
+        }
     };
     Ok((id, note))
 }
@@ -343,6 +384,7 @@ impl App {
             preview: None,
             pending: false,
             clone_job: None,
+            saving: None,
             close_request: None,
             loading: false,
             reload: false,
@@ -370,11 +412,14 @@ impl App {
         if let Err(e) = bluevm_core::validate_name(&self.form.name) {
             return Some(e.to_string());
         }
-        if self
-            .items
-            .iter()
-            .any(|i| i.vm.name.to_lowercase() == self.form.name.to_lowercase())
-        {
+        // A VM can keep its own name.
+        let own = match self.page {
+            Page::Edit | Page::EditRunning => self.selection,
+            _ => None,
+        };
+        if self.items.iter().any(|i| {
+            Some(i.vm.id) != own && i.vm.name.to_lowercase() == self.form.name.to_lowercase()
+        }) {
             return Some("A VM with this name already exists.".into());
         }
         None
@@ -476,6 +521,15 @@ impl App {
                 self.error = None;
                 self.notice = None;
             }
+            Msg::Tick => {
+                if let Some(saving) = &self.saving {
+                    let percent = saving.load(Ordering::Relaxed);
+                    self.notice = Some(format!("Saving the snapshot…  {percent}%"));
+                }
+            }
+            // A restore stops and starts the VM, so its dialog keeps the state
+            // from before.
+            Msg::Refresh if self.pending && matches!(self.page, Page::Restore(_)) => (),
             Msg::Refresh if !self.loading && self.clone_job.is_none() => {
                 self.loading = true;
                 return Task::perform(
@@ -555,6 +609,7 @@ impl App {
             }
             Msg::Completed(result) => {
                 self.pending = false;
+                self.saving = None;
                 if let Some(job) = self.clone_job.take()
                     && let Some(id) = self.close_request.take()
                     && job.cancel.load(Ordering::Relaxed)
@@ -821,9 +876,9 @@ impl App {
                 let form = self.form.clone();
                 let snapshot_name = self.snapshot_name.clone();
                 let keep = self.keep_current;
-                let resuming = self
-                    .selected()
-                    .is_some_and(|item| item.state == State::Suspended);
+                let state = self.selected().map(|item| item.state);
+                let resuming = state == Some(State::Suspended);
+                let progress = Arc::new(AtomicU8::new(0));
                 self.pending = true;
                 self.error = None;
                 self.notice = Some(
@@ -833,6 +888,15 @@ impl App {
                         Msg::Control(Action::Suspend) => "Suspending the VM…",
                         Msg::Control(Action::Reclaim) => "Freeing unused disk space…",
                         Msg::Submit if page == Page::Compact => "Consolidating disk layers…",
+                        Msg::Submit if page == Page::Snapshots => {
+                            if state == Some(State::Running) {
+                                self.saving = Some(progress.clone());
+                            }
+                            "Saving the snapshot…"
+                        }
+                        Msg::Submit if matches!(page, Page::Restore(_)) => {
+                            "Restoring the snapshot…"
+                        }
                         Msg::Submit if page == Page::Create => {
                             "Verifying the installation image and creating the disk…"
                         }
@@ -845,6 +909,12 @@ impl App {
                     async move {
                         if matches!(msg, Msg::Submit) && page == Page::EditRunning {
                             return change(id, form).await.map_err(|e| format!("{e:#}"));
+                        }
+                        if matches!(msg, Msg::Submit) && page.is_snapshot() && page != Page::Compact
+                        {
+                            return snapshots(page, id, snapshot_name, keep, progress)
+                                .await
+                                .map_err(|e| format!("{e:#}"));
                         }
                         if matches!(msg, Msg::Submit) && page != Page::Force {
                             return blocking(move || {
@@ -881,34 +951,11 @@ impl App {
                                     ));
                                 }
                                 let id = id.context("select a VM")?;
-                                if page.is_snapshot() {
-                                    let note = match page {
-                                        Page::Snapshots => {
-                                            let s = lib.create_snapshot(id, snapshot_name)?;
-                                            format!("Created snapshot “{}”.", s.name)
-                                        }
-                                        Page::Restore(target) => {
-                                            if let Some(saved) =
-                                                lib.restore_snapshot(id, target, keep)?
-                                            {
-                                                format!("Disk restored. Saved “{}”.", saved.name)
-                                            } else {
-                                                "Disk restored. The VM is stopped.".into()
-                                            }
-                                        }
-                                        Page::DeleteSnapshot(target) => {
-                                            lib.delete_snapshot(id, target)?;
-                                            "Snapshot deleted.".into()
-                                        }
-                                        Page::Compact => {
-                                            lib.compact(id)?;
-                                            "Disk consolidated. All snapshots preserved.".into()
-                                        }
-                                        _ => unreachable!(),
-                                    };
-                                    return Ok((id, note));
-                                }
-                                if page == Page::Delete {
+                                if page == Page::Compact {
+                                    lib.compact(id)?;
+                                    let note = "Disk consolidated. All snapshots preserved.";
+                                    Ok((id, note.into()))
+                                } else if page == Page::Delete {
                                     lib.delete(id)?;
                                     Ok((id, "VM and disk deleted.".into()))
                                 } else if page == Page::Discard {
@@ -929,6 +976,7 @@ impl App {
                                         network,
                                         shares,
                                     )?;
+                                    lib.apply(id, Edit::Rename(form.name))?;
                                     Ok((id, "Settings saved.".into()))
                                 }
                             })

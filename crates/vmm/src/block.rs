@@ -856,6 +856,8 @@ impl Transport {
 pub struct Block {
     pci: PciCore,
     state: Transport,
+    /// The guest has to look at the size of the disk again.
+    grown: bool,
 }
 
 impl Block {
@@ -936,6 +938,7 @@ impl Block {
             state: Transport::new(
                 capacity, ro, num_queues, backend, notify_len, isr_off, device_off,
             ),
+            grown: false,
         }
     }
 
@@ -970,9 +973,10 @@ impl Block {
 
     pub fn restore(&mut self, saved: SavedBlock, ram: &Ram) -> Result<()> {
         ensure!(
-            saved.capacity == self.state.capacity && saved.queues.len() == self.state.queues.len(),
+            saved.capacity <= self.state.capacity && saved.queues.len() == self.state.queues.len(),
             "saved disk mismatch"
         );
+        self.grown = saved.capacity < self.state.capacity;
         self.pci.restore(saved.pci)?;
         self.state.load_fields(saved.fields);
         for (q, (ring, used_idx)) in self.state.queues.iter_mut().zip(saved.queues) {
@@ -980,6 +984,31 @@ impl Block {
             q.used_idx = used_idx;
             q.notified = ring.last;
         }
+        Ok(())
+    }
+
+    /// Close the disk, but keep everything that the guest knows about it. The
+    /// device must be idle and gets no requests until `attach`.
+    pub fn detach(&mut self) -> Result<()> {
+        ensure!(self.idle(), "block device is busy");
+        let backend = self.state.backend.take().context("block worker closed")?;
+        backend.close()
+    }
+
+    /// Continue with a disk that has the same contents.
+    pub fn attach(
+        &mut self,
+        disk: Disk,
+        flush: FlushPolicy,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<()> {
+        ensure!(
+            self.state.backend.is_none() && disk.capacity() / 512 == self.state.capacity,
+            "disk mismatch"
+        );
+        let backend = AsyncBackend::spawn(disk, self.state.ro, flush, wake)
+            .context("start virtio-blk worker")?;
+        self.state.backend = Some(Box::new(backend));
         Ok(())
     }
 
@@ -1012,6 +1041,10 @@ impl Block {
     }
 
     pub fn poll(&mut self, ram: &Ram, sink: &dyn InterruptSink) {
+        // The first poll comes after the vCPUs can receive interrupts again.
+        if std::mem::take(&mut self.grown) && self.state.enabled() {
+            self.pci.signal_config(&mut self.state.isr, sink);
+        }
         if let Err(error) = self.state.poll(&mut self.pci, ram, sink) {
             tracing::warn!(%error, "disabling invalid virtio-blk queue");
             self.state.status |= NEEDS_RESET;

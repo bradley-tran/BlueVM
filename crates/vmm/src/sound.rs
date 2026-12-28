@@ -529,6 +529,41 @@ impl Transport {
         Ok(())
     }
 
+    /// Whether the buffers that still play are the next ones in the ring, so
+    /// that the device can read them again.
+    fn can_replay(&self, ram: &Ram) -> Result<bool> {
+        let q = &self.queues[TXQ];
+        let playing = matches!(
+            self.stream_state,
+            StreamState::Prepared | StreamState::Started
+        );
+        let taken = usize::from(self.tx_avail_cursor.wrapping_sub(q.last));
+        if !playing || taken != self.pending_tx.len() {
+            return Ok(false);
+        }
+        for (i, pending) in self.pending_tx.iter().enumerate() {
+            let slot = u64::from(q.last.wrapping_add(i as u16) % q.size);
+            if u16::from_le_bytes(ram.read(q.avail + 4 + 2 * slot)?) != pending.head {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Open the audio stream again, and play what the guest has queued.
+    fn restart(&mut self, pci: &mut PciCore, ram: &Ram, sink: &dyn InterruptSink) -> Result<()> {
+        let generation = self.generation;
+        if self.stream_state != StreamState::Idle
+            && let Some(params) = self.params
+        {
+            self.backend.send(AudioCmd::Prepare { generation, params });
+            if self.stream_state == StreamState::Started {
+                self.backend.send(AudioCmd::Start { generation });
+            }
+        }
+        self.process(pci, ram, TXQ, sink)
+    }
+
     fn handle_control(
         &mut self,
         pci: &mut PciCore,
@@ -907,6 +942,8 @@ impl Transport {
 pub struct Sound {
     pci: PciCore,
     state: Transport,
+    /// The VM was saved, so the audio stream has to start again.
+    silent: bool,
 }
 
 impl Sound {
@@ -928,13 +965,38 @@ impl Sound {
         Self {
             pci,
             state: Transport::new(backend),
+            silent: false,
         }
     }
 
-    /// Hand every buffer back to the guest, including those still playing.
+    /// Stop playing until the next `poll`. The device keeps the buffers that
+    /// still play, and then starts with them again. If the guest got a full
+    /// buffer back at once, its position would be the same as before, and Linux
+    /// gives up on a device that makes no progress.
     pub fn quiesce(&mut self, ram: &Ram, sink: &dyn InterruptSink) {
-        if self.state.enabled() {
-            let result = self.state.flush_tx(&mut self.pci, ram, sink).map(|_| 0);
+        if !self.state.enabled() {
+            return;
+        }
+        let result = match self.state.can_replay(ram) {
+            Ok(true) => Ok(0),
+            Ok(false) => self.state.flush_tx(&mut self.pci, ram, sink).map(|_| 0),
+            Err(error) => Err(error),
+        };
+        let _ = self.finish(result, sink);
+        let state = &mut self.state;
+        state.generation = state.generation.wrapping_add(1);
+        state.backend.send(AudioCmd::Release {
+            generation: state.generation,
+        });
+        state.pending_tx.clear();
+        state.tx_avail_cursor = state.queues[TXQ].last;
+        self.silent = true;
+    }
+
+    /// Continue after `quiesce` or `restore`, before anything else happens.
+    fn wake(&mut self, ram: &Ram, sink: &dyn InterruptSink) {
+        if std::mem::take(&mut self.silent) && self.state.enabled() {
+            let result = self.state.restart(&mut self.pci, ram, sink).map(|_| 0);
             let _ = self.finish(result, sink);
         }
     }
@@ -953,18 +1015,7 @@ impl Sound {
         self.pci.restore(saved.pci)?;
         self.state.load_fields(saved.fields);
         self.state.tx_avail_cursor = self.state.queues[TXQ].last;
-        // Bring the new audio stream to where the guest left the old one.
-        let generation = self.state.generation;
-        if self.state.stream_state != StreamState::Idle
-            && let Some(params) = self.state.params
-        {
-            self.state
-                .backend
-                .send(AudioCmd::Prepare { generation, params });
-            if self.state.stream_state == StreamState::Started {
-                self.state.backend.send(AudioCmd::Start { generation });
-            }
-        }
+        self.silent = true;
         Ok(())
     }
 
@@ -1012,6 +1063,7 @@ impl Sound {
     }
 
     pub fn poll(&mut self, ram: &Ram, sink: &dyn InterruptSink) {
+        self.wake(ram, sink);
         let result = self
             .state
             .poll_completions(&mut self.pci, ram, sink)
@@ -1027,6 +1079,7 @@ impl Sound {
         write: Option<u32>,
         sink: &dyn InterruptSink,
     ) -> u32 {
+        self.wake(ram, sink);
         let result = self
             .state
             .access(&mut self.pci, ram, off, width, write, sink);
@@ -1317,10 +1370,10 @@ mod tests {
     }
 
     #[test]
-    fn playback_continues_after_a_restore() -> Result<()> {
+    fn playback_continues_after_a_save() -> Result<()> {
         let ram = Ram::new(8 << 20)?;
         let sink = crate::ioapic::TestSink::new();
-        let (mut dev, _) = setup(&ram);
+        let (mut dev, mock) = setup(&ram);
         let words =
             |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
         let mut set = words(&[R_PCM_SET_PARAMS, 0, 16384, 4096, 0]);
@@ -1343,43 +1396,74 @@ mod tests {
         };
         play(&mut dev, 0)?;
         play(&mut dev, 1)?;
-        assert_eq!(ram.load_index(queue_base(TXQ) + 0x2002)?, 0);
+        let used = || ram.load_index(queue_base(TXQ) + 0x2002);
+        // The stream starts again with both buffers. Returns their numbers.
+        let replayed = |mock: &Mutex<MockState>| {
+            let cmds = std::mem::take(&mut mock.lock().unwrap().cmds);
+            let [
+                AudioCmd::Prepare { generation, params },
+                AudioCmd::Start {
+                    generation: started,
+                },
+                AudioCmd::Write {
+                    generation: written,
+                    seq: first,
+                    pcm,
+                },
+                AudioCmd::Write { seq: second, .. },
+            ] = cmds.as_slice()
+            else {
+                panic!("{cmds:?}")
+            };
+            assert_eq!((params.channels, pcm.as_slice()), (2, &[1, 2, 3, 4][..]));
+            assert_eq!((generation, generation), (started, written));
+            (*generation, [*first, *second])
+        };
+        let done = |mock: &Mutex<MockState>, generation, seq| {
+            mock.lock().unwrap().done.push_back(AudioDone {
+                generation,
+                seq,
+                latency_bytes: 0,
+            });
+        };
 
-        // The host's audio stream does not outlive the process, so the guest
-        // gets back what was still playing.
+        // The guest continues after a snapshot, with its two buffers under way.
+        mock.lock().unwrap().cmds.clear();
         dev.quiesce(&ram, &sink);
-        assert_eq!(ram.load_index(queue_base(TXQ) + 0x2002)?, 2);
-        assert_eq!(Transport::u32_at(&ram.read::<8>(0x60020)?, 0), S_OK);
+        let cmds = std::mem::take(&mut mock.lock().unwrap().cmds);
+        assert_eq!(cmds, [AudioCmd::Release { generation: 1 }]);
+        // This was played before the stream closed.
+        done(&mock, 0, 0);
+        dev.poll(&ram, &sink);
+        assert_eq!(used()?, 0);
+        assert_eq!(replayed(&mock), (1, [2, 3]));
 
+        // It continues somewhere else, and another vCPU is faster than `poll`.
+        dev.quiesce(&ram, &sink);
+        assert_eq!(used()?, 0);
         let saved = dev.save();
         let mock = Arc::new(Mutex::new(MockState::default()));
         let mut dev = Sound::new(Box::new(MockBackend(mock.clone())));
         dev.restore(crate::state::reload(saved), &ram)?;
-        play(&mut dev, 2)?;
-        let cmds = std::mem::take(&mut mock.lock().unwrap().cmds);
-        let [
-            AudioCmd::Prepare { generation, params },
-            AudioCmd::Start {
-                generation: started,
-            },
-            AudioCmd::Write {
-                generation: written,
-                seq,
-                pcm,
-            },
-        ] = cmds.as_slice()
-        else {
-            panic!("{cmds:?}")
-        };
-        assert_eq!((params.channels, pcm.as_slice()), (2, &[1, 2, 3, 4][..]));
-        assert_eq!((generation, generation), (started, written));
-        mock.lock().unwrap().done.push_back(AudioDone {
-            generation: *generation,
-            seq: *seq,
-            latency_bytes: 0,
-        });
+        dev.io(&ram, NOTIFY + TXQ * 2, 2, Some(TXQ as u32), &sink);
+        let (generation, buffers) = replayed(&mock);
+        for seq in buffers {
+            done(&mock, generation, seq);
+        }
         dev.poll(&ram, &sink);
-        assert_eq!(ram.load_index(queue_base(TXQ) + 0x2002)?, 3);
+        assert_eq!(used()?, 2);
+        assert_eq!(Transport::u32_at(&ram.read::<8>(0x60020)?, 0), S_OK);
+        play(&mut dev, 2)?;
+        done(&mock, generation, 2);
+        dev.poll(&ram, &sink);
+        assert_eq!(used()?, 3);
+
+        // A stopped stream does not start again, so the guest gets it all back.
+        play(&mut dev, 3)?;
+        let stop = words(&[R_PCM_STOP, 0]);
+        control_cmd(&ram, &mut dev, 3, &stop, 4);
+        dev.quiesce(&ram, &sink);
+        assert_eq!(used()?, 4);
         Ok(())
     }
 }

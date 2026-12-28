@@ -79,7 +79,7 @@ impl Library {
             expand,
         };
         vm.validate()?;
-        self.check_new_name(&vm.name)?;
+        self.check_new_name(&vm)?;
         // A normal boot can replay the leaf's log. Cloning must never do so.
         let disk = lease.open_disk(chain, false, false).map_err(|e| {
             if e.downcast_ref::<vhdx::OpenError>()
@@ -121,7 +121,7 @@ impl Library {
             report(disk.capacity())?;
             // Do not hold the library lock across disk I/O or callbacks.
             let _guard = lock(&self.0.join("inventory.lock"))?;
-            self.check_new_name(&vm.name)?;
+            self.check_new_name(&vm)?;
             fs::rename(&stage, self.dir(vm.id)).context("publish cloned VM")?;
             Ok(())
         })();

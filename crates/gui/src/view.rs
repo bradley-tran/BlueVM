@@ -461,7 +461,7 @@ impl App {
             && let Some(saved) = &vm.suspended
         {
             let details = column![
-                text("Resume to continue where you left off. To change settings or use snapshots, resume and shut down the VM first.").size(14),
+                text("Resume to continue where you left off. To change settings, resume and shut down the VM first.").size(14),
                 hint(format!(
                     "Saved {}    ·    {} MiB on disk",
                     saved.created_utc,
@@ -573,7 +573,7 @@ impl App {
                 container(
                     row![
                         column![
-                            label("Disk snapshots"),
+                            label("Disk and snapshots"),
                             hint(format!(
                                 "{} saved   ·   {} active layers",
                                 vm.snapshots().len(),
@@ -685,11 +685,11 @@ impl App {
             return welcome();
         };
         let vm = &item.vm;
-        let stopped = item.state == State::Stopped && !self.pending;
+        let state = item.state;
         let full = vm.depth() >= bluevm_core::MAX_DEPTH;
         let back = action("Cancel", Msg::Navigate(Page::Snapshots)).style(outline);
         let mut dialog = Column::new().spacing(16).max_width(510);
-        let mut enabled = stopped;
+        let mut enabled = state != State::Busy && !self.pending;
         let commit = match self.page {
             Page::Restore(id) | Page::DeleteSnapshot(id) => {
                 let Some(s) = vm.snapshots().iter().find(|s| s.id == id) else {
@@ -698,26 +698,64 @@ impl App {
                         .into();
                 };
                 if matches!(self.page, Page::Restore(_)) {
-                    dialog = dialog.push(heading("Restore disk?"))
-                        .push(text(format!("Restore {} to “{}” ({})? The VM will stay stopped. Hardware and network settings stay the same.",vm.name,s.name,s.created_utc)))
-                        .push(checkbox(self.keep_current).label("Keep current disk as a snapshot").on_toggle(Msg::KeepCurrent));
+                    let after = match (s.memory.is_some(), state == State::Running) {
+                        (true, true) => "It continues running from that moment.",
+                        (true, false) => "It will be suspended at that moment, ready to resume.",
+                        (false, true) => {
+                            "This snapshot has no memory, so the VM starts again from its disk."
+                        }
+                        (false, false) => "This snapshot has no memory, so the VM will be stopped.",
+                    };
+                    dialog = dialog.push(heading("Restore snapshot?")).push(text(format!(
+                        "Restore {} to “{}” ({})? {after}",
+                        vm.name, s.name, s.created_utc
+                    )));
+                    let changes = vm.restored_settings(s);
+                    if !changes.is_empty() {
+                        let mut list = column![label("Settings that also go back")].spacing(4);
+                        for change in changes {
+                            list = list.push(text(change).size(14));
+                        }
+                        dialog = dialog.push(list);
+                    }
+                    dialog = dialog
+                        .push(hint(
+                            "Port forwards, shared folders and the files in them stay as they are now.",
+                        ))
+                        .push(
+                            checkbox(self.keep_current)
+                                .label(if state == State::Stopped {
+                                    "Keep current disk as a snapshot"
+                                } else {
+                                    "Keep current disk and memory as a snapshot"
+                                })
+                                .on_toggle(Msg::KeepCurrent),
+                        );
                     if !self.keep_current {
                         dialog = dialog.push(
-                            text("Changes unique to the current disk will be permanently lost.")
-                                .style(text::danger),
+                            text(match state {
+                                State::Running => "The VM loses its power. Its memory and changes unique to the current disk will be permanently lost.",
+                                State::Suspended => "The saved memory and changes unique to the current disk will be permanently lost.",
+                                _ => "Changes unique to the current disk will be permanently lost.",
+                            })
+                            .style(text::danger),
                         );
                     } else if full {
                         enabled = false;
                         dialog = dialog.push(
-                            text("Consolidate first to keep the current disk.")
-                                .style(text::warning),
+                            text(if state == State::Running {
+                                "To keep the current state, suspend or shut down the VM and consolidate its disk first."
+                            } else {
+                                "Consolidate first to keep the current disk."
+                            })
+                            .style(text::warning),
                         );
                     } else {
                         dialog = dialog.push(hint(
                             "You can undo this restore using the new “Before restore” snapshot.",
                         ));
                     }
-                    "Restore disk"
+                    "Restore snapshot"
                 } else {
                     dialog = dialog.push(heading("Delete snapshot?"))
                         .push(text(format!("Permanently remove “{}” from {}? Shared layers remain on disk while another snapshot or the VM needs them.",s.name,vm.name)));
@@ -727,12 +765,16 @@ impl App {
             Page::Compact => {
                 dialog = dialog.push(heading("Consolidate disk layers?"))
                     .push(text(format!("Combine {} active layers into one for {}. All snapshots will be kept. This may require another {} GiB plus metadata and can take several minutes.",vm.depth(),vm.name,vm.disk_gib)));
+                if state == State::Running {
+                    enabled = false;
+                    dialog = dialog.push(hint("Suspend or shut down the VM first."));
+                }
                 "Consolidate disk"
             }
             _ => return self.snapshot_list(item),
         };
-        if item.state != State::Stopped {
-            dialog = dialog.push(hint("Wait for the VM to stop before continuing."));
+        if state == State::Busy && !self.pending {
+            dialog = dialog.push(hint("Wait for the current operation to finish."));
         }
         let mut confirm = button(text(commit).font(strong()).size(14))
             .padding([8, 15])
@@ -750,7 +792,8 @@ impl App {
 
     fn snapshot_list<'a>(&'a self, item: &'a Item) -> Ui<'a> {
         let vm = &item.vm;
-        let ready = item.state == State::Stopped && !self.pending;
+        let state = item.state;
+        let ready = state != State::Busy && !self.pending;
         let full = vm.depth() >= bluevm_core::MAX_DEPTH;
         let head = row![
             column![heading("Snapshots"), hint(&vm.name)]
@@ -773,24 +816,22 @@ impl App {
         .width(Fill);
         if full {
             controls = controls.push(
-                text("Consolidate to make room for more snapshots.")
-                    .size(14)
-                    .style(text::warning),
+                text(if state == State::Running {
+                    "Suspend or shut down the VM and consolidate to make room for more snapshots."
+                } else {
+                    "Consolidate to make room for more snapshots."
+                })
+                .size(14)
+                .style(text::warning),
             );
         }
         let mut disk = row![controls].spacing(12).align_y(Center);
-        if ready && vm.depth() > 1 {
+        if ready && state != State::Running && vm.depth() > 1 {
             disk = disk.push(action("Consolidate", Msg::Navigate(Page::Compact)).style(outline));
         }
         body = body.push(container(disk).padding(16).style(panel));
         if !ready {
-            body = body.push(hint(match item.state {
-                State::Running => "Shut down the VM to create, clone, restore or delete snapshots.",
-                State::Suspended => {
-                    "Resume and shut down the VM to create, clone, restore or delete snapshots."
-                }
-                _ => "Wait for the current operation to finish.",
-            }));
+            body = body.push(hint("Wait for the current operation to finish."));
         } else if !full {
             if vm.storage.is_none() {
                 body = body.push(hint(bluevm_core::SNAPSHOT_WARNING));
@@ -826,21 +867,37 @@ impl App {
             {
                 body = body.push(text(message).size(14).style(text::danger));
             }
+            body = body.push(hint(match state {
+                State::Running => {
+                    "Saves the disk and the memory. The guest pauses for some seconds."
+                }
+                State::Suspended => "Saves the disk and the memory of the suspended VM.",
+                _ => "Saves the disk. Take the snapshot while the VM runs to include its memory.",
+            }));
         }
         if vm.snapshots().is_empty() {
-            body = body.push(hint("No snapshots yet. Save the disk before installing updates or trying a new configuration."));
+            body = body.push(hint("No snapshots yet. Take one before installing updates or trying a new configuration."));
         }
         for s in vm.snapshots() {
-            let mut line = row![
-                column![label(&s.name), hint(&s.created_utc)]
-                    .spacing(4)
-                    .width(Fill)
-            ]
-            .align_y(Center)
-            .spacing(8);
+            let contents = match &s.memory {
+                Some(memory) => {
+                    format!(
+                        "With memory    ·    {}",
+                        bluevm_core::size_label(memory.bytes)
+                    )
+                }
+                None => "Disk only".into(),
+            };
+            let about = hint(format!("{}    ·    {contents}", s.created_utc));
+            let mut line = row![column![label(&s.name), about].spacing(4).width(Fill)]
+                .align_y(Center)
+                .spacing(8);
+            if ready && state == State::Stopped {
+                let clone = Msg::Navigate(Page::Clone(Some(s.id)));
+                line = line.push(action("Clone", clone).style(outline));
+            }
             if ready {
                 line = line
-                    .push(action("Clone", Msg::Navigate(Page::Clone(Some(s.id)))).style(outline))
                     .push(action("Restore", Msg::Navigate(Page::Restore(s.id))).style(outline))
                     .push(
                         action("Delete", Msg::Navigate(Page::DeleteSnapshot(s.id)))
@@ -941,23 +998,21 @@ impl App {
                 );
             }
         }
-        if creating || cloning {
-            general = general.push(label("Name")).push(
-                text_input("VM name", &f.name)
-                    .on_input(Msg::Name)
-                    .padding(8)
-                    .size(15),
-            );
-            if let Some(e) = self.name_error() {
-                valid = false;
-                if !f.name.is_empty() {
-                    general = general.push(text(e).size(13).style(text::danger));
-                }
+        general = general.push(label("Name")).push(
+            text_input("VM name", &f.name)
+                .on_input(Msg::Name)
+                .padding(8)
+                .size(15),
+        );
+        if let Some(e) = self.name_error() {
+            valid = false;
+            if !f.name.is_empty() {
+                general = general.push(text(e).size(13).style(text::danger));
             }
-        } else {
-            general = general.push(value("Name", &f.name));
         }
-        if needs_iso {
+        if running {
+            // The other settings of this section need a stopped VM.
+        } else if needs_iso {
             valid &= !f.iso.trim().is_empty();
             general = general.push(label("Installation ISO")).push(
                 row![
@@ -1339,6 +1394,7 @@ impl App {
         let body = if running {
             column![
                 hint("These settings change while the VM runs. Shut it down to change the others."),
+                section('\u{e946}', "General", general),
                 section('\u{e774}', "Port forwards", net),
                 section('\u{e8b7}', "Shared folders", shared),
             ]

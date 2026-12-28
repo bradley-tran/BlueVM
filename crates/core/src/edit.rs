@@ -25,6 +25,8 @@ pub enum Edit {
         read_only: Option<bool>,
     },
     RemoveShare(String),
+    Rename(String),
+    DeleteSnapshot(Uuid),
 }
 
 fn make_absolute(path: &mut PathBuf) -> Result<()> {
@@ -40,6 +42,11 @@ fn make_absolute(path: &mut PathBuf) -> Result<()> {
 }
 
 impl Edit {
+    /// Whether the saved state of a suspended VM does not notice this.
+    fn suits_suspended(&self) -> bool {
+        matches!(self, Self::Rename(_) | Self::DeleteSnapshot(_))
+    }
+
     /// The runner has another working directory, so it needs complete paths.
     pub(crate) fn absolute(mut self) -> Result<Self> {
         match &mut self {
@@ -101,6 +108,13 @@ impl Vm {
             Edit::RemoveShare(name) => {
                 vm.shares.remove(find(&name)?);
             }
+            Edit::Rename(name) => vm.name = name,
+            Edit::DeleteSnapshot(id) => {
+                let snapshots = vm.storage.as_mut().map(|s| &mut s.snapshots);
+                let snapshots = snapshots.context("no snapshots")?;
+                let index = snapshots.iter().position(|s| s.id == id);
+                snapshots.remove(index.context("snapshot no longer exists")?);
+            }
         }
         vm.validate()?;
         for share in &mut vm.shares {
@@ -121,9 +135,12 @@ impl Vm {
 impl Library {
     /// Change a stopped VM. `control::edit` also changes running ones.
     pub fn apply(&self, id: Uuid, edit: Edit) -> Result<Vm> {
-        let mut lease = self.edit(id)?;
-        lease.vm = lease.vm.edited(edit, &lease.dir)?;
-        lease.save()?;
+        let mut lease = match edit.suits_suspended() {
+            true => self.acquire(id)?,
+            false => self.edit(id)?,
+        };
+        let vm = lease.vm.edited(edit, &lease.dir)?;
+        lease.commit(vm)?;
         Ok(lease.vm)
     }
 }

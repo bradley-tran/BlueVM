@@ -141,12 +141,27 @@ fn write_flush_read(suspend: bool) -> Result<()> {
         let other = tempfile::tempfile()?;
         other.set_len(4096)?;
         let mut other = Block::new_sync(1, Disk::raw(other)?, false, 4);
+        // A disk can grow after a snapshot, but it never shrinks.
         let error = other
             .restore(serde_json::from_slice(&saved)?, &ram)
             .unwrap_err();
         assert!(error.to_string().contains("disk mismatch"), "{error}");
+        // Meanwhile the disk has grown, which the guest has to hear once it
+        // can take interrupts again.
+        copy.set_len(12288)?;
         dev = Block::new_sync(1, Disk::raw(copy)?, false, 4);
         dev.restore(serde_json::from_slice(&saved)?, &ram)?;
+        assert!(sink.take().is_empty());
+        dev.poll(&ram, &sink);
+        let config = Msi {
+            address: 0xfee0_0000,
+            data: 0x4050,
+        };
+        assert_eq!(sink.take(), [config]);
+        dev.poll(&ram, &sink);
+        assert!(sink.take().is_empty());
+        let capacity = dev.io(&ram, dev.state.device_off, 4, None, &sink);
+        assert_eq!(capacity, 24);
     }
 
     // Read on queue 0 -> expects MSI-X vector 1 (APIC ID 1, vector 0x51).
@@ -692,4 +707,58 @@ fn zeroing_keeps_its_place_between_writes() -> Result<()> {
         ]
     );
     Ok(())
+}
+
+/// As for a snapshot of a running VM. The guest does not notice the change.
+#[test]
+fn disk_can_be_exchanged_between_requests() -> Result<()> {
+    let ram = Ram::new(8 << 20)?;
+    let sink = TestSink::new();
+    let (first, second) = (tempfile::tempfile()?, tempfile::tempfile()?);
+    for file in [&first, &second] {
+        file.set_len(1 << 20)?;
+    }
+    let mut dev = Block::new_sync(1, Disk::raw(first.try_clone()?)?, false, 1);
+    setup_blk(&mut dev, &ram, &sink, 1, true);
+    let write = |dev: &mut Block, slot: u16| -> Result<u8> {
+        // Writes the number of the request, from 1.
+        let status = request(&ram, 0, slot, 1, 0, 512)?;
+        ram.store_index(0x11002, slot + 1)?;
+        dev.io(&ram, NOTIFY, 2, Some(0), &sink);
+        for _ in 0..1000 {
+            dev.poll(&ram, &sink);
+            if ram.read::<1>(status)? != [0xff] {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(ram.read::<1>(status)?[0])
+    };
+    let start = |file: &File| -> Result<u8> {
+        let mut start = [9];
+        std::os::windows::fs::FileExt::seek_read(file, &mut start, 0)?;
+        Ok(start[0])
+    };
+    assert_eq!(write(&mut dev, 0)?, 0);
+    assert_eq!((start(&first)?, start(&second)?), (1, 0));
+    dev.detach()?;
+    assert!(dev.detach().is_err());
+    dev.attach(
+        Disk::raw(second.try_clone()?)?,
+        FlushPolicy::Durable,
+        Arc::new(|| {}),
+    )?;
+    first.set_len(0)?;
+    first.set_len(1 << 20)?;
+    assert_eq!(write(&mut dev, 1)?, 0);
+    assert_eq!((start(&first)?, start(&second)?), (0, 2));
+
+    dev.detach()?;
+    second.set_len(2 << 20)?;
+    let disk = Disk::raw(second)?;
+    assert!(
+        dev.attach(disk, FlushPolicy::Durable, Arc::new(|| {}))
+            .is_err()
+    );
+    dev.close()
 }

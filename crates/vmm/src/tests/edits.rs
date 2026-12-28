@@ -89,6 +89,33 @@ fn an_edit_applies_completely_or_not_at_all() -> Result<()> {
     assert!(later.starts_with("The change applies when the guest restarts"));
     assert_eq!(lib.get(id)?.shares.len(), 2);
 
+    // The name and the snapshots change while the guest runs on its layer.
+    change(Edit::Rename("Renamed".into()))?;
+    assert_eq!(lib.find("renamed")?.id, id);
+    drop(change(Edit::Rename("-".into())).unwrap_err());
+    let [layer, top] = [Uuid::new_v4(), Uuid::new_v4()];
+    let mut vm = serde_json::to_value(lib.get(id)?)?;
+    vm["version"] = 2.into();
+    vm["storage"] = serde_json::json!({
+        "active": [layer, top],
+        "snapshots": [
+            { "id": Uuid::new_v4(), "name": "old", "created_utc": "", "chain": [layer] },
+            { "id": Uuid::new_v4(), "name": "base", "created_utc": "", "chain": [] },
+        ],
+    });
+    lock(&lease).commit(serde_json::from_value(vm)?)?;
+    for id in [layer, top] {
+        fs::write(dir.join(format!("layer-{id}.vhdx")), [])?;
+    }
+    for left in [1, 0] {
+        let snapshot = lib.get(id)?.snapshots()[0].id;
+        assert_eq!(change(Edit::DeleteSnapshot(snapshot))?, None);
+        assert_eq!(lib.get(id)?.snapshots().len(), left);
+        assert!(change(Edit::DeleteSnapshot(snapshot)).is_err());
+    }
+    assert_eq!(lib.get(id)?.depth(), 2);
+    assert!(dir.join(format!("layer-{layer}.vhdx")).exists());
+
     // An edit waits for a suspend and then leaves the saved VM alone.
     let error = std::thread::scope(|scope| {
         let mut lease = lock(&lease);

@@ -31,7 +31,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
-pub use suspend::{DISCARD_WARNING, Suspended};
+pub use suspend::{DISCARD_WARNING, Memory, Suspended};
 pub use uuid::Uuid;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
 pub const DISK: &str = "disk.raw";
@@ -205,7 +205,7 @@ impl std::str::FromStr for ClipboardMode {
 
 /// Creation can omit memory to use the verified installer default. Settings
 /// always carry an explicit amount of memory.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resources<M = u32> {
     pub cpus: u32,
     pub memory_mib: M,
@@ -336,6 +336,26 @@ impl Vm {
             (None, None) => "Linux",
         }
     }
+    pub fn resources(&self) -> Resources {
+        Resources {
+            cpus: self.cpus,
+            memory_mib: self.memory_mib,
+            display: self.display,
+            resolution: self.resolution,
+            audio: self.audio,
+            clipboard: self.clipboard,
+        }
+    }
+    fn set_resources(&mut self, resources: Resources) {
+        Resources {
+            cpus: self.cpus,
+            memory_mib: self.memory_mib,
+            display: self.display,
+            resolution: self.resolution,
+            audio: self.audio,
+            clipboard: self.clipboard,
+        } = resources;
+    }
     /// Open an ISO after checking that it is this VM's installation image.
     pub fn open_iso(&self, path: &Path) -> Result<File> {
         installer::open_iso(path, self.installer_id, self.custom_iso.as_ref())
@@ -408,7 +428,48 @@ impl Lease {
         f.flush()?;
         f.sync_all()?;
         drop(f);
-        fs::rename(temp, self.dir.join("vm.json"))?;
+        // Another program, such as a virus scanner, may read it for a moment.
+        let target = self.dir.join("vm.json");
+        for _ in 0..10 {
+            if fs::rename(&temp, &target).is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        fs::rename(temp, target).context("save vm.json")
+    }
+    /// Save another configuration and return the old one, which stays in place
+    /// after an error.
+    fn replace(&mut self, vm: Vm) -> Result<Vm> {
+        let library = Library(self.dir.parent().context("no library")?.into());
+        // Two VMs must not take the same name at the same time.
+        let _names = (vm.name != self.vm.name)
+            .then(|| -> Result<_> {
+                let guard = lock(&library.0.join("inventory.lock"))?;
+                library.check_new_name(&vm)?;
+                Ok(guard)
+            })
+            .transpose()?;
+        let old = std::mem::replace(&mut self.vm, vm);
+        if let Err(error) = self.save() {
+            self.vm = old;
+            return Err(error);
+        }
+        Ok(old)
+    }
+    /// Delete the files that only an older configuration needed. Anything else
+    /// could be left over from an interruption, so never look for such files.
+    fn remove_unused(&self, old: &Vm) {
+        for name in old.files().difference(&self.vm.files()) {
+            if let Err(error) = fs::remove_file(self.dir.join(name)) {
+                tracing::warn!(%name, %error, "unused file retained");
+            }
+        }
+    }
+    /// Save another configuration, and then delete what nothing needs any more.
+    pub fn commit(&mut self, vm: Vm) -> Result<()> {
+        let old = self.replace(vm)?;
+        self.remove_unused(&old);
         Ok(())
     }
 }
@@ -518,19 +579,20 @@ impl Library {
         vm.validate()?;
         self.insert(vm)
     }
-    fn check_new_name(&self, name: &str) -> Result<()> {
+    /// Hold `inventory.lock` until the VM has its name.
+    fn check_new_name(&self, vm: &Vm) -> Result<()> {
         if self
             .list()?
             .iter()
-            .any(|v| v.name.to_lowercase() == name.to_lowercase())
+            .any(|v| v.id != vm.id && v.name.to_lowercase() == vm.name.to_lowercase())
         {
-            return Err(InventoryError::Duplicate(name.to_owned()).into());
+            return Err(InventoryError::Duplicate(vm.name.clone()).into());
         }
         Ok(())
     }
     fn insert(&self, vm: Vm) -> Result<Vm> {
         let _guard = lock(&self.0.join("inventory.lock"))?;
-        self.check_new_name(&vm.name)?;
+        self.check_new_name(&vm)?;
         let dir = self.dir(vm.id);
         fs::create_dir(&dir)?;
         let result = (|| -> Result<()> {
@@ -606,12 +668,7 @@ impl Library {
         let shares = share::resolve_all(shares, &lease.dir)?;
         lease.vm.network = network;
         lease.vm.shares = shares;
-        lease.vm.cpus = resources.cpus;
-        lease.vm.memory_mib = resources.memory_mib;
-        lease.vm.display = resources.display;
-        lease.vm.resolution = resources.resolution;
-        lease.vm.audio = resources.audio;
-        lease.vm.clipboard = resources.clipboard;
+        lease.vm.set_resources(resources);
         if let Some(path) = iso {
             let path = path.canonicalize()?;
             ensure!(
@@ -637,15 +694,16 @@ impl Library {
             "runner.log",
             suspend::STATE,
             suspend::STATE_TEMP,
+            suspend::RESUMED,
         ];
         lease.check_layers()?;
-        let layers = lease.vm.layer_files();
+        let files = lease.vm.files();
         for entry in fs::read_dir(dir)? {
             let e = entry?;
             let name = e.file_name();
             let name = name.to_string_lossy();
             if disk::regular(&e.path()).is_err()
-                || !(OWNED.contains(&name.as_ref()) || layers.contains(name.as_ref()))
+                || !(OWNED.contains(&name.as_ref()) || files.contains(name.as_ref()))
             {
                 bail!("unexpected file in VM folder, keeping all data")
             }

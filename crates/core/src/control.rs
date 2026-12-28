@@ -1,5 +1,5 @@
 //! Local runner protocol. Each connection carries a single request.
-use crate::{ERROR, Edit, InventoryError, Library, Uuid};
+use crate::{ERROR, Edit, InventoryError, Library, Snapshot, Uuid};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     io,
@@ -25,9 +25,14 @@ const SLOWEST_LOAD: u64 = 20 << 20;
 const LIMIT: Duration = Duration::from_secs(3);
 /// A runner gives up on an edit well before this.
 const EDIT_LIMIT: Duration = Duration::from_secs(60);
-/// Comes after the bytes of the actions. A length and the edit as JSON follow.
+/// These come after the bytes of the first actions. A length and a body follow,
+/// which is the edit as JSON or the name of the snapshot.
 const EDIT: u8 = 9;
-const MAX_EDIT: usize = 64 << 10;
+const SNAPSHOT: u8 = 10;
+const MAX_BODY: usize = 64 << 10;
+/// What runners answer to a request from a later version.
+const UNKNOWN_ACTION: &str = "invalid action";
+const UNKNOWN_EDIT: &str = "the VM does not know this change";
 
 #[derive(Debug, Clone, Copy)]
 pub enum Action {
@@ -42,6 +47,9 @@ pub enum Action {
     Reclaim,
     /// Whether that is still going on, or the reason why it failed.
     ReclaimStatus,
+    /// The same for a snapshot. While it goes on, the answer is the percentage
+    /// of the memory already saved, plus one.
+    SnapshotStatus,
 }
 
 pub enum Request {
@@ -49,6 +57,8 @@ pub enum Request {
     /// Answered with nothing if the guest already sees the change, or else with
     /// a sentence that says when it will.
     Edit(Edit),
+    /// Take a snapshot with this name. The answer does not wait for it.
+    Snapshot(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -104,6 +114,7 @@ impl Action {
             Self::Suspend => 6,
             Self::Reclaim => 7,
             Self::ReclaimStatus => 8,
+            Self::SnapshotStatus => 11,
         }
     }
     fn decode(v: u8) -> Result<Self> {
@@ -117,7 +128,8 @@ impl Action {
             6 => Self::Suspend,
             7 => Self::Reclaim,
             8 => Self::ReclaimStatus,
-            _ => bail!("invalid action"),
+            11 => Self::SnapshotStatus,
+            _ => bail!(UNKNOWN_ACTION),
         })
     }
 }
@@ -156,15 +168,17 @@ fn listen(id: Uuid, first: bool) -> Result<NamedPipeServer> {
 impl Request {
     async fn read(pipe: &mut NamedPipeServer) -> Result<Self> {
         let byte = pipe.read_u8().await?;
-        if byte != EDIT {
+        if !matches!(byte, EDIT | SNAPSHOT) {
             return Ok(Self::Action(Action::decode(byte)?));
         }
         let len = pipe.read_u32_le().await? as usize;
-        ensure!(len <= MAX_EDIT, "the change is too large");
+        ensure!(len <= MAX_BODY, "the change is too large");
         let mut body = vec![0; len];
         pipe.read_exact(&mut body).await?;
-        let edit = serde_json::from_slice(&body).context("the VM does not know this change")?;
-        Ok(Self::Edit(edit))
+        Ok(match byte {
+            EDIT => Self::Edit(serde_json::from_slice(&body).context(UNKNOWN_EDIT)?),
+            _ => Self::Snapshot(String::from_utf8(body)?),
+        })
     }
 }
 
@@ -226,36 +240,139 @@ pub async fn request(id: Uuid, action: Action) -> Result<Vec<u8>> {
         .context("runner timed out")?
 }
 
+/// Send a request with a body to the runner that holds the VM.
+async fn send(id: Uuid, kind: u8, body: &[u8]) -> Result<Vec<u8>> {
+    // Something other than a runner can hold the VM, such as a snapshot.
+    let pipe = ClientOptions::new()
+        .open(name(id))
+        .map_err(|_| InventoryError::Busy)?;
+    ensure!(body.len() <= MAX_BODY, "the change is too large");
+    let mut message = vec![kind];
+    message.extend((body.len() as u32).to_le_bytes());
+    message.extend(body);
+    let Ok(answer) = timeout(EDIT_LIMIT, exchange(pipe, &message)).await else {
+        bail!("the VM does not answer. Check its settings before you try again");
+    };
+    let error = match answer {
+        Ok(answer) => return Ok(answer),
+        Err(error) => error,
+    };
+    let text = error.to_string();
+    // Runners before v0.18 close the pipe when they see an unknown request.
+    let closed = error.is::<io::Error>();
+    if text == UNKNOWN_ACTION
+        || text.starts_with(UNKNOWN_EDIT)
+        || (closed && request(id, Action::Status).await.is_ok())
+    {
+        bail!(
+            "the VM still runs with an older version of BlueVM. Shut it down and start it again first"
+        );
+    }
+    Err(match closed {
+        true => error.context("the VM stopped before it answered"),
+        false => error,
+    })
+}
+
+fn is_busy(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref(), Some(InventoryError::Busy))
+}
+
 /// Change a VM, whether it is stopped or running.
 pub async fn edit(lib: &Library, id: Uuid, edit: Edit) -> Result<Applied> {
     let edit = edit.absolute()?;
     match lib.apply(id, edit.clone()) {
         Ok(_) => return Ok(Applied::Stopped),
-        Err(e) if matches!(e.downcast_ref(), Some(InventoryError::Busy)) => (),
+        Err(e) if is_busy(&e) => (),
         Err(e) => return Err(e),
     }
-    // Something other than a runner can hold the VM, such as a snapshot.
-    let pipe = ClientOptions::new()
-        .open(name(id))
-        .map_err(|_| InventoryError::Busy)?;
-    let body = serde_json::to_vec(&edit)?;
-    ensure!(body.len() <= MAX_EDIT, "the change is too large");
-    let mut message = vec![EDIT];
-    message.extend((body.len() as u32).to_le_bytes());
-    message.extend(body);
-    match timeout(EDIT_LIMIT, exchange(pipe, &message)).await {
-        Err(_) => bail!("the VM does not answer. Check its settings before you try again"),
-        Ok(Ok(later)) if later.is_empty() => Ok(Applied::Live),
-        Ok(Ok(later)) => Ok(Applied::Later(String::from_utf8_lossy(&later).into())),
-        // Runners before v0.18 close the pipe when they see an unknown request.
-        Ok(Err(e)) if e.is::<io::Error>() && request(id, Action::Status).await.is_ok() => {
-            bail!(
-                "the VM still runs with an older version of BlueVM. Shut it down and start it again first"
-            )
-        }
-        Ok(Err(e)) if e.is::<io::Error>() => Err(e.context("the VM stopped before it answered")),
-        Ok(Err(e)) => Err(e),
+    let later = send(id, EDIT, &serde_json::to_vec(&edit)?).await?;
+    Ok(match later.is_empty() {
+        true => Applied::Live,
+        false => Applied::Later(String::from_utf8_lossy(&later).into()),
+    })
+}
+
+/// Take a snapshot of a VM, which includes its memory unless it is stopped. A
+/// running guest pauses meanwhile, and `progress` gets the percentage.
+pub async fn snapshot(
+    lib: &Library,
+    id: Uuid,
+    name: String,
+    mut progress: impl FnMut(u8),
+) -> Result<Snapshot> {
+    match lib.create_snapshot(id, name.clone()) {
+        Err(e) if is_busy(&e) => (),
+        result => return result,
     }
+    let known = lib.get(id)?.snapshots().to_vec();
+    send(id, SNAPSHOT, name.as_bytes()).await?;
+    loop {
+        match request(id, Action::SnapshotStatus).await {
+            Ok(status) if status.is_empty() => return lib.get(id)?.snapshot(&name).cloned(),
+            Ok(status) => progress(status[0].saturating_sub(1)),
+            Err(e) if e.is::<io::Error>() => {
+                released(lib, id).await?;
+                // The VM can stop as soon as the snapshot is complete.
+                let vm = lib.get(id)?;
+                if let Some(new) = vm
+                    .snapshots()
+                    .iter()
+                    .find(|s| s.name == name && known.iter().all(|old| old.id != s.id))
+                {
+                    return Ok(new.clone());
+                }
+                bail!(
+                    "the VM stopped before the snapshot was finished. {}",
+                    last_error(lib, id)
+                );
+            }
+            Err(e) => return Err(e),
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Go back to a snapshot. A VM that was running runs again afterwards. Returns
+/// the snapshot of the present state that `keep` asks for.
+pub async fn restore(
+    lib: &Library,
+    id: Uuid,
+    target: Uuid,
+    keep: bool,
+) -> Result<Option<Snapshot>> {
+    match lib.restore_snapshot(id, target, keep) {
+        Err(e) if is_busy(&e) => (),
+        result => return result,
+    }
+    // Find mistakes before the VM stops.
+    lib.check_restore(id, target, keep)?;
+    if keep {
+        suspend(lib, id).await?;
+    } else {
+        request(id, Action::Force).await?;
+        released(lib, id).await?;
+    }
+    let restored = lib.restore_snapshot(id, target, keep);
+    // After an error, the VM goes on from where it was, or boots again if its
+    // memory was not kept.
+    match (restored, start(lib, id).await) {
+        (Ok(previous), Ok(())) => Ok(previous),
+        (Ok(_), Err(e)) => Err(e.context("the snapshot was restored, but the VM did not start")),
+        (Err(e), Ok(())) if keep => Err(e.context("the VM runs on without a change")),
+        (Err(e), Ok(())) => Err(e.context("the VM boots again with its current disk")),
+        (Err(e), Err(_)) => Err(e.context("the VM has stopped, and its disk did not change")),
+    }
+}
+
+/// Wait until the runner of a VM that has stopped lets go of it.
+async fn released(lib: &Library, id: Uuid) -> Result<()> {
+    let started = Instant::now();
+    while lib.busy(id) {
+        ensure!(started.elapsed() < EDIT_LIMIT, "the VM does not stop");
+        sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
 }
 fn runner() -> Result<Command> {
     let system = std::env::var_os("SystemRoot").context("missing Windows system directory")?;
@@ -441,7 +558,7 @@ mod tests {
         let id = Uuid::new_v4();
         let task = tokio::spawn(serve(id, |_| Ok(Vec::new())));
         tokio::task::yield_now().await;
-        let huge = (MAX_EDIT as u32 + 1).to_le_bytes();
+        let huge = (MAX_BODY as u32 + 1).to_le_bytes();
         for (message, expected) in [
             (vec![200], "invalid action"),
             ([&[EDIT][..], &huge].concat(), "too large"),
@@ -476,6 +593,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_waits_for_the_runner() -> Result<()> {
+        let (_root, lib, id) = library()?;
+        let mut lease = lib.acquire(id)?;
+        lease.vm.installed = true;
+        lease.save()?;
+        drop(lease);
+        // Without a runner it happens here.
+        let first = snapshot(&lib, id, "first".into(), |_| ()).await?;
+        assert_eq!(lib.get(id)?.snapshots()[0].id, first.id);
+
+        let lease = std::sync::Mutex::new(Some(lib.acquire(id)?));
+        let polls = std::sync::atomic::AtomicU8::new(0);
+        let task = tokio::spawn(serve(id, move |request| {
+            let mut lease = lease.lock().unwrap();
+            match request {
+                Request::Snapshot(name) => {
+                    polls.store(0, std::sync::atomic::Ordering::Relaxed);
+                    ensure!(name != "refused", "refused");
+                    lease.as_mut().unwrap().create_snapshot(name)?;
+                }
+                Request::Action(Action::SnapshotStatus) => {
+                    let depth = lease.as_ref().unwrap().vm.depth();
+                    if depth > 3 {
+                        return Ok(vec![100]);
+                    }
+                    match polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                        0 => return Ok(vec![1]),
+                        1 => return Ok(vec![44]),
+                        _ => ensure!(depth < 3, "disk full"),
+                    }
+                }
+                _ => (),
+            }
+            Ok(Vec::new())
+        }));
+        tokio::task::yield_now().await;
+        let mut seen = Vec::new();
+        let second = snapshot(&lib, id, "second".into(), |p| seen.push(p)).await?;
+        assert_eq!((second.name.as_str(), seen), ("second", vec![0, 43]));
+        for (name, expected) in [("refused", "refused"), ("third", "disk full")] {
+            let error = snapshot(&lib, id, name.into(), |_| ()).await.unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+
+        // The VM stops before it can report that the snapshot is complete.
+        let stop = async {
+            while lib.get(id).unwrap().depth() < 4 {
+                sleep(Duration::from_millis(10)).await;
+            }
+            task.abort();
+        };
+        let (last, ()) = tokio::join!(snapshot(&lib, id, "last".into(), |_| ()), stop);
+        assert_eq!(last?.id, lib.get(id)?.snapshot("last")?.id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn names_change_in_every_state() -> Result<()> {
+        let (_root, lib, id) = library()?;
+        lib.insert(crate::Vm {
+            name: "Other".into(),
+            disk_gib: 16,
+            ..sample()
+        })?;
+        let rename = |name: &str| Edit::Rename(name.into());
+        let is_taken = |error: anyhow::Error| {
+            matches!(error.downcast_ref(), Some(InventoryError::Duplicate(_)))
+        };
+        assert_eq!(edit(&lib, id, rename("New")).await?, Applied::Stopped);
+        assert_eq!(lib.find("new")?.id, id);
+        // The VM itself does not count as another one.
+        assert_eq!(edit(&lib, id, rename("NEW")).await?, Applied::Stopped);
+        assert!(is_taken(edit(&lib, id, rename("other")).await.unwrap_err()));
+        assert!(edit(&lib, id, rename("-x")).await.is_err());
+        assert_eq!(lib.get(id)?.name, "NEW");
+
+        let mut lease = lib.acquire(id)?;
+        std::fs::write(lease.new_state_file()?, b"x")?;
+        lease.publish_state()?;
+        lease.set_suspended(1)?;
+        drop(lease);
+        assert_eq!(edit(&lib, id, rename("Asleep")).await?, Applied::Stopped);
+        assert!(lib.get(id)?.suspended.is_some());
+
+        // As a runner does it.
+        let lease = std::sync::Mutex::new(lib.acquire(id)?);
+        let task = tokio::spawn(serve(id, move |request| {
+            if let Request::Edit(edit) = request {
+                let mut lease = lease.lock().unwrap();
+                let vm = lease.vm.edited(edit, &lease.dir)?;
+                lease.commit(vm)?;
+            }
+            Ok(Vec::new())
+        }));
+        tokio::task::yield_now().await;
+        assert_eq!(edit(&lib, id, rename("Awake")).await?, Applied::Live);
+        let error = edit(&lib, id, rename("OTHER")).await.unwrap_err();
+        assert_eq!(error.to_string(), "a VM named OTHER already exists");
+        assert_eq!(lib.get(id)?.name, "Awake");
+        task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn old_runner_is_named_as_the_reason() -> Result<()> {
         let (_root, lib, id) = library()?;
         let _lease = lib.acquire(id)?;
@@ -496,6 +717,22 @@ mod tests {
         });
         tokio::task::yield_now().await;
         let error = edit(&lib, id, forward("1:1")).await.unwrap_err();
+        assert!(error.to_string().contains("older version"), "{error}");
+        task.abort();
+
+        // As in v0.18, which answers.
+        let (_root, lib, id) = library()?;
+        let _lease = lib.acquire(id)?;
+        let task = tokio::spawn(serve(id, |request| {
+            Err(match request {
+                Request::Edit(_) => anyhow::anyhow!("unknown variant").context(UNKNOWN_EDIT),
+                _ => anyhow::anyhow!(UNKNOWN_ACTION),
+            })
+        }));
+        tokio::task::yield_now().await;
+        let error = edit(&lib, id, Edit::Rename("x".into())).await.unwrap_err();
+        assert!(error.to_string().contains("older version"), "{error}");
+        let error = snapshot(&lib, id, "x".into(), |_| ()).await.unwrap_err();
         assert!(error.to_string().contains("older version"), "{error}");
         task.abort();
         Ok(())

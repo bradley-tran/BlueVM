@@ -1,34 +1,41 @@
 use anyhow::{Result, ensure};
-use bluevm_core::{Library, SNAPSHOT_WARNING, Snapshot};
+use bluevm_core::{
+    Edit, Library, SNAPSHOT_WARNING, Snapshot, Vm,
+    control::{self, State},
+    size_label,
+};
 use clap::Subcommand;
 use serde_json::{Value, json};
 use std::io::{self, Write};
 
 #[derive(Subcommand)]
 pub(super) enum Command {
-    /// Save the disk of a stopped, installed VM. First use requires BlueVM 0.5+.
+    /// Save the disk of an installed VM, and its memory unless it is shut down.
+    /// A running guest pauses for some seconds. First use requires BlueVM 0.5+.
     Create { vm: String, name: String },
     /// Show the newest snapshot first. Also works while running.
     List { vm: String },
-    /// Start a new disk branch at this snapshot. Keep the current disk by default.
+    /// Go back to a snapshot, and keep the current state as another one. A VM
+    /// that was running runs again afterwards.
     Restore {
         vm: String,
         snapshot: String,
-        /// Permanently discard changes unique to the current disk.
+        /// Permanently discard the current state. A running VM loses its power.
         #[arg(long)]
         discard_current: bool,
         /// Skip confirmation. Does not imply --discard-current.
         #[arg(long, short)]
         yes: bool,
     },
-    /// Remove a snapshot. Shared layers remain in use.
+    /// Remove a snapshot, also while the VM runs. Shared layers remain in use.
     Delete {
         vm: String,
         snapshot: String,
         #[arg(long, short)]
         yes: bool,
     },
-    /// Combine active layers while stopped. All snapshots are preserved.
+    /// Combine active layers of a stopped or suspended VM. All snapshots are
+    /// preserved.
     Compact { vm: String },
 }
 
@@ -45,10 +52,32 @@ fn confirm(yes: bool, json: bool, name: &str, message: &str) -> Result<()> {
 }
 
 fn entry(s: &Snapshot) -> Value {
-    json!({"id":s.id,"name":s.name,"created_utc":s.created_utc})
+    let memory = s.memory.as_ref().map(|m| m.bytes);
+    json!({"id":s.id,"name":s.name,"created_utc":s.created_utc,"memory_bytes":memory})
 }
 
-pub(super) fn execute(lib: &Library, command: Command, json: bool) -> Result<()> {
+/// What happens to the VM, for the question before it does.
+fn effect(vm: &Vm, s: &Snapshot, state: State, discard: bool) -> String {
+    let mut effect = match (discard, state) {
+        (false, State::Stopped) => "The current disk will be kept as a snapshot.",
+        (false, _) => "The current disk and memory will be kept as a snapshot.",
+        (true, State::Stopped) => "Changes unique to the current disk will be permanently lost.",
+        (true, State::Suspended) => {
+            "The saved memory and changes unique to the current disk will be permanently lost."
+        }
+        (true, _) => {
+            "The VM loses its power. Its memory and changes unique to the current disk will be permanently lost."
+        }
+    }
+    .to_owned();
+    let changes = vm.restored_settings(s);
+    if !changes.is_empty() {
+        effect += &format!(" Settings that also go back: {}.", changes.join(", "));
+    }
+    effect
+}
+
+pub(super) async fn execute(lib: &Library, command: Command, json: bool) -> Result<()> {
     let vm = lib.find(match &command {
         Command::Create { vm, .. }
         | Command::List { vm }
@@ -70,7 +99,16 @@ pub(super) fn execute(lib: &Library, command: Command, json: bool) -> Result<()>
             }
             if !json {
                 for s in vm.snapshots() {
-                    println!("{}  {}  {}", s.created_utc, s.id, s.name);
+                    let memory = s.memory.as_ref();
+                    let memory =
+                        memory.map(|m| format!("  (with memory, {})", size_label(m.bytes)));
+                    println!(
+                        "{}  {}  {}{}",
+                        s.created_utc,
+                        s.id,
+                        s.name,
+                        memory.unwrap_or_default()
+                    );
                 }
             }
             json!(vm.snapshots().iter().map(entry).collect::<Vec<_>>())
@@ -79,7 +117,10 @@ pub(super) fn execute(lib: &Library, command: Command, json: bool) -> Result<()>
             if vm.storage.is_none() && vm.installed {
                 warn(SNAPSHOT_WARNING);
             }
-            let s = lib.create_snapshot(vm.id, name)?;
+            if !json && control::state(lib, vm.id).await == State::Running {
+                eprintln!("Saving {}, which pauses meanwhile…", vm.name);
+            }
+            let s = control::snapshot(lib, vm.id, name, |_| ()).await?;
             if !json {
                 println!("Created {}  [{}]", s.name, s.id);
             }
@@ -92,25 +133,23 @@ pub(super) fn execute(lib: &Library, command: Command, json: bool) -> Result<()>
             ..
         } => {
             let s = vm.snapshot(&snapshot)?;
-            let effect = if discard_current {
-                "Changes unique to the current disk will be permanently lost."
-            } else {
-                "The current disk will be kept as a snapshot."
-            };
+            let state = control::state(lib, vm.id).await;
+            let effect = effect(&vm, s, state, discard_current);
             confirm(
                 yes,
                 json,
                 &vm.name,
                 &format!("Restore {} to {}? {effect}", vm.name, s.name),
             )?;
-            let kept = lib.restore_snapshot(vm.id, s.id, !discard_current)?;
+            let kept = control::restore(lib, vm.id, s.id, !discard_current).await?;
+            let state = control::state(lib, vm.id).await.label();
             if !json {
-                println!("Restored {} to {}. The VM is stopped.", vm.name, s.name);
+                println!("Restored {} to {}. The VM is {state}.", vm.name, s.name);
                 if let Some(k) = &kept {
                     println!("Saved {}  [{}]", k.name, k.id);
                 }
             }
-            json!({"restored":s.id,"kept":kept.as_ref().map(entry)})
+            json!({"restored":s.id,"kept":kept.as_ref().map(entry),"state":state})
         }
         Command::Delete { snapshot, yes, .. } => {
             let s = vm.snapshot(&snapshot)?;
@@ -123,7 +162,7 @@ pub(super) fn execute(lib: &Library, command: Command, json: bool) -> Result<()>
                     s.name, vm.name
                 ),
             )?;
-            lib.delete_snapshot(vm.id, s.id)?;
+            control::edit(lib, vm.id, Edit::DeleteSnapshot(s.id)).await?;
             if !json {
                 println!("Deleted snapshot {}.", s.name);
             }
@@ -131,7 +170,7 @@ pub(super) fn execute(lib: &Library, command: Command, json: bool) -> Result<()>
         }
         Command::Compact { .. } => {
             warn(&format!(
-                "Consolidation may need another {} GiB plus metadata. Keep the VM stopped.",
+                "Consolidation may need another {} GiB plus metadata. Do not start the VM meanwhile.",
                 vm.disk_gib
             ));
             lib.compact(vm.id)?;

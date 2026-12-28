@@ -30,7 +30,7 @@ struct Args {
 enum Command {
     /// Check WHP by executing a small test guest.
     Doctor,
-    /// Manage offline copy-on-write disk snapshots.
+    /// Take and restore snapshots, also while the VM runs.
     #[command(subcommand)]
     Snapshot(snapshot::Command),
     /// Copy a stopped installation or snapshot to an independent VM.
@@ -113,6 +113,11 @@ enum Command {
         /// Larger disk capacity in GiB. The guest uses it from its next start. A disk cannot shrink.
         #[arg(long)]
         disk: Option<u32>,
+    },
+    /// Give a VM another name. Also works while it runs.
+    Rename {
+        name: String,
+        new_name: String,
     },
     /// Change a VM's network. Omitted forwarding rules are preserved.
     /// While the VM runs, only its forwards can change.
@@ -310,7 +315,7 @@ async fn execute(args: Args) -> Result<()> {
     let lib = Library::open()?;
     match args.command {
         Command::Doctor | Command::Images => unreachable!(),
-        Command::Snapshot(command) => snapshot::execute(&lib, command, json)?,
+        Command::Snapshot(command) => snapshot::execute(&lib, command, json).await?,
         Command::Clone(args) => {
             let vm = cloning::execute(&lib, args, json).await?;
             show(&lib, &vm, json).await
@@ -382,6 +387,15 @@ async fn execute(args: Args) -> Result<()> {
                 disk,
             )?;
             show(&lib, &vm, json).await
+        }
+        Command::Rename { name, new_name } => {
+            let vm = lib.find(&name)?;
+            control::edit(&lib, vm.id, Edit::Rename(new_name.clone())).await?;
+            if json {
+                println!("{}", json!({"id":vm.id,"name":new_name}));
+            } else {
+                println!("Renamed {} to {new_name}", vm.name);
+            }
         }
         Command::Network {
             name,

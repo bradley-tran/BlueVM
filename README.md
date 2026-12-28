@@ -71,13 +71,16 @@ Use a name or UUID. Run `bluevm --help` for options. Add `--json` for machine-re
 .\bluevm.exe suspend Debian
 .\bluevm.exe forward add Debian 2222:22
 .\bluevm.exe reclaim Debian
-.\bluevm.exe stop Debian
-.\bluevm.exe set Debian --disk 64
+.\bluevm.exe rename Debian Work
+.\bluevm.exe stop Work
+.\bluevm.exe set Work --disk 64
 ```
 
 Closing either window or exiting the CLI leaves the VM running in the current Windows session. **Open console** or `console` reconnects. Shutdown and restart simulate the ACPI power button. Confirm shutdown inside the guest if prompted. GNOME powers off without asking. For a restart, the runner starts a fresh boot after shutdown. When you sign out of Windows, shut down or restart the PC, BlueVM [suspends running VMs](#suspend-and-resume).
 
 Use `stop Debian --force` only when necessary. It cuts power and can lose guest data. `delete Debian` permanently removes a stopped VM and its disk after name confirmation. `--yes` skips the prompt.
+
+You can rename a VM at any time with `rename`, or in **Settings** while it is running or stopped. The name in the Windows volume mixer changes at the next start. The guest keeps its own host name.
 
 ## Suspend and resume
 
@@ -95,17 +98,17 @@ Suspend saves the memory of a running VM to disk and stops it. Resume continues 
 
 - **Disk space:** the saved memory is stored beside the virtual disk and needs up to the size of the VM's RAM. Memory that the guest never used takes no space. If there is not enough space, the VM continues to run, and the manager and `last-error.txt` give the reason.
 - **Privacy:** the file `saved.state` holds the guest's memory without encryption, which can include passwords and keys. BlueVM deletes it when the VM resumes.
-- **Settings, snapshots and clones** need a VM that is shut down, not suspended. Resume it and shut it down first, or discard its saved state.
+- **Settings and clones** need a VM that is shut down, not suspended. Resume it and shut it down first, or discard its saved state. [Snapshots](#snapshots) also work while it is suspended.
 - **Network:** open connections end. The guest keeps its address, and port forwards work again after the resume.
 - **Shared folders:** files that the guest had open are opened again. If Windows has deleted, renamed or replaced such a file in the meantime, the guest gets an I/O error for it.
 - **Clock:** BlueVM sets the guest's clock after a resume if the guest runs the QEMU guest agent. Fedora Workstation includes it. On Debian and Ubuntu, run `sudo apt install qemu-guest-agent` once. Without the agent, the clock is behind until the guest synchronizes it.
 - **Same PC:** a saved state only resumes on the same processor, with the disk exactly as it was. BlueVM refuses anything else and keeps the saved state.
 
-**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it. v0.16 and newer refuse a state from v0.15 and keep it, so you can still resume it with v0.15. v0.18 resumes VMs that were suspended with v0.16 or v0.17, but those versions refuse a state from v0.18.
+**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it. v0.16 and newer refuse a state from v0.15 and keep it, so you can still resume it with v0.15. v0.19 resumes VMs that were suspended with v0.16 or newer. Do not resume a VM with an older version than the one that suspended it.
 
 ## Clone a VM
 
-Boot the installed system once so BlueVM recognizes it, then shut down the guest. Choose **Clone VM** in the manager to copy its current disk, or open **Snapshots** and choose **Clone** beside a saved state. Pick a unique name, adjust the settings and choose **Clone VM**. The new VM starts out stopped.
+Boot the installed system once so BlueVM recognizes it, then shut down the guest. Choose **Clone VM** in the manager to copy its current disk, or open **Snapshots** and choose **Clone** beside a snapshot. A clone gets the disk of a snapshot, but not its memory. Pick a unique name, adjust the settings and choose **Clone VM**. The new VM starts out stopped.
 
 ```powershell
 .\bluevm.exe clone Debian Debian-Dev
@@ -180,11 +183,18 @@ The helpers are added to the initrd in memory and run only in the live session. 
 
 Installation also depends on the network and on the drive that holds the VM. An installation with updates downloads about 540 MB. If the default library is on a slow or nearly full drive, [set `BLUEVM_HOME`](#limits-and-troubleshooting) to a folder on a faster one before creating the VM.
 
-## Disk snapshots
+## Snapshots
 
-Use a snapshot to undo changes to an installed system. Boot the installed disk once so BlueVM can recognize it, then shut down the guest cleanly. Open **Snapshots** in the manager, enter a name and choose **Create snapshot**. You can list snapshots while running. Creating, restoring, deleting and consolidating require a stopped VM.
+Use a snapshot to undo changes to an installed system. Boot the installed disk once so BlueVM can recognize it. Then open **Snapshots** in the manager, enter a name and choose **Create snapshot**. This works in every state of the VM:
 
-**Before the first snapshot**, upgrade all three executables together. The first snapshot changes this VM to configuration version 2. Older versions of BlueVM can fail to list the entire library if it contains a version 2 VM. VMs without snapshots keep the original RAW format until their first snapshot.
+| The VM is | The snapshot contains |
+| --- | --- |
+| Running or suspended | The disk and the memory, with all open programs. |
+| Stopped | The disk only. |
+
+**A running guest pauses while BlueVM saves its memory.** How long depends on the drive and on how much memory the guest uses. With 1.4 GB, a busy guest paused for 1.5 to 1.7 seconds on one SSD, and for 4 to 18 seconds on a slower one that was almost full. It then continues where it was, and its network connections stay open. If the snapshot fails, for example because the drive is full, the guest continues without it.
+
+**Before the first snapshot**, upgrade all three executables together. The first snapshot changes this VM to configuration version 2. VMs without snapshots keep the original RAW format until their first snapshot. **Do not use a VM that has snapshots with memory with BlueVM v0.18 or older.** Those versions show such snapshots as disk only, and lose the saved memory when they change the VM. Versions before v0.5 can fail to list the entire library.
 
 ```powershell
 .\bluevm.exe snapshot create Debian clean-install
@@ -193,17 +203,35 @@ Use a snapshot to undo changes to an installed system. Boot the installed disk o
 .\bluevm.exe snapshot delete Debian clean-install
 ```
 
-Select **Restore** to roll back the system disk. **Keep current disk as a snapshot** starts checked. BlueVM saves the previous state as **Before restore** with a UTC timestamp. You can restore that snapshot to undo the rollback. The VM stays stopped. Its processor, RAM, [disk size](#give-a-vm-a-larger-disk), display, network and forward settings stay unchanged. Snapshots do not save RAM or running applications.
+### Restore a snapshot
 
-Use names or UUIDs. Snapshot names must be unique per VM, ignoring case. Both restore and deletion prompt for confirmation. Supply `--yes` to skip the prompt, which is required with `--json`. Restore still keeps the current state with `--yes`. Clearing the checkbox or passing `--discard-current` **permanently discards changes unique to the current disk**. The CLI returns the automatic snapshot's ID in `kept.id` when using JSON.
+Select **Restore** to go back to a snapshot, also while the VM runs. What happens next depends on the snapshot:
+
+| Snapshot | VM was running | VM was suspended or stopped |
+| --- | --- | --- |
+| With memory | It continues from the moment of the snapshot. | It is suspended at that moment. **Resume** continues. |
+| Disk only | It boots from the restored disk. | It is stopped. |
+
+**Keep current disk and memory as a snapshot** starts checked. BlueVM saves the present state as **Before restore** with a UTC timestamp. You can restore that snapshot to undo the rollback. Clearing the checkbox or passing `--discard-current` **permanently discards the present state**, and a running VM loses its power.
+
+- **Hardware settings go back together with the memory:** processors, RAM, display adapter, resolution, audio, clipboard, and whether the network is on. The dialog and the CLI list what changes. A disk-only snapshot leaves the settings alone.
+- **Port forwards and shared folders stay as they are now.** A restore never shares a folder again that you have removed. The files in shared folders do not go back either.
+- **The disk keeps its present [size](#give-a-vm-a-larger-disk)** if it has grown since the snapshot.
+- **Network and clock** behave as after a [resume](#suspend-and-resume). Connections from the time of the snapshot are closed, and the guest agent corrects the clock.
+- **Random numbers:** the guest does not notice that it was restored. If you restore the same snapshot twice, both runs start with the same random state. Do not create keys or passwords right after a restore. Restart the guest first.
+- **If the memory cannot be used**, for example with another processor, the disk still works. Restore the snapshot, then choose **Discard saved state** and start the VM. It boots as after a power cut.
+
+Use names or UUIDs. Snapshot names must be unique per VM, ignoring case. Both restore and deletion prompt for confirmation. Supply `--yes` to skip the prompt, which is required with `--json`. Restore still keeps the current state with `--yes`. With `--json`, `restore` returns the ID of the automatic snapshot in `kept.id` and the state of the VM in `state`. `list` returns the size of the saved memory in `memory_bytes`, or `null` for a disk-only snapshot.
 
 ### Storage and recovery
 
 BlueVM freezes `disk.raw` as the base and stores changes in copy-on-write layers. Each snapshot starts a new layer. Restoring starts a fresh branch above the chosen snapshot. Deleting a snapshot frees only layers no longer needed by the VM or any other snapshot. Deleting the VM removes all its snapshots. Deleting the last snapshot keeps the VM in version 2.
 
-At eight active layers, choose **Consolidate** or run `bluevm snapshot compact Debian` before saving another snapshot. This combines the active changes into one layer and keeps all snapshots. Allow up to the virtual disk capacity plus metadata in free space for the new layer. Keep the VM stopped until it finishes.
+At eight active layers, choose **Consolidate** or run `bluevm snapshot compact Debian` before saving another snapshot. This combines the active changes into one layer and keeps all snapshots. Allow up to the virtual disk capacity plus metadata in free space for the new layer. The VM has to be stopped or suspended until it finishes.
 
-**Back up the entire stopped VM directory** reported by `info`. Keep `vm.json`, `disk.raw` and every `layer-*.vhdx` file together. A suspended VM also has a `saved.state`. The layers depend on their parents and BlueVM metadata. Never mount, rename or edit them separately. A local snapshot cannot protect against loss of the host drive.
+**Snapshots with memory** also have a file `memory-*.state`, which takes up to the size of the VM's RAM. It holds the guest's memory **without encryption**, which can include passwords and keys, and stays until you delete the snapshot.
+
+**Back up the entire stopped VM directory** reported by `info`. Keep `vm.json`, `disk.raw` and every `layer-*.vhdx` and `memory-*.state` file together. A suspended VM can also have a `saved.state`, and a VM that was restored a `resumed.txt`. The layers depend on their parents and BlueVM metadata. Never mount, rename or edit them separately. A local snapshot cannot protect against loss of the host drive.
 
 If an operation is interrupted, reopen the library and check `snapshot list`. BlueVM uses the last published configuration. If a layer is missing or invalid, preserve the directory and recover a matching complete backup. BlueVM refuses to boot an incomplete active chain. An interrupted operation can leave an extra file. BlueVM refuses VM deletion if it finds unexpected files.
 
@@ -372,7 +400,7 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 ## Limits and troubleshooting
 
 - BlueVM directly boots Linux with a `virtio-gpu` 2D display (or optional fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices.
-- Keep `/boot` on ext4. Debian and Ubuntu need it on the root partition. Disk encryption, LVM, guests other than Linux, firmware boot, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), microphone/audio capture, per-endpoint host audio selection, rich-text/HTML or file drag-and-drop clipboard transfers, USB and live snapshots are outside v0.18.
+- Keep `/boot` on ext4. Debian and Ubuntu need it on the root partition. Disk encryption, LVM, guests other than Linux, firmware boot, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), microphone/audio capture, per-endpoint host audio selection, rich-text/HTML or file drag-and-drop clipboard transfers and USB are outside v0.19.
 - All 1–8 vCPU guests require WHP Local APIC (`xAPIC`) emulation. BlueVM provides a 24-pin Intel `82093AA` I/O APIC (`0xfec0_0000`), ACPI `DSDT` `_PRT` INTx routing (GSIs 16–23), and per-device MSI-X vectors across all vCPUs. All Virtio devices use the modern Virtio 1.0 PCI transport, including multi-queue `virtio-blk` (`1af4:1042`, one queue and vector per vCPU on `/dev/vda`), `virtio-net` (`1af4:1041`, split RX/TX vectors), and `virtio-rng` (`1af4:1044`, host entropy via Windows `BCryptGenRandom`). CPU hotplug and affinity controls are unavailable.
 - Networking supports IPv4 NAT and local TCP and UDP forwards. IPv6 forwarding, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.

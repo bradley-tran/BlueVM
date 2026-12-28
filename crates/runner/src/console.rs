@@ -43,13 +43,13 @@ const TOOLBAR: f32 = 44.;
 const MIN_WINDOW: Size = Size::new(840., 380.);
 const FRAMEBUFFER_WINDOW: Size = Size::new(1024., 576. + TOOLBAR);
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(250);
-pub fn run(name: String, shared: Arc<Shared>) -> iced::Result {
+pub fn run(shared: Arc<Shared>) -> iced::Result {
     iced::daemon(
         move || Console::new(shared.clone()),
         Console::update,
         Console::view,
     )
-    .title(move |_: &Console, _| format!("{name}  —  BlueVM"))
+    .title(|console: &Console, _| format!("{}  —  BlueVM", console.shared.name()))
     .theme(|_: &Console, _| Theme::Dark)
     .default_font(iced::Font::with_name("Segoe UI"))
     .subscription(Console::subscription)
@@ -120,7 +120,7 @@ impl Widget<Msg, Theme, iced::Renderer> for Pointer {
 
 /// Everything the console shows or acts on besides the picture and pointer.
 #[derive(PartialEq)]
-struct Flags([bool; 6], u64, u32);
+struct Flags([bool; 6], u64, Option<String>);
 impl Flags {
     fn read(shared: &Shared) -> Self {
         let display = &shared.display;
@@ -135,7 +135,7 @@ impl Flags {
             ]
             .map(|flag| flag.load(Ordering::Acquire)),
             shared.boot.load(Ordering::Acquire),
-            display.suspending.load(Ordering::Acquire),
+            shared.saving(),
         )
     }
 }
@@ -866,13 +866,8 @@ impl Console {
         } else {
             mouse::Interaction::Idle
         });
-        let suspending =
-            self.shared.suspending.load(Ordering::Acquire).then(|| {
-                // Zero until the first part of the state is written.
-                let status = match self.shared.display.suspending.load(Ordering::Acquire) {
-                    0 => "Suspending…".to_owned(),
-                    n => format!("Suspending…  {}%", n - 1),
-                };
+        let saving =
+            self.shared.saving().map(|status| {
                 container(container(text(status).size(18)).padding([14, 24]).style(
                     |theme: &Theme| container::Style {
                         background: Some(theme.extended_palette().background.weak.color.into()),
@@ -882,7 +877,7 @@ impl Console {
                 ))
                 .center(Fill)
             });
-        let area = stack![area].push(suspending);
+        let area = stack![area].push(saving);
         let status = if self.focused {
             "Right Ctrl to release"
         } else if self.seamless {
@@ -1051,7 +1046,7 @@ mod tests {
                 assert!(told().await);
                 assert!(!told().await);
             }
-            shared.display.suspending.store(7, Ordering::Release);
+            *shared.display.snapshot.lock().unwrap() = LiveSnapshot::Saving(7);
             assert!(told().await);
             assert!(!told().await);
             shared.done.store(true, Ordering::Release);

@@ -332,6 +332,36 @@ fn whp_save_restore() -> Result<()> {
     )
 }
 
+/// Whether `new` still has everything that is in `old`.
+fn includes(new: &serde_json::Value, old: &serde_json::Value) -> bool {
+    use serde_json::Value::{Array, Object};
+    match (new, old) {
+        (Object(new), Object(old)) => old
+            .iter()
+            .all(|(key, old)| new.get(key).is_some_and(|new| includes(new, old))),
+        (Array(new), Array(old)) => {
+            new.len() == old.len() && new.iter().zip(old).all(|(new, old)| includes(new, old))
+        }
+        _ => new == old,
+    }
+}
+
+/// Snapshots keep states for a long time, so later versions have to read them.
+/// The file is from a Debian guest that had files open in a shared folder and
+/// played a sound. It is reduced to one vCPU, and has the ISO of a live guest.
+#[test]
+fn states_from_v0_19_stay_readable() -> Result<()> {
+    let old: serde_json::Value = serde_json::from_str(include_str!("saved-v0.19.json"))?;
+    let saved: crate::suspend::Saved = serde_json::from_value(old.clone())?;
+    let new = serde_json::to_value(&saved)?;
+    for (part, old) in old["board"]["pci"].as_object().unwrap() {
+        assert!(!old.is_null(), "{part} is not covered");
+        assert!(includes(&new["board"]["pci"][part], old), "{part}");
+    }
+    assert!(includes(&new, &old));
+    Ok(())
+}
+
 const SUSPENDS: u32 = 20;
 
 /// Runs as root in the live guest and writes files until it is told to stop.
@@ -458,37 +488,53 @@ pub(super) fn drive_vm(
 pub(super) type Change<'a> = dyn Fn(Edit) -> Result<Option<String>> + 'a;
 
 /// What `edit` needs of a running VM.
-struct Live {
-    lease: Mutex<Lease>,
-    network: NetworkSession,
-    shares: ShareSession,
+pub(super) struct Live {
+    pub lease: Mutex<Lease>,
+    pub network: NetworkSession,
+    pub shares: ShareSession,
 }
 
 pub(super) fn drive_and_change_vm(
     lib: &bluevm_core::Library,
     id: bluevm_core::Uuid,
     drive: impl FnOnce(&Sender<Input>, &DisplayState, &AtomicU32, &Change) -> Result<()> + Send,
+    present: impl FnMut(u32, u32, Option<Rect>, &mut Vec<u8>),
+) -> Result<()> {
+    let drive = |tx: &_, display: &_, stops: &_, current: &RwLock<Option<Live>>| {
+        drive(tx, display, stops, &|change| {
+            wait("the VM did not start", 60, || {
+                current.read().unwrap().is_some()
+            })?;
+            let live = current.read().unwrap();
+            let live = live.as_ref().context("the VM has stopped")?;
+            edit(&live.lease, &live.network, &live.shares, change)
+        })
+    };
+    let again = |exit| Ok(exit == Exit::Suspended);
+    drive_live(lib, id, drive, present, again)
+}
+
+/// Run a VM as long as `again` says so each time it stops, with a count of
+/// these stops for `drive`.
+pub(super) fn drive_live(
+    lib: &bluevm_core::Library,
+    id: bluevm_core::Uuid,
+    drive: impl FnOnce(&Sender<Input>, &DisplayState, &AtomicU32, &RwLock<Option<Live>>) -> Result<()>
+    + Send,
     mut present: impl FnMut(u32, u32, Option<Rect>, &mut Vec<u8>),
+    mut again: impl FnMut(Exit) -> Result<bool>,
 ) -> Result<()> {
     let (tx, rx) = channel();
-    let suspended = AtomicU32::new(0);
+    let stops = AtomicU32::new(0);
     // A host at 150%, which Xfce would not notice by itself.
     let display = DisplayState {
         dpi: TEST_DPI.into(),
         ..Default::default()
     };
     let current = RwLock::new(None::<Live>);
-    let change = |change: Edit| {
-        wait("the VM did not start", 60, || {
-            current.read().unwrap().is_some()
-        })?;
-        let live = current.read().unwrap();
-        let live = live.as_ref().context("the VM has stopped")?;
-        edit(&live.lease, &live.network, &live.shares, change)
-    };
     std::thread::scope(|scope| {
         let driver = scope.spawn(|| {
-            let result = drive(&tx, &display, &suspended, &change);
+            let result = drive(&tx, &display, &stops, &current);
             let _ = tx.send(Input::Force);
             result
         });
@@ -515,16 +561,16 @@ pub(super) fn drive_and_change_vm(
                 &display,
                 &mut present,
                 |_| {},
-                || {},
+                |_| {},
             );
             // Lets go of the VM, as a runner does when it ends.
             drop(live);
             *current.write().unwrap() = None;
             let exit = exit?;
-            if exit != Exit::Suspended {
+            if !again(exit)? {
                 break exit;
             }
-            suspended.fetch_add(1, Ordering::Release);
+            stops.fetch_add(1, Ordering::Release);
         };
         assert_eq!(exit, Exit::Off);
         driver.join().unwrap()
@@ -543,6 +589,27 @@ fn live_script(
     let work = tempfile::tempdir_in(dir)?;
     std::fs::write(work.path().join("go"), script)?;
     let lib = bluevm_core::Library::at(dir.join("library"))?;
+    let id = live_vm(&lib, cpus, work.path())?;
+    let drive = |tx: &_, _: &_, suspended: &_| drive(tx, work.path(), suspended);
+    let driven = drive_vm(&lib, id, drive, present);
+    let vm_dir = lib.dir(id);
+    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+    let output = read(work.path().join("output"));
+    let log = read(vm_dir.join(LOG));
+    driven.with_context(|| format!("Guest output follows\n{output}\n{log}"))?;
+    ensure!(
+        output.lines().any(|line| line == "passed") && !kernel_problem(&log),
+        "the workload failed. Guest output follows\n{output}\n{log}"
+    );
+    Ok(vm_dir)
+}
+
+/// A new VM that boots Debian's live system, with `work` as a shared folder.
+pub(super) fn live_vm(
+    lib: &bluevm_core::Library,
+    cpus: u32,
+    work: &Path,
+) -> Result<bluevm_core::Uuid> {
     let iso = std::env::var_os("BLUEVM_TEST_ISO").context("BLUEVM_TEST_ISO")?;
     let vm = lib.create(
         "Work".into(),
@@ -560,22 +627,11 @@ fn live_script(
         bluevm_core::Network::default(),
         vec![bluevm_core::SharedFolder {
             name: "work".into(),
-            path: work.path().into(),
+            path: work.into(),
             read_only: false,
         }],
     )?;
-    let drive = |tx: &_, _: &_, suspended: &_| drive(tx, work.path(), suspended);
-    let driven = drive_vm(&lib, vm.id, drive, present);
-    let vm_dir = lib.dir(vm.id);
-    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
-    let output = read(work.path().join("output"));
-    let log = read(vm_dir.join(LOG));
-    driven.with_context(|| format!("Guest output follows\n{output}\n{log}"))?;
-    ensure!(
-        output.lines().any(|line| line == "passed") && !kernel_problem(&log),
-        "the workload failed. Guest output follows\n{output}\n{log}"
-    );
-    Ok(vm_dir)
+    Ok(vm.id)
 }
 
 #[test]

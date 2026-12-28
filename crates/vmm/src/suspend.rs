@@ -1,18 +1,19 @@
 //! Save a running VM to disk and continue it later.
 //!
 //! No vCPU runs while the VM is saved or restored, so memory, vCPUs and devices
-//! belong to one moment. Until the state is complete on disk, every error lets
-//! the VM continue. Once a VM has been resumed, its state is never used again.
+//! belong to one moment. If anything goes wrong on the way, the VM continues, or
+//! it stays suspended if its disk is gone. A state is used only once, except in
+//! a snapshot, which brings the disk back together with it.
 use crate::{
     devices::{Board, SavedBoard},
     machine::Machine,
     state::{self, Reader},
     vcpu::{self, Host, Vcpu},
 };
-use anyhow::{Context, Result, ensure};
-use bluevm_core::Lease;
+use anyhow::{Context, Result};
+use bluevm_core::{Lease, Snapshot};
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::{fs, sync::Arc, time::Instant};
 
 #[derive(Serialize, Deserialize)]
 pub struct Saved {
@@ -44,76 +45,153 @@ pub struct Origin {
     pub iso: bool,
 }
 
-/// Write and publish the state. The VM is frozen afterwards. If this fails it
-/// has not lost any time and can run on.
-pub fn save(
-    machine: &mut Machine,
-    board: &mut Board,
-    lease: &Lease,
-    origin: &Origin,
-    progress: &(dyn Fn(u64, u64) + Sync),
-) -> Result<u64> {
-    machine
-        .partition
-        .suspend_time()
-        .context("stop guest time")?;
-    board.pause_time();
-    let result = write(machine, board, lease, origin, progress);
-    if result.is_err() {
-        board.resume_time();
-        machine
-            .partition
-            .resume_time()
-            .context("let guest time continue")?;
-    }
-    result
+/// A VM whose vCPUs have stopped so that its state can be saved.
+pub struct Saver<'a> {
+    pub machine: &'a mut Machine,
+    pub board: &'a mut Board,
+    pub lease: &'a mut Lease,
+    pub origin: &'a Origin,
+    /// For the worker of the disk, if it has to open again.
+    pub wake: Arc<dyn Fn() + Send + Sync>,
 }
 
-fn write(
-    machine: &mut Machine,
-    board: &mut Board,
-    lease: &Lease,
-    origin: &Origin,
-    progress: &(dyn Fn(u64, u64) + Sync),
-) -> Result<u64> {
-    let path = lease.new_state_file()?;
-    board.quiesce(&machine.ram)?;
-    let saved = Saved {
-        host: origin.host.clone(),
-        iso: origin.iso,
-        vcpus: vcpu::save(&machine.partition, machine.cpus)?,
-        board: board.save()?,
-    };
-    let result = state::write(&path, machine.image(), &board.pci.blobs(), saved, progress)
-        .and_then(|bytes| {
-            // After this point the disk closes and the VM cannot continue. Find
-            // out now whether its configuration can still be written.
-            lease.save()?;
-            lease.publish_state()?;
-            Ok(bytes)
-        });
-    if result.is_err() {
-        let _ = fs::remove_file(&path);
+type Progress<'a> = &'a (dyn Fn(u64, u64) + Sync);
+
+impl Saver<'_> {
+    /// Save the VM and close its disk. With an error inside, the VM can run on.
+    /// With one outside, it is lost.
+    pub fn suspend(mut self, progress: Progress) -> Result<Result<u64>> {
+        let bytes = match self.save(progress) {
+            Ok(bytes) => bytes,
+            Err(error) => return Ok(Err(error)),
+        };
+        let Err(error) = self.stop(bytes) else {
+            return Ok(Ok(bytes));
+        };
+        Ok(match self.run_on(bytes)? {
+            None => Err(error),
+            // This was successful in the end.
+            Some(_) => Ok(bytes),
+        })
     }
-    result
+
+    /// Keep the VM as it is now in a snapshot, and let it run on. The second
+    /// value is the reason if it could not, and is suspended instead.
+    ///
+    /// The VM is really suspended on the way. A power cut at any time leaves a
+    /// disk with the memory that belongs to it, or one that boots.
+    pub fn snapshot(
+        mut self,
+        name: String,
+        progress: Progress,
+    ) -> Result<(Result<Snapshot>, Option<anyhow::Error>)> {
+        let saved = self
+            .lease
+            .check_snapshot(&name)
+            .and_then(|()| self.save(progress));
+        let bytes = match saved {
+            Ok(bytes) => bytes,
+            Err(error) => return Ok((Err(error), None)),
+        };
+        let snapshot = self
+            .stop(bytes)
+            .and_then(|()| self.lease.create_snapshot(name));
+        Ok((snapshot, self.run_on(bytes)?))
+    }
+
+    /// Write and publish the state. The VM is frozen afterwards. If this fails
+    /// it has not lost any time and can run on.
+    fn save(&mut self, progress: Progress) -> Result<u64> {
+        let partition = &self.machine.partition;
+        partition.suspend_time().context("stop guest time")?;
+        self.board.pause_time();
+        let result = self.write(progress);
+        if result.is_err() {
+            self.resume_time()?;
+        }
+        result
+    }
+
+    fn resume_time(&mut self) -> Result<()> {
+        self.board.resume_time();
+        let partition = &self.machine.partition;
+        partition.resume_time().context("let guest time continue")
+    }
+
+    fn write(&mut self, progress: Progress) -> Result<u64> {
+        let Self {
+            machine,
+            board,
+            lease,
+            origin,
+            ..
+        } = self;
+        let path = lease.new_state_file()?;
+        let began = Instant::now();
+        board.quiesce(&machine.ram)?;
+        let devices = began.elapsed();
+        let saved = Saved {
+            host: origin.host.clone(),
+            iso: origin.iso,
+            vcpus: vcpu::save(&machine.partition, machine.cpus)?,
+            board: board.save()?,
+        };
+        let result = state::write(&path, machine.image(), &board.pci.blobs(), saved, progress)
+            .and_then(|bytes| {
+                // Find out now whether the configuration can still be written,
+                // while the disk is open.
+                lease.save()?;
+                lease.publish_state()?;
+                // The drive decides how long the guest stands still.
+                let memory = began.elapsed() - devices;
+                tracing::info!(bytes, ?devices, ?memory, "saved the memory");
+                Ok(bytes)
+            });
+        if result.is_err() {
+            let _ = fs::remove_file(&path);
+        }
+        result
+    }
+
+    /// Close the disk and let the state count.
+    fn stop(&mut self, bytes: u64) -> Result<()> {
+        self.board.pci.detach_disk()?;
+        self.lease.set_suspended(bytes)
+    }
+
+    /// Continue with the disk that the VM has now. Returns the reason if that
+    /// fails, and then the VM is suspended.
+    fn run_on(&mut self, bytes: u64) -> Result<Option<anyhow::Error>> {
+        let result = (|| {
+            let disk = self.lease.disk()?;
+            self.board.pci.attach_disk(disk, self.wake.clone())?;
+            if self.lease.vm.suspended.is_some() {
+                return self.lease.use_state();
+            }
+            if let Err(error) = self.lease.remove_leftovers() {
+                tracing::warn!(%error, "could not remove an unused saved state");
+            }
+            Ok(())
+        })();
+        let Err(error) = result else {
+            self.resume_time()?;
+            return Ok(None);
+        };
+        // Without its disk the VM cannot run, but its state is complete.
+        let _ = self.board.pci.detach_disk();
+        match self.lease.vm.suspended {
+            Some(_) => self.lease.renew_suspended()?,
+            None => self.lease.set_suspended(bytes)?,
+        }
+        Ok(Some(error))
+    }
 }
 
 /// Open the state of a suspended VM. Returns nothing if the VM should boot.
 pub fn open(lease: &mut Lease) -> Result<Option<Reader<Saved>>> {
-    let path = lease.state_file();
-    if lease.vm.suspended.is_some() && state::is_used(&path)? {
-        // The host stopped while the resumed guest was running, before its
-        // new configuration reached the disk.
-        tracing::warn!("ignoring a saved state that was already used");
-        lease.clear_suspended()?;
-    }
-    if lease.vm.suspended.is_none() {
-        if let Err(error) = lease.remove_state_files() {
-            tracing::warn!(%error, "could not remove an unused saved state");
-        }
+    let Some(path) = lease.saved_state()? else {
         return Ok(None);
-    }
-    lease.check_disk_unchanged()?;
+    };
     let reader = Reader::<Saved>::open(&path)?;
     reader.state().host.check(&Host::current()?)?;
     Ok(Some(reader))
@@ -130,18 +208,7 @@ pub fn restore(
 ) -> Result<Origin> {
     board.restore(saved.board, blobs, &machine.ram)?;
     vcpu::restore(&machine.partition, machine.cpus, &saved.vcpus)?;
-    let suspended = lease.vm.suspended.clone();
-    ensure!(suspended.is_some(), "the VM is not suspended");
-    lease.clear_suspended()?;
-    // vm.json alone could go back to its old contents in a power cut.
-    if let Err(error) = state::mark_used(&lease.state_file()) {
-        lease.vm.suspended = suspended;
-        lease.save()?;
-        return Err(error);
-    }
-    if let Err(error) = lease.remove_state_files() {
-        tracing::warn!(%error, "could not remove the used state");
-    }
+    lease.use_state()?;
     // The guest knows what time it was. Its agent can tell it what time it is.
     board.pci.serial.correct_clock();
     board.resume_time();

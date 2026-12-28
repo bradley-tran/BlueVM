@@ -17,7 +17,6 @@ const FORMAT: u32 = 3;
 /// v0.16 and v0.17. Everything that their states lack has a default.
 const OLDEST_FORMAT: u32 = 2;
 const MAGIC: [u8; 8] = *b"BLUEVMST";
-const USED: [u8; 8] = *b"BLUEVMXX";
 const PAGE: usize = 4096;
 const CHUNK_PAGES: usize = 1024;
 const BUFFERS: usize = 3;
@@ -203,28 +202,6 @@ pub fn write<T: Serialize>(
     write_all(&file, 0, first.bytes(1)).context("write the saved state")?;
     file.sync_all().context("flush the saved state")?;
     Ok(at + (count * PAGE) as u64)
-}
-
-/// Make sure that a state cannot be read again, even after a power cut.
-pub fn mark_used(path: &Path) -> Result<()> {
-    let file = OpenOptions::new()
-        .write(true)
-        .share_mode(0)
-        .custom_flags(FILE_FLAG_NO_BUFFERING)
-        .open(path)
-        .context("open the saved state")?;
-    let mut page = Buffer::new(1);
-    page.bytes(1)[..8].copy_from_slice(&USED);
-    write_all(&file, 0, page.bytes(1)).context("invalidate the saved state")?;
-    file.sync_all().context("invalidate the saved state")?;
-    Ok(())
-}
-
-pub fn is_used(path: &Path) -> Result<bool> {
-    let mut magic = [0; 8];
-    let file = File::open(path).context("open the saved state")?;
-    let n = file.seek_read(&mut magic, 0)?;
-    Ok(n == magic.len() && magic == USED)
 }
 
 pub struct Reader<T> {
@@ -457,9 +434,11 @@ mod tests {
         let mut loaded = vec![0; 4 * PAGE];
         assert_eq!(reader.load(&mut loaded).unwrap(), (5, vec![]));
         assert_eq!(loaded, vec![0; 4 * PAGE]);
-        assert!(!is_used(&path).unwrap());
-        mark_used(&path).unwrap();
-        assert!(is_used(&path).unwrap() && Reader::<u32>::open(&path).is_err());
+        // The mark of a used state.
+        let file = File::options().write(true).open(&path).unwrap();
+        file.seek_write(b"BLUEVMXX", 0).unwrap();
+        drop(file);
+        assert!(Reader::<u32>::open(&path).is_err());
     }
 
     #[test]
