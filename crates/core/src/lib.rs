@@ -1,12 +1,13 @@
 //! Shared, per-user BlueVM inventory. A file lock, never a saved PID, owns a VM.
+mod archive;
 pub mod bootcfg;
 mod cloning;
 pub mod control;
-pub use cloning::{CLONE_WARNING, CloneOptions, CloneProgress};
+pub use cloning::{CLONE_WARNING, CloneOptions, Progress};
 mod disk;
 pub use disk::Disk;
 mod edit;
-pub use edit::Edit;
+pub use edit::{DISC_IN_USE, Edit};
 mod firmware;
 pub use firmware::{Firmware, SECURITY_NEEDS_UEFI, Security, TPM_OFF_WARNING, Uefi};
 mod grow;
@@ -17,15 +18,17 @@ pub use snapshot::{MAX_DEPTH, SNAPSHOT_WARNING, Snapshot, Storage, validate_snap
 mod installer;
 pub mod iso;
 mod network;
+mod pipeline;
 mod share;
 mod suspend;
 mod tpm;
+mod transfer;
 mod udf;
 pub mod windows;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 pub use installer::{
     Candidate, CustomIso, Detected, INSTALLERS, Installer, InstallerId, NEEDS_DIRECT, NEEDS_UEFI,
-    UNVERIFIED_WARNING, detect_iso, open_drivers,
+    UNVERIFIED_WARNING, check_start, detect_iso, open_disc, open_drivers,
 };
 pub use network::{Forward, Network, NetworkMode, Protocol};
 use serde::{Deserialize, Serialize};
@@ -40,11 +43,12 @@ use std::{
 };
 pub use suspend::{DISCARD_WARNING, ENCRYPTED_STATE, Memory, Suspended};
 pub use tpm::{TPM_MEMORY, TpmFile};
+pub use transfer::{EXPORT_NOTE, EXTENSION, ExportFile, Exported, export_warning};
 pub use uuid::Uuid;
 pub use windows::Windows;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
 /// Version of the configuration of a VM that uses everything there is.
-const NEWEST_VERSION: u32 = 5;
+const NEWEST_VERSION: u32 = 6;
 pub const DISK: &str = "disk.raw";
 pub const LOG: &str = "serial.log";
 pub const ERROR: &str = "last-error.txt";
@@ -264,8 +268,8 @@ pub enum InventoryError {
     Duplicate(String),
     #[error("the VM is suspended. Resume it and shut it down, or discard its saved state first")]
     Suspended,
-    #[error("clone canceled")]
-    CloneCanceled,
+    #[error("canceled")]
+    Canceled,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Vm {
@@ -302,6 +306,9 @@ pub struct Vm {
     pub network: Network,
     #[serde(default)]
     pub shares: Vec<SharedFolder>,
+    /// The ISO in the DVD drive of an installed VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disc: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspended: Option<Suspended>,
     /// The guest has not yet used all of its enlarged disk.
@@ -401,7 +408,8 @@ impl Vm {
             .chain(self.uefi)
             .map(|uefi| uefi.security());
         match (self.uefi, &self.storage) {
-            _ if security.any(|security| security != Security::default()) => NEWEST_VERSION,
+            (_, Some(storage)) if storage.origin.is_some() => NEWEST_VERSION,
+            _ if security.any(|security| security != Security::default()) => 5,
             _ if self.windows.is_some() => 4,
             (Some(_), _) => 3,
             (None, Some(_)) => 2,
@@ -725,6 +733,7 @@ impl Library {
             storage: None,
             network,
             shares,
+            disc: None,
             suspended: None,
             expand: false,
         };
@@ -918,6 +927,7 @@ mod tests {
             storage: None,
             network: Network::default(),
             shares: Vec::new(),
+            disc: None,
             suspended: None,
             expand: false,
         }
@@ -935,7 +945,7 @@ mod tests {
             [add("Good")?, add("Newer")?, add("Damaged")?, add("Empty")?];
         let config = |id| lib.dir(id).join("vm.json");
         let mut json: serde_json::Value = serde_json::from_slice(&fs::read(config(newer))?)?;
-        json["version"] = 6.into();
+        json["version"] = (NEWEST_VERSION + 1).into();
         json["firmware"] = "unknown".into();
         json["cpus"] = "another type".into();
         let json = serde_json::to_vec(&json)?;

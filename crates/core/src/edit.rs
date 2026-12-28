@@ -1,5 +1,7 @@
 //! Changes that a VM can take while it runs.
-use crate::{Forward, Library, NetworkMode, SharedFolder, Uuid, Vm, share::resolve_host_dir};
+use crate::{
+    Forward, Library, NetworkMode, SharedFolder, Uuid, Vm, open_disc, share::resolve_host_dir,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -27,24 +29,36 @@ pub enum Edit {
     RemoveShare(String),
     Rename(String),
     DeleteSnapshot(Uuid),
+    /// Put this ISO into the DVD drive, or empty it.
+    Disc {
+        path: Option<PathBuf>,
+        /// Take the present disc out even if the guest uses it.
+        force: bool,
+    },
 }
+
+/// The guest did not let go of a disc in time.
+pub const DISC_IN_USE: &str =
+    "the guest still uses the disc in the DVD drive. Eject it inside the guest first";
 
 fn make_absolute(path: &mut PathBuf) -> Result<()> {
     // Windows ignores spaces at the end. A blank path would become the current
     // directory.
     ensure!(
         path.to_str().is_none_or(|p| !p.trim().is_empty()),
-        "enter a host folder path"
+        "enter a path"
     );
-    *path = std::path::absolute(&path)
-        .with_context(|| format!("locate shared folder {}", path.display()))?;
+    *path = std::path::absolute(&path).with_context(|| format!("locate {}", path.display()))?;
     Ok(())
 }
 
 impl Edit {
     /// Whether the saved state of a suspended VM does not notice this.
     fn suits_suspended(&self) -> bool {
-        matches!(self, Self::Rename(_) | Self::DeleteSnapshot(_))
+        matches!(
+            self,
+            Self::Rename(_) | Self::DeleteSnapshot(_) | Self::Disc { .. }
+        )
     }
 
     /// The runner has another working directory, so it needs complete paths.
@@ -57,6 +71,9 @@ impl Edit {
             }
             Self::AddShare(share) => make_absolute(&mut share.path)?,
             Self::UpdateShare {
+                path: Some(path), ..
+            } => make_absolute(path)?,
+            Self::Disc {
                 path: Some(path), ..
             } => make_absolute(path)?,
             _ => (),
@@ -109,6 +126,16 @@ impl Vm {
                 vm.shares.remove(find(&name)?);
             }
             Edit::Rename(name) => vm.name = name,
+            Edit::Disc { path, .. } => {
+                ensure!(
+                    self.installed,
+                    "the DVD drive has the installation image. Install the system first"
+                );
+                if let Some(path) = &path {
+                    open_disc(path)?;
+                }
+                vm.disc = path;
+            }
             Edit::DeleteSnapshot(id) => {
                 let snapshots = vm.storage.as_mut().map(|s| &mut s.snapshots);
                 let snapshots = snapshots.context("no snapshots")?;
@@ -152,6 +179,52 @@ mod tests {
     use super::*;
     use crate::tests::sample;
     use std::fs;
+
+    #[test]
+    fn a_disc_must_be_an_image_in_an_installed_vm() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = |name: &str| dir.path().join(name);
+        let image = |name: &str, data: &[u8]| fs::write(path(name), data);
+        image("udf.iso", &crate::udf::tests::image(&[("a", b"b")]))?;
+        image("text.iso", &[b'x'; 80_000])?;
+        image("empty.iso", b"")?;
+        let mut iso = crate::iso::tests::image("LABEL", &[("a", b"b")])?;
+        std::io::Seek::rewind(&mut iso)?;
+        std::io::copy(&mut iso, &mut fs::File::create(path("data.iso"))?)?;
+        let insert = |name: &str| Edit::Disc {
+            path: Some(path(name)),
+            force: false,
+        };
+        let eject = Edit::Disc {
+            path: None,
+            force: false,
+        };
+
+        let mut vm = sample();
+        assert!(vm.edited(insert("data.iso"), dir.path()).is_err());
+        vm.installed = true;
+        for bad in ["text.iso", "empty.iso", "missing.iso"] {
+            let error = vm.edited(insert(bad), dir.path()).unwrap_err();
+            assert!(error.to_string().contains(bad), "{error}");
+        }
+        assert!(crate::check_start(&vm).is_err());
+        for good in ["data.iso", "udf.iso"] {
+            vm = vm.edited(insert(good), dir.path())?;
+            assert_eq!(vm.disc, Some(path(good)));
+            // It has data, but nothing that starts.
+            assert!(crate::check_start(&vm).is_err());
+        }
+        // The guest keeps what it reads, so nobody can change it.
+        let open = open_disc(&path("data.iso"))?;
+        assert!(fs::write(path("data.iso"), b"x").is_err());
+        drop(open);
+
+        // Older versions ignore the field, and do not write it.
+        assert_eq!(vm.version, sample().version);
+        vm = vm.edited(eject, dir.path())?;
+        assert!(!serde_json::to_string(&vm)?.contains("disc"));
+        Ok(())
+    }
 
     #[test]
     fn edits_check_the_result_and_keep_the_original() -> Result<()> {

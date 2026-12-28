@@ -309,7 +309,13 @@ fn drive(guest: &Guest) -> Result<()> {
     let sessions = live.as_ref().context("the VM has stopped")?;
     for id in [taken[3].0, first] {
         let delete = Edit::DeleteSnapshot(id);
-        edit(&sessions.lease, &sessions.network, &sessions.shares, delete)?;
+        edit(
+            &sessions.lease,
+            &sessions.network,
+            &sessions.shares,
+            &sessions.discs,
+            delete,
+        )?;
     }
     drop(live);
     ensure!(guest.memory_files().len() == files - 2);

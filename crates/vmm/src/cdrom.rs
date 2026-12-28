@@ -1,5 +1,5 @@
-//! Commands of a DVD drive with a disc that cannot be changed. Only what
-//! firmware, Windows and Linux use to read data discs.
+//! Commands of a DVD drive that cannot write. Only what firmware, Windows and
+//! Linux use to read data discs and to change them.
 
 pub const SECTOR: usize = 2048;
 /// 80 minutes. Anything larger is a DVD.
@@ -18,6 +18,61 @@ const NO_SAVED_PAGES: u8 = 0x39;
 pub struct Sense(pub u8, pub u8, pub u8);
 /// The disc could not be read.
 pub const UNREADABLE: Sense = Sense(3, 0x11, 0);
+/// The tray is closed without a disc.
+pub const NO_DISC: Sense = Sense(2, 0x3a, 1);
+const NEW_DISC: Sense = Sense(6, 0x28, 0);
+const LOCKED: Sense = Sense(ILLEGAL_REQUEST, 0x53, 2);
+
+/// What a guest that asks for news has not heard yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Event {
+    #[default]
+    None,
+    /// Somebody would like to have the disc.
+    Request,
+    New,
+    Removed,
+}
+
+/// The drive's tray, as far as the guest knows about it.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Tray {
+    event: Event,
+    /// The next command fails, so that the guest forgets what it has read.
+    changed: bool,
+    /// The guest uses the disc.
+    pub locked: bool,
+    /// The guest has just ejected the disc.
+    #[serde(skip)]
+    pub eject: bool,
+}
+
+impl Tray {
+    pub fn insert(&mut self) {
+        (self.event, self.changed) = (Event::New, true);
+    }
+
+    pub fn remove(&mut self) {
+        *self = Self {
+            event: Event::Removed,
+            ..Self::default()
+        };
+    }
+
+    /// The guest continues with another disc, or without one.
+    pub fn compare<T: PartialEq>(&mut self, before: Option<T>, now: Option<T>) {
+        if before != now {
+            self.remove();
+            if now.is_some() {
+                self.insert();
+            }
+        }
+    }
+
+    pub fn request(&mut self) {
+        self.event = Event::Request;
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Reply {
@@ -53,15 +108,57 @@ fn msf(sector: u32) -> [u8; 4] {
     ]
 }
 
-/// `sense` explains the last error to the guest.
-pub fn command(cdb: &[u8; 16], sectors: u32, sense: &mut Sense) -> Reply {
+/// `sense` explains the last error to the guest. Without a disc there are no
+/// `sectors`.
+pub fn command(cdb: &[u8; 16], sectors: u32, sense: &mut Sense, tray: &mut Tray) -> Reply {
     let last = std::mem::take(sense);
-    let reply = answer(cdb, sectors, last)
+    let reply = change(cdb, sectors != 0, tray)
+        .map_or_else(|| answer(cdb, sectors, last), Ok)
         .unwrap_or_else(|(code, qualifier)| Reply::Error(Sense(ILLEGAL_REQUEST, code, qualifier)));
     if let Reply::Error(error) = reply {
         *sense = error;
     }
     reply
+}
+
+/// Commands about the tray, and those that it does not allow now.
+fn change(cdb: &[u8; 16], disc: bool, tray: &mut Tray) -> Option<Reply> {
+    match cdb[0] {
+        // These also answer while there is something else to tell.
+        0x03 | 0x12 | 0x46 => return None,
+        0x4a if cdb[1] & 1 != 0 && cdb[4] & 1 << 4 != 0 => {
+            let event = match std::mem::take(&mut tray.event) {
+                Event::None => 0,
+                Event::Request => 1,
+                Event::New => 2,
+                Event::Removed => 3,
+            };
+            let mut data = vec![0, 6, 4, 0x10, event, u8::from(disc) << 1, 0, 0];
+            data.truncate(be16(&cdb[7..]));
+            return Some(Reply::Data(data));
+        }
+        0x4a => return None,
+        _ => (),
+    }
+    if std::mem::take(&mut tray.changed) {
+        return Some(Reply::Error(NEW_DISC));
+    }
+    match (cdb[0], cdb[4] & 3) {
+        (0x1b, 2) if disc && tray.locked => Some(Reply::Error(LOCKED)),
+        (0x1b, 2) => {
+            tray.eject = disc;
+            None
+        }
+        (0x1b, 1) if !disc => Some(Reply::Error(NO_DISC)),
+        (0x1e, lock) => {
+            tray.locked = lock & 1 != 0;
+            None
+        }
+        (0x00 | 0x25 | 0x28 | 0x2b | 0x2f | 0x43 | 0x51 | 0xa8 | 0xad | 0xbe, _) if !disc => {
+            Some(Reply::Error(NO_DISC))
+        }
+        _ => None,
+    }
 }
 
 fn answer(cdb: &[u8; 16], sectors: u32, last: Sense) -> Result<Reply, (u8, u8)> {
@@ -130,17 +227,10 @@ fn answer(cdb: &[u8; 16], sectors: u32, last: Sense) -> Result<Reply, (u8, u8)> 
             };
         }
         0x43 => (contents(cdb, sectors)?, be16(&cdb[7..])),
-        0x46 => (features(cdb, dvd), be16(&cdb[7..])),
+        0x46 => (features(cdb, sectors), be16(&cdb[7..])),
         0x4a if cdb[1] & 1 == 0 => return invalid,
-        0x4a => {
-            // Nothing has changed, and there is a disc.
-            let data = if cdb[4] & 1 << 4 != 0 {
-                vec![0, 6, 4, 0x10, 0, 2, 0, 0]
-            } else {
-                vec![0, 2, 0x80, 0x10]
-            };
-            (data, be16(&cdb[7..]))
-        }
+        // It has no events of any other kind.
+        0x4a => (vec![0, 2, 0x80, 0x10], be16(&cdb[7..])),
         0x51 if cdb[1] & 7 != 0 => return invalid,
         0x51 => {
             let mut data = vec![0; 34];
@@ -204,8 +294,14 @@ fn contents(cdb: &[u8; 16], sectors: u32) -> Result<Vec<u8>, (u8, u8)> {
 }
 
 /// What the drive can do, and which kind of disc is in it.
-fn features(cdb: &[u8; 16], dvd: bool) -> Vec<u8> {
-    let profile = if dvd { DVD_ROM } else { CD_ROM }.to_be_bytes();
+fn features(cdb: &[u8; 16], sectors: u32) -> Vec<u8> {
+    let (cd, dvd) = ((1..=CD_SECTORS).contains(&sectors), sectors > CD_SECTORS);
+    let profile = match (cd, dvd) {
+        (true, _) => CD_ROM,
+        (_, true) => DVD_ROM,
+        _ => 0,
+    };
+    let profile = profile.to_be_bytes();
     let first = be16(&cdb[2..]) as u16;
     let current = |is: bool| u8::from(is);
     let list: [(u16, Vec<u8>); 4] = [
@@ -222,13 +318,16 @@ fn features(cdb: &[u8; 16], dvd: bool) -> Vec<u8> {
                 0,
                 0,
                 0x08,
-                current(!dvd),
+                current(cd),
                 0,
             ],
         ),
         (1, vec![0, 1, 0xb, 8, 0, 0, 0, 8, 1, 0, 0, 0]), // SATA
         (3, vec![0, 3, 3, 4, 0x29, 0, 0, 0]),            // tray
-        (0x10, vec![0, 0x10, 1, 8, 0, 0, 8, 0, 0, 0x10, 0, 0]), // readable
+        (
+            0x10, // readable
+            vec![0, 0x10, current(cd || dvd), 8, 0, 0, 8, 0, 0, 0x10, 0, 0],
+        ),
     ];
     let mut data = vec![0; 8];
     data[6..8].copy_from_slice(&profile);
@@ -277,7 +376,7 @@ mod tests {
         let mut full = [0; 16];
         full[..cdb.len()].copy_from_slice(cdb);
         let mut sense = Sense(9, 9, 9);
-        let reply = command(&full, sectors, &mut sense);
+        let reply = command(&full, sectors, &mut sense, &mut Tray::default());
         (reply, sense)
     }
     fn data(cdb: &[u8], sectors: u32) -> Vec<u8> {
@@ -313,7 +412,7 @@ mod tests {
     #[test]
     fn an_error_is_explained_once() {
         let mut sense = Sense::default();
-        let mut send = |cdb: [u8; 16]| command(&cdb, DISC, &mut sense);
+        let mut send = |cdb: [u8; 16]| command(&cdb, DISC, &mut sense, &mut Tray::default());
         let mut unknown = [0; 16];
         unknown[0] = 0xff;
         let mut request = [0; 16];
@@ -352,17 +451,89 @@ mod tests {
         }
     }
 
+    /// A drive with its state, and whether it has a disc.
+    struct Drive(Tray, u32);
+    impl Drive {
+        fn send(&mut self, cdb: &[u8]) -> Reply {
+            let mut full = [0; 16];
+            full[..cdb.len()].copy_from_slice(cdb);
+            command(&full, self.1, &mut Sense::default(), &mut self.0)
+        }
+        /// Event and state, as Linux asks for them every two seconds.
+        fn news(&mut self) -> (u8, u8) {
+            match self.send(&[0x4a, 1, 0, 0, 0x10, 0, 0, 0, 8]) {
+                Reply::Data(data) => (data[4], data[5]),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_drive_without_a_disc_says_so() {
+        let mut drive = Drive(Tray::default(), 0);
+        for code in [0x00, 0x25, 0x28, 0x43, 0x51, 0xa8, 0xad, 0xbe] {
+            assert_eq!(drive.send(&[code]), Reply::Error(NO_DISC), "{code:x}");
+        }
+        // It still tells what it is.
+        for cdb in [&[0x12, 0, 0, 0, 36][..], &[0x5a, 0, 0x2a, 0, 0, 0, 0, 0, 8]] {
+            assert!(matches!(drive.send(cdb), Reply::Data(data) if !data.is_empty()));
+        }
+        let Reply::Data(features) = drive.send(&[0x46, 0, 0, 0, 0, 0, 0, 1, 0]) else {
+            panic!("no features")
+        };
+        assert_eq!(features[6..8], [0, 0]);
+        assert_eq!(drive.news(), (0, 0));
+    }
+
+    #[test]
+    fn the_guest_learns_about_other_discs_once() {
+        let mut drive = Drive(Tray::default(), 0);
+        (drive.0, drive.1) = (Tray::default(), DISC);
+        drive.0.insert();
+        // These do not count as having told the guest.
+        drive.send(&[0x12, 0, 0, 0, 36]);
+        assert_eq!(drive.news(), (2, 2));
+        assert_eq!(drive.send(&[0x00]), Reply::Error(NEW_DISC));
+        assert_eq!(drive.send(&[0x00]), Reply::Data(vec![]));
+        assert_eq!(drive.news(), (0, 2));
+        drive.0.remove();
+        drive.1 = 0;
+        assert_eq!(drive.news(), (3, 0));
+        assert_eq!(drive.send(&[0x00]), Reply::Error(NO_DISC));
+    }
+
+    #[test]
+    fn a_locked_disc_stays_until_the_guest_lets_go() {
+        let mut drive = Drive(Tray::default(), DISC);
+        let eject = [0x1b, 0, 0, 0, 2];
+        drive.send(&[0x1e, 0, 0, 0, 1]);
+        assert_eq!(drive.send(&eject), Reply::Error(LOCKED));
+        assert!(!drive.0.eject);
+        drive.0.request();
+        assert_eq!((drive.news(), drive.news()), ((1, 2), (0, 2)));
+        drive.send(&[0x1e, 0, 0, 0, 0]);
+        assert_eq!(drive.send(&eject), Reply::Data(vec![]));
+        assert!(drive.0.eject);
+        // Start, stop and load leave it where it is.
+        for how in [0, 1, 3] {
+            drive.0.eject = false;
+            assert_eq!(drive.send(&[0x1b, 0, 0, 0, how]), Reply::Data(vec![]));
+            assert!(!drive.0.eject);
+        }
+    }
+
     #[test]
     fn hostile_commands_do_not_panic() {
         let mut seed = 1u64;
+        let mut tray = Tray::default();
         for _ in 0..200_000 {
             let mut cdb = [0; 16];
             for byte in &mut cdb {
                 seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                 *byte = (seed >> 56) as u8;
             }
-            for sectors in [1, DISC, u32::MAX / 4] {
-                command(&cdb, sectors, &mut Sense::default());
+            for sectors in [0, 1, DISC, u32::MAX / 4] {
+                command(&cdb, sectors, &mut Sense::default(), &mut tray);
             }
         }
     }

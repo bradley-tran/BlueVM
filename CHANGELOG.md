@@ -1,5 +1,19 @@
 # Revision history of BlueVM
 
+## 0.24.0 -- 2026-12-26
+
+- **Back up a VM or move it to another PC in one file.** Choose **Export** and **Import** in the manager, or use `bluevm export` and `bluevm import`. The file contains the disk, all snapshots, the UEFI settings and the TPM, so Windows with BitLocker starts without its recovery key. See [Back up and move a VM](README.md#back-up-and-move-a-vm).
+- **A password encrypts the exported file. Nobody can recover a lost one.** Without a TPM in the VM, you can also export without a password.
+- Exports contain no saved memory, shared folders or discs. Snapshots with memory become snapshots of the disk only.
+- Check a file without importing it, with **Check file** or `bluevm import --check`.
+- **Installed VMs have a DVD drive.** Insert and eject an ISO while the VM runs, in **Settings** or with `bluevm disc`. VMs that you suspended with an older version get the drive when the guest restarts. See [DVD drive](README.md#dvd-drive).
+- **Start a VM from the disc once**, for example with a rescue system, with **Start from disc** or `bluevm start --from-disc`.
+- **Do not copy the folder of a VM as a backup anymore.** Its TPM and saved memory only open under your Windows account on the same PC.
+- **Fix a Windows VM that rarely stopped a few seconds after its start** with `MMIO decode failed` and `unsupported 0x0f MMIO opcode 0x11`. Windows drew its start screen while it had switched the memory of the display off for a moment.
+- Fix about 44 seconds of extra time at roughly every 30th start of Windows. The firmware rewrote its memory for settings when that was full of old values. BlueVM now removes them before the start.
+- v0.23 shows a note instead of an imported VM that has snapshots and a new hardware ID. It works with all other VMs, but cannot resume memory that v0.24 has saved.
+- VMs that you suspended with v0.16 or newer resume in v0.24. Existing VMs need no changes.
+
 ## 0.23.0 -- 2026-12-26
 
 - **VMs with UEFI firmware can have a TPM 2.0 and Secure Boot.** Both are on for new Windows VMs, so Windows 11 installs without skipping Setup's check. For Linux, turn them on in **New VM** or with `--tpm on` and `--secure-boot on`. See [TPM and Secure Boot](README.md#tpm-and-secure-boot).

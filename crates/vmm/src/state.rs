@@ -27,6 +27,8 @@ use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
 // 4: v0.21 and v0.22 with UEFI firmware
 // 5: v0.22 with a Windows guest
 // 6: `ENCRYPTED_STATE`, v0.23 for all VMs
+// 7: v0.24. Installed guests have a DVD drive.
+const FORMAT: u32 = 7;
 const OLDEST_FORMAT: u32 = 2;
 const MAGIC: [u8; 8] = *b"BLUEVMST";
 const PAGE: usize = 4096;
@@ -263,7 +265,7 @@ pub fn write<T: Serialize>(
     let mut first = Buffer::new(1);
     let page = first.bytes(1);
     page[..8].copy_from_slice(&MAGIC);
-    page[8..12].copy_from_slice(&ENCRYPTED_STATE.to_le_bytes());
+    page[8..12].copy_from_slice(&FORMAT.to_le_bytes());
     page[16..24].copy_from_slice(&at.to_le_bytes());
     page[24..32].copy_from_slice(&(header.len() as u64).to_le_bytes());
     let data = &mut buffer.bytes(count)[..header.len()];
@@ -305,7 +307,7 @@ impl<T: DeserializeOwned> Reader<T> {
         let long = |at: usize| u64::from_le_bytes(page[at..at + 8].try_into().unwrap());
         ensure!(page[..8] == MAGIC, DAMAGED);
         ensure!(
-            (OLDEST_FORMAT..=ENCRYPTED_STATE).contains(&word(8)),
+            (OLDEST_FORMAT..=FORMAT).contains(&word(8)),
             "another version of BlueVM saved this state. Resume it with that version"
         );
         let (crc, at, size) = (word(12), long(16), long(24));
@@ -319,7 +321,7 @@ impl<T: DeserializeOwned> Reader<T> {
         let mut buffer = Buffer::new(pages as usize);
         read_all(&file, at, buffer.bytes(pages as usize)).context("read the saved state")?;
         let bytes = &mut buffer.bytes(pages as usize)[..size as usize];
-        let key = if word(8) == ENCRYPTED_STATE {
+        let key = if word(8) >= ENCRYPTED_STATE {
             let stored = page[52..].get(..word(48) as usize).context(DAMAGED)?;
             let key = Key::open(stored).context("the saved state is encrypted")?;
             let tag = page[32..48].try_into().unwrap();
@@ -632,7 +634,7 @@ mod tests {
             let mut unfinished = good.clone();
             unfinished[..PAGE].fill(0);
             damaged(&unfinished, &"unfinished");
-            for format in [OLDEST_FORMAT as u8 - 1, ENCRYPTED_STATE as u8 + 1] {
+            for format in [OLDEST_FORMAT as u8 - 1, FORMAT as u8 + 1] {
                 let mut other = good.clone();
                 other[8] = format;
                 let error = load(&other).unwrap_err().to_string();

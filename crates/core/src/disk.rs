@@ -27,6 +27,7 @@ use windows_sys::Win32::{
 };
 
 mod flatten;
+pub(crate) use flatten::{contents, fill};
 
 pub(crate) fn filename(id: Uuid) -> String {
     format!("layer-{id}.vhdx")
@@ -42,7 +43,7 @@ pub(crate) fn regular(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn exclusive(path: &Path, writable: bool) -> Result<File> {
+pub(crate) fn exclusive(path: &Path, writable: bool) -> Result<File> {
     regular(path)?;
     Ok(OpenOptions::new()
         .read(true)
@@ -74,7 +75,7 @@ fn control<T>(file: &File, code: u32, input: Option<&T>) -> io::Result<()> {
     Ok(())
 }
 
-fn set_sparse(file: &File) -> io::Result<()> {
+pub(crate) fn set_sparse(file: &File) -> io::Result<()> {
     control::<()>(file, FSCTL_SET_SPARSE, None)
 }
 

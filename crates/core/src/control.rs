@@ -1,5 +1,5 @@
 //! Local runner protocol. Each connection carries a single request.
-use crate::{ERROR, Edit, InventoryError, Library, Snapshot, Uuid};
+use crate::{ERROR, Edit, InventoryError, Library, Snapshot, Uuid, check_start};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     io,
@@ -408,15 +408,35 @@ pub fn doctor() -> Result<Option<String>> {
     Ok((!note.is_empty()).then_some(note))
 }
 
+/// Tells the runner to start from the disc in the DVD drive.
+pub const FROM_DISC: &str = "--from-disc";
+
 pub async fn start(lib: &Library, id: Uuid) -> Result<()> {
+    launch(lib, id, false).await
+}
+
+/// Start from the disc in the DVD drive this once.
+pub async fn start_from_disc(lib: &Library, id: Uuid) -> Result<()> {
+    launch(lib, id, true).await
+}
+
+async fn launch(lib: &Library, id: Uuid, from_disc: bool) -> Result<()> {
     if lib.busy(id) {
         return Err(InventoryError::Busy.into());
+    }
+    if from_disc {
+        let vm = lib.get(id)?;
+        if vm.suspended.is_some() {
+            return Err(InventoryError::Suspended.into());
+        }
+        tokio::task::spawn_blocking(move || check_start(&vm)).await??;
     }
     // Loading a large saved state from a hard disk can take minutes.
     let saved = lib.get(id)?.suspended.map_or(0, |s| s.bytes);
     let limit = Duration::from_secs(120 + saved / SLOWEST_LOAD);
     let mut child = runner()?
         .arg(id.to_string())
+        .args(from_disc.then_some(FROM_DISC))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

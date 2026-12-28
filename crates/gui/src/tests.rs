@@ -4,7 +4,7 @@ use iced_test::Simulator;
 fn click(app: &mut App, button: &str) {
     let mut ui = Simulator::new(app.view());
     let scrolled = matches!(button, "Add port forward" | "Add shared folder" | "Remove");
-    if scrolled && app.page == Page::Edit {
+    if scrolled && matches!(app.page, Page::Edit | Page::EditRunning) {
         ui.point_at(iced::Point::new(480., 340.));
         ui.simulate([iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
             delta: iced::mouse::ScrollDelta::Lines { x: 0., y: -60. },
@@ -58,6 +58,7 @@ fn library(running: bool) -> App {
         storage: None,
         network: Network::offline(),
         shares: Vec::new(),
+        disc: None,
         suspended: None,
         expand: false,
     };
@@ -431,7 +432,7 @@ fn clone_form_and_progress() {
     assert_eq!(app.form.mode, NetworkMode::Nat);
     // Drop the Task before it can access the real library.
     drop(app.update(Msg::Submit));
-    let job = app.clone_job.clone().unwrap();
+    let job = app.job.clone().unwrap();
     job.processed.store(16 << 30, Ordering::Relaxed);
     assert!(
         Simulator::new(app.view())
@@ -444,14 +445,121 @@ fn clone_form_and_progress() {
     click(&mut app, "Cancel");
     assert!(job.cancel.load(Ordering::Relaxed));
     assert!(app.pending);
-    drop(app.update(Msg::Completed(Err("disk full".into()))));
-    assert!(!app.pending && app.clone_job.is_none());
+    drop(app.update(Msg::Ended(Err("disk full".into()))));
+    assert!(!app.pending && app.job.is_none());
     assert_eq!(app.form.name, "Copy");
     click(&mut app, "Cancel");
     assert_eq!(app.page, Page::Snapshots);
     for state in [State::Running, State::Busy] {
         app.items[0].state = state;
         assert!(Simulator::new(app.view()).find("Clone").is_err());
+    }
+}
+
+#[test]
+fn an_export_needs_a_file_and_a_password() {
+    let mut app = library(false);
+    assert!(Simulator::new(app.view()).find("Export").is_err());
+    with_snapshots(&mut app);
+    click(&mut app, "Export");
+    assert_eq!(app.page, Page::Export);
+    let transfer = |app: &mut App, edit| drop(app.update(Msg::Transfer(edit)));
+    transfer(&mut app, transfer::Edit::Path(r"D:\Debian.bluevm".into()));
+    assert!(!app.export_ready());
+    transfer(&mut app, transfer::password("secret".into()));
+    assert!(!app.export_ready());
+    // Without a TPM, the user can decide against a password.
+    click(&mut app, "Export without a password");
+    assert!(app.export_ready());
+    with_uefi(&mut app, Security::suggested(true));
+    assert!(!app.export_ready());
+    assert!(
+        Simulator::new(app.view())
+            .find("Export without a password")
+            .is_err()
+    );
+    app.items[0].vm.uefi = None;
+
+    // Drop the Task before it can access the real library.
+    click(&mut app, "Export VM");
+    // A file on the window does not change the page now.
+    drop(app.update(Msg::Picked(Some(r"D:\Other.bluevm".into()))));
+    assert_eq!(app.page, Page::Export);
+    assert!(Simulator::new(app.view()).find("Preparing…").is_ok());
+    drop(app.update(Msg::Close(window::Id::unique())));
+    click(&mut app, "Keep exporting");
+    click(&mut app, "Cancel");
+    drop(app.update(Msg::Ended(Ok(End::Canceled("Export canceled.")))));
+    // Nothing that the user has entered is lost.
+    assert_eq!((app.page, app.job.is_some()), (Page::Export, false));
+    assert!(app.export_ready());
+    click(&mut app, "Cancel");
+    assert!(!app.export_ready());
+    app.items[0].state = State::Running;
+    assert!(Simulator::new(app.view()).find("Export").is_err());
+}
+
+#[test]
+fn an_import_suggests_another_name() {
+    let mut app = library(false);
+    app.items.clear();
+    drop(app.update(Msg::Picked(Some(r"D:\Debian.BLUEVM".into()))));
+    assert_eq!(app.page, Page::Import);
+    // The page stays open although there is no VM.
+    drop(app.update(Msg::Loaded(Ok(Inventory::default()))));
+    assert_eq!(app.page, Page::Import);
+    let opened = |path: &str, file| Msg::Transfer(transfer::Edit::Opened(path.into(), file));
+    drop(app.update(opened(r"D:\other.bluevm", Some(Ok(false)))));
+    assert!(!app.import_ready());
+    drop(app.update(opened(r"D:\Debian.BLUEVM", Some(Ok(true)))));
+    assert!(!app.import_ready());
+    let password = transfer::password("secret".into());
+    assert!(!format!("{password:?}").contains("secret"));
+    drop(app.update(Msg::Transfer(password)));
+
+    click(&mut app, "Check file");
+    let checked = End::Checked("The file is complete.".into());
+    drop(app.update(Msg::Ended(Ok(checked))));
+    assert_eq!(app.notice.as_deref(), Some("The file is complete."));
+    app.items = library(false).items;
+    click(&mut app, "Import VM");
+    drop(app.update(Msg::Ended(Ok(End::Taken("Debian".into())))));
+    assert_eq!(app.draft.name, "Debian copy");
+    assert!(app.import_ready() && app.import_name_error().is_none());
+    drop(app.update(Msg::Transfer(transfer::Edit::Name("DEBIAN".into()))));
+    assert!(app.import_name_error().is_some());
+    let done = End::Done(app.items[0].vm.id, "Imported.".into());
+    drop(app.update(Msg::Ended(Ok(done))));
+    assert_eq!(app.page, Page::Home);
+}
+
+#[test]
+fn discs_change_in_stopped_and_running_vms() {
+    for running in [false, true] {
+        let mut app = library(running);
+        app.items[0].vm.installed = true;
+        assert!(Simulator::new(app.view()).find("Eject").is_err());
+        app.items[0].vm.disc = Some(r"D:\rescue.iso".into());
+        let can_start = Simulator::new(app.view()).find("Start from disc").is_ok();
+        assert_eq!(can_start, !running);
+        click(&mut app, "Settings");
+        let vm = app.items[0].vm.clone();
+        assert!(app.form.disc_edit(&vm).is_none());
+        let force = "Take the present disc out even if the guest uses it";
+        assert!(Simulator::new(app.view()).find(force).is_err());
+        // An ISO on the window goes into the drive.
+        drop(app.update(Msg::Picked(Some(r"D:\drivers.iso".into()))));
+        assert_eq!(app.form.disc, r"D:\drivers.iso");
+        assert_eq!(Simulator::new(app.view()).find(force).is_ok(), running);
+        assert!(matches!(
+            app.form.disc_edit(&vm),
+            Some(Edit::Disc { path: Some(path), force: false }) if path.ends_with("drivers.iso")
+        ));
+        drop(app.update(Msg::Disc(String::new())));
+        assert!(matches!(
+            app.form.disc_edit(&vm),
+            Some(Edit::Disc { path: None, .. })
+        ));
     }
 }
 
@@ -597,6 +705,11 @@ fn render_views() {
         "windows-create",
         "windows-settings",
         "unreadable",
+        "export",
+        "export-tpm",
+        "import",
+        "import-taken",
+        "import-progress",
     ];
     // Drawing in software is slow, and the views do not depend on each other.
     // Drawing on the GPU from several threads can abort the process.
@@ -703,6 +816,7 @@ fn render_view(name: &str) {
         }
         "installed" => {
             with_snapshots(&mut app);
+            app.items[0].vm.disc = Some(r"D:\ISO\systemrescue-13.00-amd64.iso".into());
             Page::Home
         }
         "restore" | "restore-running" => Page::Restore(with_snapshots(&mut app)),
@@ -710,6 +824,36 @@ fn render_view(name: &str) {
         _ => Page::Home,
     };
     drop(app.update(Msg::Navigate(page)));
+    let transfer = |app: &mut App, edit| drop(app.update(Msg::Transfer(edit)));
+    if name.starts_with("export") {
+        with_snapshots(&mut app);
+        drop(app.update(Msg::Navigate(Page::Export)));
+        transfer(
+            &mut app,
+            transfer::Edit::Path(r"D:\Backup\Debian.bluevm".into()),
+        );
+        transfer(&mut app, transfer::password("secret".into()));
+        if name == "export-tpm" {
+            with_uefi(&mut app, Security::suggested(true));
+        }
+    }
+    if name.starts_with("import") {
+        drop(app.update(Msg::Navigate(Page::Import)));
+        if name != "import" {
+            let path = r"D:\Backup\Debian.bluevm".to_owned();
+            transfer(&mut app, transfer::Edit::Path(path.clone()));
+            transfer(&mut app, transfer::Edit::Opened(path, Some(Ok(true))));
+            transfer(&mut app, transfer::password("secret".into()));
+            transfer(&mut app, transfer::Edit::Submit);
+        }
+        if name == "import-taken" {
+            drop(app.update(Msg::Ended(Ok(End::Taken("Debian".into())))));
+        }
+        if let Some(job) = &app.job {
+            let progress = |processed, total| bluevm_core::Progress { processed, total };
+            let _ = job.report(progress(3 << 30, 11 << 30));
+        }
+    }
     if matches!(name, "unverified" | "uefi" | "refused") {
         let iso = r"D:\ISO\linuxmint-27-cinnamon-64bit.iso";
         let image = if name == "refused" {
@@ -737,7 +881,7 @@ fn render_view(name: &str) {
     }
     if name == "progress" {
         drop(app.update(Msg::Submit));
-        app.clone_job
+        app.job
             .as_ref()
             .unwrap()
             .processed
@@ -756,7 +900,7 @@ fn render_view(name: &str) {
                 size,
                 app.view(),
             );
-            let path = format!("../../target/ui/v023-{name}-{mode}-{label}");
+            let path = format!("../../target/ui/v024-{name}-{mode}-{label}");
             assert!(
                 ui.snapshot(&theme).unwrap().matches_image(&path).unwrap(),
                 "Remove stale snapshot to review changes to {path}"

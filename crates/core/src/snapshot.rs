@@ -17,7 +17,7 @@ use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetS
 mod tests;
 
 pub const MAX_DEPTH: usize = 8;
-pub const SNAPSHOT_WARNING: &str = "The first snapshot upgrades this VM. Do not use it with BlueVM 0.18 or older afterwards: they lose the saved memory of snapshots, or stop listing this library. Back up the whole VM folder while the VM is stopped.";
+pub const SNAPSHOT_WARNING: &str = "The first snapshot upgrades this VM. Do not use it with BlueVM 0.18 or older afterwards: they lose the saved memory of snapshots, or stop listing this library. A snapshot is no backup. Export the VM for that.";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -42,6 +42,10 @@ pub struct Storage {
     /// Size of disk.raw, if the disk has grown since the first snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) base_gib: Option<u32>,
+    /// ID of the VM when it got its first layer, if it has another one since it
+    /// was imported. That layer still names it as its parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) origin: Option<Uuid>,
 }
 
 pub(crate) fn timestamp() -> String {
@@ -59,7 +63,7 @@ pub fn validate_snapshot_name(name: &str) -> Result<()> {
 }
 
 impl Storage {
-    fn chains(&self) -> impl Iterator<Item = &[Uuid]> {
+    pub(crate) fn chains(&self) -> impl Iterator<Item = &[Uuid]> {
         std::iter::once(self.active.as_slice())
             .chain(self.snapshots.iter().map(|s| s.chain.as_slice()))
     }
@@ -145,6 +149,11 @@ impl Vm {
     }
     pub fn depth(&self) -> usize {
         self.active().len()
+    }
+    /// What the first layer has as its parent.
+    pub(crate) fn origin(&self) -> Uuid {
+        let origin = self.storage.as_ref().and_then(|s| s.origin);
+        origin.unwrap_or(self.id)
     }
     /// The files that this configuration needs besides disk.raw.
     pub(crate) fn files(&self) -> HashSet<String> {
@@ -278,12 +287,25 @@ impl Lease {
     pub(crate) fn open_disk(&self, chain: &[Uuid], write: bool, recover: bool) -> Result<Disk> {
         Disk::open(
             &self.dir,
-            self.vm.id,
+            self.vm.origin(),
             self.vm.sizes(),
             chain,
             write,
             recover,
         )
+    }
+
+    /// Open a disk to copy it. That must not change it, not even to repair it.
+    pub(crate) fn open_clean(&self, chain: &[Uuid]) -> Result<Disk> {
+        self.open_disk(chain, false, false).map_err(|e| {
+            if e.downcast_ref::<vhdx::OpenError>()
+                .is_some_and(|e| e.kind() == vhdx::OpenErrorKind::LogReplayRequired)
+            {
+                e.context("the disk needs recovery. Start the VM and shut it down cleanly first")
+            } else {
+                e
+            }
+        })
     }
 
     pub(crate) fn check_layers(&self) -> Result<()> {
@@ -339,7 +361,7 @@ impl Lease {
                 }
             }
             let size = vm.sizes().disk;
-            source.child(&self.dir, vm.id, id, size, compact)?;
+            source.child(&self.dir, vm.origin(), id, size, compact)?;
             vm.expand |= source.capacity() < size;
             drop(source);
             if let Some(saved) = &mut vm.suspended {

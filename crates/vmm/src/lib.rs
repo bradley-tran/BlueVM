@@ -10,6 +10,7 @@ mod cdrom;
 mod clipboard;
 mod cpu;
 mod devices;
+mod disc;
 mod firmware;
 mod flash;
 mod fs;
@@ -27,6 +28,7 @@ mod pci;
 mod q35;
 mod question;
 mod rng;
+mod scsi;
 mod serial;
 mod setup_cd;
 mod share;
@@ -49,12 +51,13 @@ pub use agent::Reclaim;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 pub use audio::AudioSession;
 use bluevm_core::{
-    Desktop, Disk, DisplayMode, ERROR, Edit, Firmware, InventoryError, LOG, Lease, Security, Vm,
-    secret::Key,
-    windows::{self, Patch},
+    Desktop, Disk, DisplayMode, ERROR, Edit, Firmware, InstallerId, InventoryError, LOG, Lease,
+    Security, Vm, secret::Key, windows::Patch,
 };
 pub use clipboard::ClipboardSession;
 use devices::Board;
+pub use disc::DiscSession;
+use disc::Tray;
 use fs::Fs;
 pub use gpu::Rect;
 use ioapic::WhpInterruptSink;
@@ -70,7 +73,7 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, TryLockError,
         atomic::{AtomicBool, AtomicU32, Ordering},
-        mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, sync_channel},
     },
     time::{Duration, Instant},
 };
@@ -211,6 +214,9 @@ struct Sessions<'a> {
     network: &'a NetworkSession,
     audio: &'a AudioSession,
     shares: &'a ShareSession,
+    discs: &'a DiscSession,
+    /// Gets the discs that the guest ejects.
+    ejected: mpsc::Sender<u64>,
     clipboard: &'a ClipboardSession,
     display: &'a DisplayState,
 }
@@ -222,6 +228,16 @@ impl Sessions<'_> {
             // The console already enlarges this picture.
             DisplayMode::Framebuffer => 96,
         }
+    }
+
+    /// The DVD drive with its present disc, for an installed guest.
+    fn tray(&self, lease: &Lease, machine: &Machine) -> Tray {
+        let wake = Self::wake(machine);
+        let (tray, note) = self.discs.tray(&lease.vm, self.ejected.clone(), wake);
+        if let Some(note) = note {
+            let _ = std::fs::write(lease.dir.join(ERROR), note);
+        }
+        tray
     }
 
     /// Lets a device's thread interrupt the boot CPU, which handles it.
@@ -308,7 +324,13 @@ fn boot(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, Origi
     if lease.vm.expand {
         partition::restore(&disk)?;
     }
-    let (boot, iso) = match boot::installed(&disk, lease.vm.installer_id)? {
+    let from_disc = sessions.discs.take_start();
+    let system = match from_disc {
+        true => boot::Installed::System(boot::live(&start_disc(lease)?, InstallerId::Other)?),
+        false => boot::installed(&disk, lease.vm.installer_id)?,
+    };
+    let (boot, iso) = match system {
+        boot::Installed::System(boot) if from_disc => (boot, None),
         boot::Installed::System(mut b) => {
             set_installed(lease)?;
             if lease.vm.expand && expand(lease, &disk, Ok(&b.args))? {
@@ -349,9 +371,22 @@ fn boot(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, Origi
     };
     let machine = Machine::new(lease.vm.memory_mib, lease.vm.cpus, lease.vm.resolution)?;
     let shares = sessions.shares.device(Sessions::wake(&machine))?;
-    let board = sessions.board(lease, &machine, disk, Drives::Virtio(iso), Some(shares))?;
+    let drives = match iso {
+        Some(_) => {
+            sessions.discs.no_device();
+            Drives::Virtio(iso)
+        }
+        None => Drives::VirtioAndTray(sessions.tray(lease, &machine)),
+    };
+    let board = sessions.board(lease, &machine, disk, drives, Some(shares))?;
     boot::load(&machine, &boot, lease.vm.display, sessions.dpi(&lease.vm))?;
     Ok((machine, board, origin))
+}
+
+/// Open the disc that the VM should start from this time.
+fn start_disc(lease: &Lease) -> Result<File> {
+    let disc = lease.vm.disc.as_deref();
+    bluevm_core::open_disc(disc.context("there is no disc in the DVD drive")?)
 }
 
 /// The installation is complete, and notes about earlier attempts are obsolete.
@@ -372,10 +407,7 @@ fn discs(
 ) -> Result<Vec<(File, Vec<Patch>)>> {
     let mut discs = Vec::new();
     if let Some(iso) = iso {
-        let patches = windows::boot_without_prompt(&iso).unwrap_or_else(|error| {
-            tracing::warn!("the DVD can ask for a key press: {error:#}");
-            Vec::new()
-        });
+        let patches = disc::patches(&iso);
         discs.push((iso, patches));
     }
     if let Some(drivers) = drivers {
@@ -403,10 +435,14 @@ fn boot_uefi(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, 
         }
     }
     let installed = lease.vm.installed;
+    let from_disc = sessions.discs.take_start();
+    if from_disc {
+        start_disc(lease)?;
+    }
     let mut grow = false;
     if installed {
         let _ = std::fs::remove_file(lease.dir.join(ERROR));
-        if lease.vm.expand {
+        if lease.vm.expand && !from_disc {
             let args = match boot::installed(&disk, lease.vm.installer_id) {
                 Ok(boot::Installed::System(boot)) => Ok(boot.args),
                 Ok(boot::Installed::Missing(_)) | Err(_) => Err(anyhow!(
@@ -425,7 +461,7 @@ fn boot_uefi(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, 
         tracing::warn!("{note}");
         let _ = std::fs::write(lease.dir.join(ERROR), note);
     }
-    apply_secure_boot(lease, &vars)?;
+    prepare_variables(lease, &vars)?;
     let drivers = match &lease.vm.windows {
         Some(windows) if !windows.ready => match bluevm_core::open_drivers(&windows.drivers) {
             Ok(file) => Some(file),
@@ -442,18 +478,31 @@ fn boot_uefi(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, 
         iso: iso.is_some(),
         drivers: drivers.is_some(),
     };
-    let (platform, drives) = match &lease.vm.windows {
-        None => (Platform::Uefi(origin.host.clocks()), Drives::Virtio(iso)),
-        Some(_) => (
-            Platform::HyperV(hyper_v_features()?),
-            Drives::Sata {
-                dvds: discs(iso, drivers, lease.vm.security())?,
-                installing: !installed,
-            },
-        ),
+    let platform = match &lease.vm.windows {
+        None => Platform::Uefi(origin.host.clocks()),
+        Some(_) => Platform::HyperV(hyper_v_features()?),
     };
     let vm = &lease.vm;
     let machine = Machine::with_features(vm.memory_mib, vm.cpus, vm.resolution, None, platform)?;
+    let mut tray = installed.then(|| sessions.tray(lease, &machine));
+    match &mut tray {
+        Some(tray) if from_disc && vm.windows.is_some() => {
+            if let Some(disc) = &mut tray.disc {
+                disc.patches = disc::patches(&disc.file);
+            }
+        }
+        Some(_) => (),
+        None => sessions.discs.no_device(),
+    }
+    let drives = match (&vm.windows, tray) {
+        (None, Some(tray)) => Drives::VirtioAndTray(tray),
+        (None, None) => Drives::Virtio(iso),
+        (Some(_), tray) => Drives::Sata {
+            tray,
+            dvds: discs(iso, drivers, vm.security())?,
+            installing: !installed,
+        },
+    };
     let shares = sessions.shares.device(Sessions::wake(&machine))?;
     let mut board = sessions.board(lease, &machine, disk, drives, Some(shares))?;
     let id = vm.windows.is_some().then(|| vm.id.to_bytes_le());
@@ -463,19 +512,21 @@ fn boot_uefi(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, 
     };
     #[cfg(test)]
     let strings = [strings, tests::STRINGS.with_borrow(Clone::clone)].concat();
-    let firmware = firmware::Firmware::start(&machine, &vars, tpm.as_deref(), id, &strings)?;
+    let firmware =
+        firmware::Firmware::start(&machine, &vars, tpm.as_deref(), id, from_disc, &strings)?;
     sessions.use_firmware(vm, &mut board, &machine, firmware);
     machine.remap(board.mappings().unwrap_or_default())?;
     Ok((machine, board, origin))
 }
 
-/// Turn Secure Boot on or off in the variables as the VM's settings say.
-fn apply_secure_boot(lease: &Lease, vars: &Path) -> Result<()> {
+/// Tidy the variables, and turn Secure Boot on or off as the VM's settings say.
+fn prepare_variables(lease: &Lease, vars: &Path) -> Result<()> {
     let on = lease.vm.security().secure_boot;
     let mut contents = std::fs::read(vars).context("read the UEFI variables")?;
+    let tidied = keys::tidy(&mut contents).unwrap_or(false);
     match keys::switch(&mut contents, on, lease.vm.windows.is_some()) {
-        Ok(true) => lease.replace_vars(&contents),
-        Ok(false) => Ok(()),
+        Ok(switched) if switched || tidied => lease.replace_vars(&contents),
+        Ok(_) => Ok(()),
         // Without Secure Boot, the firmware can do with them what it wants.
         Err(error) if !on => {
             tracing::warn!("cannot read the UEFI variables: {error:#}");
@@ -575,9 +626,15 @@ fn resume(
             sessions.shares.no_device();
             None
         };
-        let drives = match lease.vm.windows {
-            None => Drives::Virtio(iso),
-            Some(_) => Drives::Sata {
+        let tray = saved.has_tray().then(|| sessions.tray(lease, &machine));
+        if tray.is_none() {
+            sessions.discs.no_device();
+        }
+        let drives = match (&lease.vm.windows, tray) {
+            (None, Some(tray)) => Drives::VirtioAndTray(tray),
+            (None, None) => Drives::Virtio(iso),
+            (Some(_), tray) => Drives::Sata {
+                tray,
                 installing: iso.is_some(),
                 dvds: discs(iso, drivers, lease.vm.security())?,
             },
@@ -639,6 +696,7 @@ pub fn edit(
     lease: &Mutex<Lease>,
     network: &NetworkSession,
     shares: &ShareSession,
+    discs: &DiscSession,
     edit: Edit,
 ) -> Result<Option<String>> {
     let started = Instant::now();
@@ -657,6 +715,10 @@ pub fn edit(
     if lease.vm.suspended.is_some() {
         return Err(InventoryError::Suspended.into());
     }
+    let force = match edit {
+        Edit::Disc { force, .. } => Some(force),
+        _ => None,
+    };
     let vm = lease.vm.edited(edit, &lease.dir)?;
     ensure!(
         vm.network.mode == lease.vm.network.mode,
@@ -664,9 +726,20 @@ pub fn edit(
     );
     let ports = network.prepare(&vm.network.forwards)?;
     let folders = shares.prepare(&vm.shares)?;
+    let mut disc = None;
+    if let Some(force) = force {
+        disc = discs.prepare(vm.disc.as_deref())?;
+        // The guest can refuse this, so it comes before the configuration.
+        discs.eject(force)?;
+    }
     lease.commit(vm)?;
     // There is no way back from here, and the next boot gets everything.
-    let errors: Vec<_> = [network.commit(ports), shares.commit(folders)]
+    let changes = [
+        network.commit(ports),
+        shares.commit(folders),
+        discs.insert(disc),
+    ];
+    let errors: Vec<_> = changes
         .into_iter()
         .filter_map(Result::err)
         .map(|error| {
@@ -692,20 +765,39 @@ pub fn run(
     network: &NetworkSession,
     audio: &AudioSession,
     shares: &ShareSession,
+    discs: &DiscSession,
     clipboard: &ClipboardSession,
     rx: &Receiver<Input>,
     display: &DisplayState,
-    mut present: impl FnMut(u32, u32, Option<Rect>, &mut Vec<u8>),
-    mut present_cursor: impl FnMut(CursorUpdate),
-    mut ready: impl FnMut(Started),
+    present: impl FnMut(u32, u32, Option<Rect>, &mut Vec<u8>),
+    present_cursor: impl FnMut(CursorUpdate),
+    ready: impl FnMut(Started),
 ) -> Result<Exit> {
+    let (ejected, discs_out) = mpsc::channel();
     let sessions = Sessions {
         network,
         audio,
         shares,
+        discs,
+        ejected,
         clipboard,
         display,
     };
+    std::thread::scope(|scope| {
+        scope.spawn(|| discs.note_ejected(lease, discs_out));
+        run_guest(lease, sessions, rx, present, present_cursor, ready)
+    })
+}
+
+fn run_guest(
+    lease: &Mutex<Lease>,
+    sessions: Sessions,
+    rx: &Receiver<Input>,
+    mut present: impl FnMut(u32, u32, Option<Rect>, &mut Vec<u8>),
+    mut present_cursor: impl FnMut(CursorUpdate),
+    mut ready: impl FnMut(Started),
+) -> Result<Exit> {
+    let display = sessions.display;
     const REFUSED: &str = "cannot resume the VM, which stays suspended";
     let mut guard = lock(lease);
     let saved = suspend::open(&mut guard).context(REFUSED)?;

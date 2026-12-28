@@ -1,7 +1,13 @@
-//! Materialize a single read-only disk view into an empty sparse RAW disk.
-use super::{Disk, ReadRange, block_on};
-use anyhow::{Result, ensure};
-use std::{fs::File, ops::Range, os::windows::io::AsRawHandle};
+//! Materialize a single read-only disk view into an empty sparse RAW disk, and
+//! read and write sparse files without their holes.
+use super::{Disk, ReadRange, block_on, write_all_at};
+use anyhow::{Result, bail, ensure};
+use std::{
+    fs::File,
+    io::ErrorKind,
+    ops::Range,
+    os::windows::{fs::FileExt, io::AsRawHandle},
+};
 use windows_sys::Win32::System::{
     IO::DeviceIoControl,
     Ioctl::{FILE_ALLOCATED_RANGE_BUFFER, FSCTL_QUERY_ALLOCATED_RANGES},
@@ -60,6 +66,101 @@ pub(super) fn allocated(file: &File, at: u64, len: u32, mut mark: impl FnMut(u64
     true
 }
 
+/// The chunks of a window that can have data.
+struct Marks {
+    at: u64,
+    len: u32,
+    chunks: [bool; WINDOW / CHUNK],
+}
+
+impl Marks {
+    fn new(at: u64, size: u64) -> Self {
+        Self {
+            at,
+            len: (size - at).min(WINDOW as u64) as u32,
+            chunks: [false; WINDOW / CHUNK],
+        }
+    }
+
+    /// NTFS may round range boundaries. Clip them to this window.
+    fn mark(&mut self, offset: u64, size: u64) {
+        let first = offset.saturating_sub(self.at) as usize / CHUNK;
+        let end = (offset
+            .saturating_add(size)
+            .saturating_sub(self.at)
+            .min(self.len.into()) as usize)
+            .div_ceil(CHUNK);
+        if first < end {
+            self.chunks[first..end].fill(true);
+        }
+    }
+
+    /// Position of each chunk, and whether it can have data.
+    fn iter(&self) -> impl Iterator<Item = (u64, bool)> {
+        let count = (self.len as usize).div_ceil(CHUNK);
+        let at = self.at;
+        self.chunks[..count]
+            .iter()
+            .enumerate()
+            .map(move |(i, &present)| (at + (i * CHUNK) as u64, present))
+    }
+}
+
+/// Hand over what a file contains besides zeros, in pieces of at most `CHUNK`,
+/// until `take` returns false.
+pub(crate) fn contents(
+    file: &File,
+    size: u64,
+    mut take: impl FnMut(u64, &[u8]) -> bool,
+) -> Result<()> {
+    let mut buf = vec![0; CHUNK];
+    for at in (0..size).step_by(WINDOW) {
+        let mut marks = Marks::new(at, size);
+        if !allocated(file, at, marks.len, |offset, len| marks.mark(offset, len)) {
+            marks.chunks.fill(true);
+        }
+        for (offset, _) in marks.iter().filter(|(_, present)| *present) {
+            let data = &mut buf[..(size - offset).min(CHUNK as u64) as usize];
+            read_exact_at(file, offset, data)?;
+            let mut full = runs(data).filter(|(_, empty)| !empty).map(|(run, _)| run);
+            if let Some(first) = full.next() {
+                let end = full.last().map_or(first.end, |last| last.end);
+                if !take(offset + first.start as u64, &data[first.start..end]) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_exact_at(file: &File, mut at: u64, mut data: &mut [u8]) -> Result<()> {
+    while !data.is_empty() {
+        match file.seek_read(data, at) {
+            Ok(0) => bail!("a file of the VM is too short"),
+            Ok(n) => {
+                at += n as u64;
+                data = &mut data[n..];
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Write to a sparse file that has nothing but zeros at this position yet.
+pub(crate) fn fill(file: &File, at: u64, data: &[u8]) -> Result<()> {
+    for (run, empty) in runs(data) {
+        if !empty {
+            write_all_at(at + run.start as u64, &data[run], |at, data| {
+                file.seek_write(data, at)
+            })?;
+        }
+    }
+    Ok(())
+}
+
 impl Disk {
     pub(crate) fn flatten(
         &self,
@@ -73,20 +174,9 @@ impl Disk {
         let mut buf = vec![0; CHUNK];
         let mut ranges = Vec::new();
         for at in (0..self.capacity).step_by(WINDOW) {
-            let len = (self.capacity - at).min(WINDOW as u64) as u32;
-            let mut chunks = [false; WINDOW / CHUNK];
-            // NTFS may round range boundaries. Clip them to this window.
-            let mut mark = |offset: u64, size: u64| {
-                let first = offset.saturating_sub(at) as usize / CHUNK;
-                let end = (offset
-                    .saturating_add(size)
-                    .saturating_sub(at)
-                    .min(len.into()) as usize)
-                    .div_ceil(CHUNK);
-                if first < end {
-                    chunks[first..end].fill(true);
-                }
-            };
+            let mut marks = Marks::new(at, self.capacity);
+            let len = marks.len;
+            let mut mark = |offset, size| marks.mark(offset, size);
             if allocated(&self.base.0.lock().unwrap().file, at, len, &mut mark) {
                 for layer in &self.layers {
                     ranges.clear();
@@ -107,15 +197,10 @@ impl Disk {
                     }
                 }
             } else {
-                chunks.fill(true);
+                marks.chunks.fill(true);
             }
-            for (i, &present) in chunks
-                .iter()
-                .take((len as usize).div_ceil(CHUNK))
-                .enumerate()
-            {
-                let offset = at + (i * CHUNK) as u64;
-                if offset != 0 && (i == 0 || present) {
+            for (offset, present) in marks.iter() {
+                if offset != 0 && (offset == at || present) {
                     report(offset)?;
                 }
                 if !present {

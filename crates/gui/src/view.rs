@@ -8,10 +8,10 @@ use iced::{
     },
 };
 
-type Ui<'a> = Element<'a, Msg>;
+pub(super) type Ui<'a> = Element<'a, Msg>;
 const BLUE: Color = Color::from_rgb(0.05, 0.36, 0.77);
 
-fn primary(_: &Theme, status: button::Status) -> button::Style {
+pub(super) fn primary(_: &Theme, status: button::Status) -> button::Style {
     let color = match status {
         button::Status::Hovered => Color::from_rgb8(9, 78, 172),
         button::Status::Pressed => Color::from_rgb8(12, 68, 147),
@@ -25,7 +25,7 @@ fn primary(_: &Theme, status: button::Status) -> button::Style {
         ..Default::default()
     }
 }
-fn outline(t: &Theme, status: button::Status) -> button::Style {
+pub(super) fn outline(t: &Theme, status: button::Status) -> button::Style {
     let p = t.extended_palette();
     let mut style = button::subtle(t, status);
     if status == button::Status::Active {
@@ -83,16 +83,16 @@ fn icon<'a>(glyph: char) -> iced::widget::Text<'a> {
         .size(16)
         .font(Font::with_name("Segoe MDL2 Assets"))
 }
-fn heading(s: &str) -> Ui<'_> {
+pub(super) fn heading(s: &str) -> Ui<'_> {
     text(s).font(strong()).size(25).into()
 }
-fn label(s: &str) -> Ui<'_> {
+pub(super) fn label(s: &str) -> Ui<'_> {
     text(s).font(strong()).size(14).into()
 }
-fn hint<'a>(s: impl Into<String>) -> Ui<'a> {
+pub(super) fn hint<'a>(s: impl Into<String>) -> Ui<'a> {
     text(s.into()).size(13).style(quiet).into()
 }
-fn action(s: &str, msg: Msg) -> iced::widget::Button<'_, Msg> {
+pub(super) fn action(s: &str, msg: Msg) -> iced::widget::Button<'_, Msg> {
     button(text(s).font(strong()).size(14))
         .style(primary)
         .padding([8, 15])
@@ -142,7 +142,7 @@ fn firmware_label(firmware: Firmware, security: Security) -> String {
     }
     label
 }
-fn section<'a>(glyph: char, title: &'a str, body: impl Into<Ui<'a>>) -> Ui<'a> {
+pub(super) fn section<'a>(glyph: char, title: &'a str, body: impl Into<Ui<'a>>) -> Ui<'a> {
     container(
         column![
             row![
@@ -160,7 +160,7 @@ fn section<'a>(glyph: char, title: &'a str, body: impl Into<Ui<'a>>) -> Ui<'a> {
     .style(panel)
     .into()
 }
-fn value<'a>(title: &'a str, content: impl Into<String>) -> Ui<'a> {
+pub(super) fn value<'a>(title: &'a str, content: impl Into<String>) -> Ui<'a> {
     row![
         container(hint(title)).width(128),
         text(content.into()).size(15).width(Fill)
@@ -213,7 +213,7 @@ fn downloads<'a>() -> Ui<'a> {
         .into()
 }
 
-fn welcome<'a>() -> Ui<'a> {
+pub(super) fn welcome<'a>() -> Ui<'a> {
     let actions = row![
         action("Create a VM", Msg::Navigate(Page::Create)),
         action("Choose ISO", Msg::Pick).style(outline)
@@ -225,7 +225,7 @@ fn welcome<'a>() -> Ui<'a> {
         text("Choose a local ISO or download one from the publisher.").size(16),
         section('\u{e7f4}', "Supported installers", downloads()),
         actions,
-        hint("You can also drop an ISO onto this window.")
+        hint("You can also drop an ISO or an exported VM onto this window.")
     ]
     .spacing(18)
     .max_width(500);
@@ -281,12 +281,16 @@ impl App {
         };
         let name = |name: String| text(name).font(strong()).size(15).width(Fill);
         for item in items {
-            let cloning = self.selection == Some(item.vm.id) && self.clone_job.is_some();
+            let working = self.selection == Some(item.vm.id)
+                && self
+                    .job
+                    .as_ref()
+                    .is_some_and(|job| matches!(job.kind, JobKind::Clone | JobKind::Export));
             let image = item.vm.installer_id.image();
             let about = column![
                 name(item.vm.name.clone()),
                 hint(image.map_or(item.vm.guest_name(), |i| i.short_name)),
-                status(if cloning { State::Busy } else { item.state })
+                status(if working { State::Busy } else { item.state })
             ];
             list = list.push(entry(item.vm.id, '\u{e7f4}', about));
         }
@@ -331,9 +335,16 @@ impl App {
             row![mark, text("BlueVM").font(strong()).size(23)]
                 .spacing(11)
                 .align_y(Center),
-            tool("New VM", '\u{e710}', Msg::Navigate(Page::Create))
-                .on_press_maybe((!self.pending).then_some(Msg::Navigate(Page::Create)))
-                .width(Fill),
+            row![
+                tool("New VM", '\u{e710}', Msg::Navigate(Page::Create))
+                    .on_press_maybe((!self.pending).then_some(Msg::Navigate(Page::Create)))
+                    .width(Fill),
+                action("Import", Msg::Navigate(Page::Import))
+                    .style(outline)
+                    .padding([9, 12])
+                    .on_press_maybe((!self.pending).then_some(Msg::Navigate(Page::Import)))
+            ]
+            .spacing(8),
             search,
             row![
                 label("Virtual machines"),
@@ -397,7 +408,9 @@ impl App {
             body = body.push(container(line).padding([8, 12]).style(panel));
         }
         let content = match self.page {
-            Page::Clone(_) if self.clone_job.is_some() => self.clone_progress(),
+            _ if let Some(job) = &self.job => self.progress(job),
+            Page::Export => self.export_view(),
+            Page::Import => self.import_view(),
             Page::Create | Page::Edit | Page::EditRunning | Page::Clone(_) => self.form_view(),
             Page::Delete | Page::Force | Page::Discard => self.confirm(),
             Page::Snapshots | Page::Restore(_) | Page::DeleteSnapshot(_) | Page::Compact => {
@@ -655,10 +668,35 @@ impl App {
                         (item.state == State::Stopped && !self.pending).then(|| {
                             action("Clone VM", Msg::Navigate(Page::Clone(None))).style(outline)
                         }),
+                        (item.state == State::Stopped && !self.pending).then(|| {
+                            action("Export", Msg::Navigate(Page::Export)).style(outline)
+                        }),
                         (item.state == State::Running && !self.pending).then(|| {
                             action("Reclaim space", Msg::Control(Action::Reclaim)).style(outline)
                         }),
                         action("Snapshots", Msg::Navigate(Page::Snapshots)).style(outline)
+                    ]
+                    .spacing(10)
+                    .align_y(Center),
+                )
+                .padding(16)
+                .style(panel),
+            );
+        }
+        if let Some(disc) = &vm.disc {
+            let changes = item.state != State::Busy && !self.pending;
+            body = body.push(
+                container(
+                    row![
+                        column![label("DVD drive"), hint(disc.display().to_string())]
+                            .spacing(4)
+                            .width(Fill),
+                        (item.state == State::Stopped && !self.pending).then(|| action(
+                            "Start from disc",
+                            Msg::StartFromDisc
+                        )
+                        .style(outline)),
+                        changes.then(|| action("Eject", Msg::Eject).style(outline))
                     ]
                     .spacing(10)
                     .align_y(Center),
@@ -796,7 +834,7 @@ impl App {
                     }
                     dialog = dialog
                         .push(hint(
-                            "Port forwards, shared folders and the files in them stay as they are now.",
+                            "Port forwards, the DVD drive, shared folders and the files in them stay as they are now.",
                         ))
                         .push(
                             checkbox(self.keep_current)
@@ -989,39 +1027,68 @@ impl App {
         .spacing(18)
         .into()
     }
-    fn clone_progress(&self) -> Ui<'_> {
-        let job = self.clone_job.as_ref().unwrap();
+    fn progress<'a>(&self, job: &'a Job) -> Ui<'a> {
         let done = job.processed.load(Ordering::Relaxed);
-        let total = u64::from(self.form.disk_size().unwrap()) << 30;
-        let percent = (done * 100 / total).min(100);
+        let total = job.total.load(Ordering::Relaxed);
+        let percent = (done * 100).checked_div(total).unwrap_or(0).min(100);
         let mut content = column![
-            heading("Cloning virtual machine"),
-            text(&self.form.name).size(17),
-            iced::widget::progress_bar(0.0..=1.0, done as f32 / total as f32).girth(10),
-            hint(format!(
-                "{percent}%   ·   {} of {} MiB processed",
-                done >> 20,
-                total >> 20
-            )),
+            heading(job.kind.title()),
+            text(&job.name).size(17),
+            iced::widget::progress_bar(0.0..=1.0, percent as f32 / 100.).girth(10),
+            hint(if total == 0 {
+                "Preparing…".into()
+            } else {
+                format!(
+                    "{percent}%   ·   {} of {} MiB processed",
+                    done >> 20,
+                    total >> 20
+                )
+            }),
         ]
         .spacing(16)
         .max_width(495);
+        let (question, keep) = job.kind.close();
         if job.cancel.load(Ordering::Relaxed) {
             content = content.push(text("Canceling and cleaning up…").size(15));
         } else if self.close_request.is_some() {
-            content = content
-                .push(text("Cancel this copy and close BlueVM?").size(16))
-                .push(
-                    row![
-                        action("Keep cloning", Msg::KeepCloning),
-                        action("Cancel and close", Msg::CancelClone).style(button::danger),
-                    ]
-                    .spacing(10),
-                );
+            content = content.push(text(question).size(16)).push(
+                row![
+                    action(keep, Msg::KeepWorking),
+                    action("Cancel and close", Msg::CancelJob).style(button::danger),
+                ]
+                .spacing(10),
+            );
         } else {
-            content = content.push(action("Cancel", Msg::CancelClone).style(outline));
+            content = content.push(action("Cancel", Msg::CancelJob).style(outline));
         }
         container(content).center(Fill).into()
+    }
+    /// The DVD drive of an installed VM.
+    fn drive(&self) -> Ui<'_> {
+        let f = &self.form;
+        let before = self.selected().and_then(|item| item.vm.disc.as_ref());
+        let mut drive = column![
+            row![
+                text_input("Empty", &f.disc)
+                    .on_input(Msg::Disc)
+                    .size(15)
+                    .padding(8),
+                action("Browse…", Msg::PickDisc).style(outline),
+                (!f.disc.is_empty())
+                    .then(|| action("Eject", Msg::Disc(String::new())).style(outline))
+            ]
+            .spacing(10),
+            hint("An ISO with drivers, programs or a rescue system. The guest can read it, but not change it.")
+        ]
+        .spacing(8);
+        if self.page == Page::EditRunning && before.is_some_and(|d| *d != *f.disc.trim()) {
+            drive = drive.push(
+                checkbox(f.force_disc)
+                    .label("Take the present disc out even if the guest uses it")
+                    .on_toggle(Msg::ForceDisc),
+            );
+        }
+        drive.into()
     }
     /// How a new VM starts, and whether its image can start that way.
     fn firmware(&self) -> (Ui<'_>, bool) {
@@ -1073,7 +1140,7 @@ impl App {
             checkbox(now.tpm)
                 .label("TPM")
                 .on_toggle(move |tpm| Msg::Security(Security { tpm, ..now })),
-            hint("Keeps keys for the guest, for example the one of an encrypted disk. Only your Windows account on this PC can open it."),
+            hint("Keeps keys for the guest, for example the one of an encrypted disk. Only your Windows account on this PC can open it. To move the VM, export it."),
             checkbox(now.secure_boot)
                 .label("Secure Boot")
                 .on_toggle(move |secure_boot| Msg::Security(Security { secure_boot, ..now })),
@@ -1586,6 +1653,7 @@ impl App {
             column![
                 hint("These settings change while the VM runs. Shut it down to change the others."),
                 section('\u{e946}', "General", general),
+                section('\u{e958}', "DVD drive", self.drive()),
                 section('\u{e774}', "Port forwards", net),
                 section('\u{e8b7}', "Shared folders", shared),
             ]
@@ -1593,6 +1661,7 @@ impl App {
             column![
                 section('\u{e946}', "General", general),
                 section('\u{e950}', "Hardware", hardware),
+                (!needs_iso && !cloning).then(|| section('\u{e958}', "DVD drive", self.drive())),
                 section('\u{e7f4}', "Display", display),
                 section('\u{e767}', "Audio", audio),
                 section('\u{e77f}', "Clipboard", clipboard),
