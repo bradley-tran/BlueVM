@@ -762,6 +762,7 @@ mod tests {
             name: "FsTest".into(),
             cpus: 2,
             memory_mib: 2048,
+            display: bluevm_core::DisplayMode::Framebuffer,
             resolution: Resolution::Hd,
             audio: AudioMode::Off,
             disk_gib: 16,
@@ -834,12 +835,20 @@ mod tests {
             None,
             None,
             None,
+            None,
         )?;
         assert_eq!(no_fs.elcr_high(), 0x0e);
         no_fs.access(&ram, 0xcf8, 4, Some(0x8000_0000 | (6 << 11)))?;
         assert_eq!(no_fs.access(&ram, 0xcfc, 4, None)?.0, u32::MAX);
 
-        let mut with_fs = Pci::new(bluevm_core::Disk::raw(file)?, None, None, None, Some(fs))?;
+        let mut with_fs = Pci::new(
+            bluevm_core::Disk::raw(file)?,
+            None,
+            None,
+            None,
+            Some(fs),
+            None,
+        )?;
         assert_eq!(with_fs.elcr_high(), 0x0e | (1 << (IRQ - 8)));
         with_fs.access(&ram, 0xcf8, 4, Some(0x8000_0000 | (6 << 11)))?;
         assert_eq!(with_fs.access(&ram, 0xcfc, 4, None)?.0, 0x105a_1af4);

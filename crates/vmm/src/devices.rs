@@ -325,6 +325,16 @@ impl Board {
                 buttons,
                 wheel,
             } => self.pci.tablet.push(x, y, buttons, wheel),
+            Input::Resize { width, height } => {
+                if let Some(irq) = self
+                    .pci
+                    .gpu
+                    .as_mut()
+                    .and_then(|g| g.request_resize(width, height))
+                {
+                    self.pics.raise(irq);
+                }
+            }
         }
         self.ps.irq(&mut self.pics)
     }

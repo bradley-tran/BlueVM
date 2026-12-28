@@ -4,8 +4,9 @@ mod tests;
 mod view;
 use anyhow::{Context, Result};
 use bluevm_core::{
-    AudioMode, DEFAULT_CPUS, Forward, GUEST_SHARE_ROOT, INSTALLERS, InstallerId, Library,
-    MAX_SHARES, Network, NetworkMode, Resolution, Resources, ShareAccess, SharedFolder, Uuid, Vm,
+    AudioMode, DEFAULT_CPUS, DisplayMode, Forward, GUEST_SHARE_ROOT, INSTALLERS, InstallerId,
+    Library, MAX_SHARES, Network, NetworkMode, Resolution, Resources, ShareAccess, SharedFolder,
+    Uuid, Vm,
     control::{self, Action, State},
     suggest_share_name, validate_shares,
 };
@@ -101,6 +102,7 @@ struct Form {
     ram_edited: bool,
     cpus: u32,
     ram: String,
+    display: DisplayMode,
     resolution: Resolution,
     audio: AudioMode,
     disk: String,
@@ -118,6 +120,7 @@ impl Form {
         Ok(Resources {
             cpus: self.cpus,
             memory_mib,
+            display: self.display,
             resolution: self.resolution,
             audio: self.audio,
         })
@@ -168,6 +171,7 @@ impl Default for Form {
                 .image()
                 .default_memory_mib
                 .to_string(),
+            display: DisplayMode::default(),
             resolution: Resolution::default(),
             audio: AudioMode::default(),
             disk: "32".into(),
@@ -209,6 +213,7 @@ enum Msg {
     Detected(String, Option<InstallerId>),
     Download(InstallerId),
     Cpus(u32),
+    Display(DisplayMode),
     Resolution(Resolution),
     Audio(AudioMode),
     Ram(String),
@@ -433,6 +438,7 @@ impl App {
                         ram_edited: true,
                         cpus: i.vm.cpus,
                         ram: i.vm.memory_mib.to_string(),
+                        display: i.vm.display,
                         resolution: i.vm.resolution,
                         audio: i.vm.audio,
                         disk: i.vm.disk_gib.to_string(),
@@ -519,6 +525,7 @@ impl App {
                 }
             }
             Msg::Cpus(v) => self.form.cpus = v,
+            Msg::Display(d) => self.form.display = d,
             Msg::Resolution(r) => self.form.resolution = r,
             Msg::Audio(a) => self.form.audio = a,
             Msg::Ram(v) => {
@@ -640,6 +647,7 @@ impl App {
                                                 .ram_edited
                                                 .then_some(resources.memory_mib),
                                             cpus: resources.cpus,
+                                            display: resources.display,
                                             resolution: resources.resolution,
                                             audio: resources.audio,
                                         },

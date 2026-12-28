@@ -472,7 +472,7 @@ impl App {
                 ),
                 value("Memory", format!("{} MiB", vm.memory_mib)),
                 rule::horizontal(1),
-                value("Display", format!("{w} × {h}    ·    Software framebuffer")),
+                value("Display", format!("{w} × {h}    ·    {}", vm.display)),
                 value(
                     "Audio",
                     match vm.audio {
@@ -897,19 +897,48 @@ impl App {
         } else {
             hardware = hardware.push(value("Virtual disk", format!("{} GiB", f.disk)))
         }
-        let display = row![
-            column![
-                label("Guest resolution"),
-                hint("Applies on the next start. The console scales to fit its window.")
+        let display = column![
+            row![
+                column![
+                    label("Display adapter"),
+                    hint(match f.display {
+                        DisplayMode::Gpu =>
+                            "Modern virtio-gpu 2D with dynamic window resize and hardware cursor.",
+                        DisplayMode::Framebuffer =>
+                            "Fixed-resolution software framebuffer for compatibility.",
+                    })
+                ]
+                .spacing(5)
+                .width(Fill),
+                pick_list(DisplayMode::ALL, Some(f.display), Msg::Display)
+                    .width(195)
+                    .padding(8)
+                    .text_size(15)
             ]
-            .spacing(5)
-            .width(Fill),
-            pick_list(Resolution::ALL, Some(f.resolution), Msg::Resolution)
-                .width(145)
-                .padding(8)
-                .text_size(15)
+            .align_y(Center)
+            .spacing(12),
+            row![
+                column![
+                    label(match f.display {
+                        DisplayMode::Gpu => "Initial resolution",
+                        DisplayMode::Framebuffer => "Guest resolution",
+                    }),
+                    hint(match f.display {
+                        DisplayMode::Gpu => "Used at boot before resizing the console window.",
+                        DisplayMode::Framebuffer =>
+                            "Applies on the next start. The console scales to fit its window.",
+                    })
+                ]
+                .spacing(5)
+                .width(Fill),
+                pick_list(Resolution::ALL, Some(f.resolution), Msg::Resolution)
+                    .width(145)
+                    .padding(8)
+                    .text_size(15)
+            ]
+            .align_y(Center)
+            .spacing(12)
         ]
-        .align_y(Center)
         .spacing(12);
         let audio = row![
             column![

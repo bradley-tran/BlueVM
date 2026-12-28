@@ -1,7 +1,13 @@
 mod keys;
 use super::*;
 use iced::{
-    Element, Event, Fill, Point, Size, Subscription, Task, Theme,
+    Element, Event, Fill, Length, Point, Rectangle, Size, Subscription, Task, Theme,
+    advanced::{
+        Layout, Widget,
+        image::{Image, Renderer as ImageRenderer},
+        layout, renderer,
+        widget::Tree,
+    },
     keyboard::{
         self,
         key::{Code, Physical},
@@ -19,6 +25,7 @@ use windows_sys::Win32::{
 
 const TOOLBAR: f32 = 44.;
 const INITIAL: Size = Size::new(1024., 576. + TOOLBAR);
+const RESIZE_DEBOUNCE: Duration = Duration::from_millis(250);
 pub fn run(name: String, shared: Arc<Shared>) -> iced::Result {
     iced::daemon(
         move || Console::new(shared.clone()),
@@ -39,14 +46,107 @@ enum Msg {
     Size(Size),
     Fullscreen,
     MouseMode,
+    AutoResize,
     ToggleMute,
+}
+
+#[derive(Clone)]
+struct CursorOverlay {
+    handle: image::Handle,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+struct Screen {
+    frame: image::Handle,
+    width: u32,
+    height: u32,
+    cursor: Option<CursorOverlay>,
+}
+
+impl Widget<Msg, Theme, iced::Renderer> for Screen {
+    fn size(&self) -> Size<Length> {
+        Size::new(Fill, Fill)
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.max())
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut iced::Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        if self.width == 0 || self.height == 0 {
+            return;
+        }
+        let bounds = layout.bounds();
+        let scale = (bounds.width / self.width as f32).min(bounds.height / self.height as f32);
+        if scale <= 0. {
+            return;
+        }
+        let w = self.width as f32 * scale;
+        let h = self.height as f32 * scale;
+        let display_rect = Rectangle {
+            x: bounds.x + (bounds.width - w) / 2.,
+            y: bounds.y + (bounds.height - h) / 2.,
+            width: w,
+            height: h,
+        };
+        renderer.draw_image(Image::new(self.frame.clone()), display_rect, display_rect);
+        if let Some(c) = &self.cursor
+            && c.width > 0
+            && c.height > 0
+        {
+            let cursor_rect = Rectangle {
+                x: display_rect.x + c.x as f32 * scale,
+                y: display_rect.y + c.y as f32 * scale,
+                width: c.width as f32 * scale,
+                height: c.height as f32 * scale,
+            };
+            renderer.draw_image(Image::new(c.handle.clone()), cursor_rect, display_rect);
+        }
+    }
+}
+
+impl<'a> From<Screen> for Element<'a, Msg> {
+    fn from(screen: Screen) -> Self {
+        Self::new(screen)
+    }
+}
+
+fn target_resolution(size: Size, fullscreen: bool) -> Option<(u32, u32)> {
+    let top = if fullscreen { 0. } else { TOOLBAR };
+    let content_h = size.height - top;
+    if size.width <= 0. || content_h <= 0. {
+        return None;
+    }
+    let w = (size.width.round() as u32).clamp(640, 3840) & !7;
+    let h = (content_h.round() as u32).clamp(480, 2160) & !1;
+    Some((w, h))
 }
 
 // Iced supplies both the client size and mouse position in logical pixels,
 // including after a monitor DPI change. Match ContentFit::Contain exactly.
-fn position(mode: Resolution, size: Size, fullscreen: bool, p: Point) -> Option<(u16, u16)> {
+fn position(frame_size: (u32, u32), size: Size, fullscreen: bool, p: Point) -> Option<(u16, u16)> {
     let top = if fullscreen { 0. } else { TOOLBAR };
-    let (w, h) = mode.dimensions();
+    let (w, h) = frame_size;
+    if w == 0 || h == 0 {
+        return None;
+    }
     let scale = (size.width / w as f32).min((size.height - top) / h as f32);
     if scale <= 0. {
         return None;
@@ -66,6 +166,15 @@ struct Console {
     id: Option<window::Id>,
     frame: Option<image::Handle>,
     shown: Option<Bytes>,
+    frame_size: (u32, u32),
+    cursor_handle: Option<image::Handle>,
+    cursor_gen: u64,
+    cursor_visible: bool,
+    cursor_pos: (i32, i32),
+    cursor_size: (u32, u32),
+    auto_resize: bool,
+    last_requested: (u32, u32),
+    pending_resize: Option<(u32, u32, Instant)>,
     size: Size,
     boot: u64,
     fullscreen: bool,
@@ -85,11 +194,23 @@ struct Console {
 }
 impl Console {
     fn new(shared: Arc<Shared>) -> (Self, Task<Msg>) {
+        let (rw, rh) = shared.resolution.dimensions();
+        let initial_dims = (rw as u32, rh as u32);
+        let auto_resize = shared.display_mode == DisplayMode::Gpu;
         let mut this = Self {
             shared,
             id: None,
             frame: None,
             shown: None,
+            frame_size: initial_dims,
+            cursor_handle: None,
+            cursor_gen: 0,
+            cursor_visible: false,
+            cursor_pos: (0, 0),
+            cursor_size: (0, 0),
+            auto_resize,
+            last_requested: initial_dims,
+            pending_resize: None,
             size: INITIAL,
             boot: 0,
             fullscreen: false,
@@ -116,7 +237,7 @@ impl Console {
         }
         let (id, task) = window::open(window::Settings {
             size: INITIAL,
-            min_size: Some(Size::new(620., 360.)),
+            min_size: Some(Size::new(720., 380.)),
             position: window::Position::Centered,
             ..Default::default()
         });
@@ -210,23 +331,69 @@ impl Console {
         }
         let boot = self.shared.boot.load(Ordering::Acquire);
         if boot != self.boot || !self.shared.ready.load(Ordering::Acquire) {
+            let (rw, rh) = self.shared.resolution.dimensions();
             self.release();
             self.host_key = false;
             self.frame = None;
             self.shown = None;
+            self.frame_size = (rw as u32, rh as u32);
+            self.last_requested = (rw as u32, rh as u32);
+            self.pending_resize = None;
+            self.cursor_handle = None;
+            self.cursor_gen = 0;
+            self.cursor_visible = false;
+            self.cursor_pos = (0, 0);
+            self.cursor_size = (0, 0);
             self.boot = boot;
         }
         self.sync_mode();
         let latest = self.shared.frame.lock().unwrap().clone();
         if let Some(f) = latest
-            && self
-                .shown
-                .as_ref()
-                .is_none_or(|prev| prev.as_ptr() != f.as_ptr())
+            && (self.frame_size != (f.width, f.height)
+                || self
+                    .shown
+                    .as_ref()
+                    .is_none_or(|prev| prev.as_ptr() != f.pixels.as_ptr()))
         {
-            let (w, h) = self.shared.resolution.dimensions();
-            self.frame = Some(image::Handle::from_rgba(w as u32, h as u32, f.clone()));
-            self.shown = Some(f);
+            self.frame_size = (f.width, f.height);
+            self.frame = Some(image::Handle::from_rgba(
+                f.width,
+                f.height,
+                f.pixels.clone(),
+            ));
+            self.shown = Some(f.pixels);
+        }
+        {
+            let cur = self.shared.cursor.lock().unwrap();
+            self.cursor_visible = cur.visible;
+            self.cursor_pos = (cur.x, cur.y);
+            if cur.generation != self.cursor_gen
+                && let Some(pixels) = &cur.pixels
+                && cur.width > 0
+                && cur.height > 0
+            {
+                self.cursor_gen = cur.generation;
+                self.cursor_size = (cur.width, cur.height);
+                self.cursor_handle = Some(image::Handle::from_rgba(
+                    cur.width,
+                    cur.height,
+                    pixels.clone(),
+                ));
+            }
+        }
+        if self.auto_resize
+            && self.shared.display.gpu_ready.load(Ordering::Acquire)
+            && let Some((w, h, since)) = self.pending_resize
+            && since.elapsed() >= RESIZE_DEBOUNCE
+        {
+            self.pending_resize = None;
+            if (w, h) != self.last_requested {
+                self.last_requested = (w, h);
+                self.send(Input::Resize {
+                    width: w,
+                    height: h,
+                });
+            }
         }
         if self
             .edge
@@ -270,7 +437,7 @@ impl Console {
         self.pointer = if self.reveal {
             None
         } else {
-            position(self.shared.resolution, self.size, self.fullscreen, p)
+            position(self.frame_size, self.size, self.fullscreen, p)
         };
         if let Some(xy) = self.pointer {
             self.last = xy;
@@ -347,6 +514,21 @@ impl Console {
                 self.manual = !self.manual;
                 self.sync_mode();
             }
+            Msg::AutoResize => {
+                if self.shared.display_mode == DisplayMode::Gpu {
+                    self.auto_resize = !self.auto_resize;
+                    if self.auto_resize {
+                        self.pending_resize = target_resolution(self.size, self.fullscreen)
+                            .map(|(w, h)| (w, h, Instant::now() - RESIZE_DEBOUNCE));
+                    } else {
+                        self.pending_resize = None;
+                    }
+                    tracing::debug!(
+                        auto_resize = self.auto_resize,
+                        "console auto-resize toggled"
+                    );
+                }
+            }
             Msg::ToggleMute => {
                 if self.shared.audio == AudioMode::On {
                     let muted = !self.shared.muted.fetch_xor(true, Ordering::AcqRel);
@@ -361,6 +543,10 @@ impl Console {
                     self.pointer = None;
                     self.edge = None;
                     self.reveal = false;
+                    if self.auto_resize {
+                        self.pending_resize = target_resolution(self.size, self.fullscreen)
+                            .map(|(w, h)| (w, h, Instant::now()));
+                    }
                     return window::set_mode(
                         id,
                         if self.fullscreen {
@@ -388,14 +574,21 @@ impl Console {
                 self.edge = None;
                 self.host_key = false;
             }
-            Msg::Event(Event::Window(
-                window::Event::Opened { size, .. } | window::Event::Resized(size),
-            ))
-            | Msg::Size(size) => {
+            Msg::Event(Event::Window(window::Event::Opened { size, .. })) => {
+                tracing::debug!(?size, "console opened");
+                self.size = size;
+                self.pointer = None;
+                self.release_buttons();
+            }
+            Msg::Event(Event::Window(window::Event::Resized(size))) | Msg::Size(size) => {
                 tracing::debug!(?size, "console resized");
                 self.size = size;
                 self.pointer = None;
                 self.release_buttons();
+                if self.auto_resize {
+                    self.pending_resize = target_resolution(size, self.fullscreen)
+                        .map(|(w, h)| (w, h, Instant::now()));
+                }
             }
             Msg::Event(Event::Window(window::Event::Rescaled(_))) => {
                 if let Some(id) = self.id {
@@ -443,11 +636,26 @@ impl Console {
     }
     fn view(&self, _: window::Id) -> Element<'_, Msg> {
         let screen: Element<'_, Msg> = match &self.frame {
-            Some(f) => image(f.clone())
-                .width(Fill)
-                .height(Fill)
-                .content_fit(iced::ContentFit::Contain)
-                .into(),
+            Some(f) => {
+                let cursor = if self.cursor_visible {
+                    self.cursor_handle.as_ref().map(|h| CursorOverlay {
+                        handle: h.clone(),
+                        x: self.cursor_pos.0,
+                        y: self.cursor_pos.1,
+                        width: self.cursor_size.0,
+                        height: self.cursor_size.1,
+                    })
+                } else {
+                    None
+                };
+                Screen {
+                    frame: f.clone(),
+                    width: self.frame_size.0,
+                    height: self.frame_size.1,
+                    cursor,
+                }
+                .into()
+            }
             None => container(text("Waiting for the guest display…"))
                 .center(Fill)
                 .into(),
@@ -478,15 +686,27 @@ impl Console {
             "Auto · PS/2"
         };
         let mut controls = row![
-            text(self.shared.resolution.to_string()).size(14),
+            text(format!("{}×{}", self.frame_size.0, self.frame_size.1)).size(14),
             button(text(mode).size(14))
                 .style(button::secondary)
                 .on_press(Msg::MouseMode),
             text(status).size(13),
             space().width(Fill),
         ]
-        .spacing(12)
+        .spacing(8)
         .align_y(iced::Alignment::Center);
+        if self.shared.display_mode == DisplayMode::Gpu {
+            let label = if self.auto_resize {
+                "Auto-resize"
+            } else {
+                "Fixed size"
+            };
+            controls = controls.push(
+                button(text(label).size(14))
+                    .style(button::secondary)
+                    .on_press(Msg::AutoResize),
+            );
+        }
         if self.shared.audio == AudioMode::On {
             let label = if self.shared.muted.load(Ordering::Acquire) {
                 "Unmute"
@@ -532,17 +752,22 @@ impl Console {
 mod tests {
     use super::*;
     fn console() -> (Console, mpsc::Receiver<Input>) {
-        console_with_audio(AudioMode::On)
+        console_with(DisplayMode::Gpu, AudioMode::On)
     }
-    fn console_with_audio(audio: AudioMode) -> (Console, mpsc::Receiver<Input>) {
+    fn console_with(
+        display_mode: DisplayMode,
+        audio: AudioMode,
+    ) -> (Console, mpsc::Receiver<Input>) {
         let (tx, rx) = mpsc::channel();
         let state = Arc::new(Shared {
+            display_mode,
             resolution: Resolution::HdPlus,
             audio,
             muted: Arc::new(AtomicBool::new(false)),
             display: DisplayState::default(),
             boot: 0.into(),
             frame: Mutex::new(None),
+            cursor: Mutex::new(CursorState::default()),
             show: false.into(),
             ready: true.into(),
             done: false.into(),
@@ -574,11 +799,15 @@ mod tests {
             drop(ui.update(actions.into_iter().next().unwrap()));
         }
         let (mut ui, _) = console();
-        ui.size = Size::new(620., 360.);
+        ui.size = Size::new(720., 380.);
         click(&mut ui, "Seamless");
         assert!(ui.manual && !ui.seamless);
         click(&mut ui, "Captured");
         assert!(!ui.manual && ui.seamless);
+        click(&mut ui, "Auto-resize");
+        assert!(!ui.auto_resize);
+        click(&mut ui, "Fixed size");
+        assert!(ui.auto_resize);
         click(&mut ui, "Mute");
         assert!(ui.shared.muted.load(Ordering::Acquire));
         click(&mut ui, "Unmute");
@@ -608,7 +837,7 @@ mod tests {
         drop(ui.open());
         assert!(ui.shared.muted.load(Ordering::Acquire));
 
-        let (mut offline, _) = console_with_audio(AudioMode::Off);
+        let (mut offline, _) = console_with(DisplayMode::Framebuffer, AudioMode::Off);
         drop(offline.shortcut(Code::ControlRight, true, false));
         drop(offline.shortcut(Code::KeyM, true, false));
         assert!(!offline.shared.muted.load(Ordering::Acquire));
@@ -622,40 +851,145 @@ mod tests {
         );
         assert!(simulator.find("Mute").is_err());
         assert!(simulator.find("Unmute").is_err());
+        assert!(simulator.find("Auto-resize").is_err());
+        assert!(simulator.find("Fixed size").is_err());
     }
 
     #[test]
     fn mapping_respects_toolbar_dpi_and_black_bars() {
         for mode in Resolution::ALL {
+            let (w, h) = mode.dimensions();
+            let dims = (w as u32, h as u32);
             for factor in [1., 1.25, 1.5, 2.] {
                 let size = Size::new(1600. / factor, 1000. / factor);
                 assert_eq!(
-                    position(mode, size, true, Point::new(800. / factor, 500. / factor)),
+                    position(dims, size, true, Point::new(800. / factor, 500. / factor)),
                     Some((16384, 16384))
                 );
-                assert_eq!(position(mode, size, true, Point::new(10., 10.)), None);
+                assert_eq!(position(dims, size, true, Point::new(10., 10.)), None);
             }
             assert_eq!(
-                position(mode, INITIAL, false, Point::new(0., TOOLBAR)),
+                position(dims, INITIAL, false, Point::new(0., TOOLBAR)),
                 Some((0, 0))
             );
             assert_eq!(
-                position(mode, INITIAL, false, Point::new(14., TOOLBAR - 1.)),
+                position(dims, INITIAL, false, Point::new(14., TOOLBAR - 1.)),
                 None
             );
             assert_eq!(
-                position(mode, INITIAL, false, Point::new(1024., 200.)),
+                position(dims, INITIAL, false, Point::new(1024., 200.)),
                 None
             );
             assert_eq!(
-                position(mode, Size::new(1600., 720.), true, Point::new(5., 200.)),
+                position(dims, Size::new(1600., 720.), true, Point::new(5., 200.)),
                 None
             );
             assert_eq!(
-                position(mode, Size::new(1600., 720.), true, Point::new(160., 0.)),
+                position(dims, Size::new(1600., 720.), true, Point::new(160., 0.)),
                 Some((0, 0))
             );
         }
+        // Arbitrary dynamic scanout aspect ratio maps accurately.
+        assert_eq!(
+            position(
+                (800, 600),
+                Size::new(1200., 600.),
+                true,
+                Point::new(200., 0.)
+            ),
+            Some((0, 0))
+        );
+        assert_eq!(
+            position(
+                (800, 600),
+                Size::new(1200., 600.),
+                true,
+                Point::new(600., 300.)
+            ),
+            Some((16384, 16384))
+        );
+        assert_eq!(
+            position(
+                (800, 600),
+                Size::new(1200., 600.),
+                true,
+                Point::new(199., 300.)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn debounced_resize_and_screen_cursor_overlay() {
+        assert_eq!(
+            target_resolution(Size::new(1366., 769. + TOOLBAR), false),
+            Some((1360, 768))
+        );
+        assert_eq!(
+            target_resolution(Size::new(300., 200.), true),
+            Some((640, 480))
+        );
+        assert_eq!(
+            target_resolution(Size::new(5000., 3000.), true),
+            Some((3840, 2160))
+        );
+        assert_eq!(target_resolution(Size::new(800., TOOLBAR), false), None);
+
+        let (mut ui, rx) = console();
+        // Window opened does NOT trigger resize.
+        drop(ui.update(Msg::Event(Event::Window(window::Event::Opened {
+            position: None,
+            size: Size::new(1024., 576. + TOOLBAR),
+        }))));
+        assert!(ui.pending_resize.is_none());
+        // Resized debounces and waits for gpu_ready.
+        drop(ui.update(Msg::Event(Event::Window(window::Event::Resized(
+            Size::new(1440., 900. + TOOLBAR),
+        )))));
+        assert!(ui.pending_resize.is_some());
+        drop(ui.tick());
+        assert!(rx.try_recv().is_err());
+        ui.pending_resize = Some((1440, 900, Instant::now() - RESIZE_DEBOUNCE));
+        drop(ui.tick());
+        assert!(rx.try_recv().is_err()); // still waiting for gpu_ready
+        ui.shared.display.gpu_ready.store(true, Ordering::Release);
+        drop(ui.tick());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Input::Resize {
+                width: 1440,
+                height: 900
+            })
+        ));
+
+        // Render Screen widget with cursor overlay using tiny-skia.
+        *ui.shared.frame.lock().unwrap() = Some(Frame {
+            width: 64,
+            height: 36,
+            pixels: Bytes::from(vec![255u8; 64 * 36 * 4]),
+        });
+        {
+            let mut cur = ui.shared.cursor.lock().unwrap();
+            cur.visible = true;
+            cur.x = -2;
+            cur.y = 4;
+            cur.generation = 1;
+            cur.width = 8;
+            cur.height = 8;
+            cur.pixels = Some(Bytes::from(vec![255u8; 8 * 8 * 4]));
+        }
+        drop(ui.tick());
+        assert_eq!(ui.frame_size, (64, 36));
+        assert!(ui.cursor_visible && ui.cursor_handle.is_some());
+        let mut simulator = iced_test::Simulator::with_size(
+            iced::Settings {
+                default_font: iced::Font::with_name("Segoe UI"),
+                ..Default::default()
+            },
+            ui.size,
+            ui.view(ui.id.unwrap()),
+        );
+        let _ = simulator.snapshot(&Theme::Dark).unwrap();
     }
     #[test]
     fn seamless_click_keyboard_and_release() {

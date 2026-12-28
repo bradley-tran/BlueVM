@@ -5,6 +5,7 @@ mod boot;
 mod cpu;
 mod devices;
 mod fs;
+mod gpu;
 mod machine;
 mod net;
 mod pci;
@@ -16,7 +17,7 @@ mod tablet;
 mod topology;
 use anyhow::{Context, Result, ensure};
 pub use audio::AudioSession;
-use bluevm_core::{LOG, Lease};
+use bluevm_core::{DisplayMode, LOG, Lease};
 use devices::Board;
 use machine::Machine;
 pub use machine::{doctor, smoke_test};
@@ -35,14 +36,32 @@ use std::{
 pub struct DisplayState {
     pub visible: AtomicBool,
     pub tablet_ready: AtomicBool,
+    pub gpu_ready: AtomicBool,
 }
 impl Default for DisplayState {
     fn default() -> Self {
         Self {
             visible: true.into(),
             tablet_ready: false.into(),
+            gpu_ready: false.into(),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct CursorShape {
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CursorUpdate {
+    pub visible: bool,
+    pub x: i32,
+    pub y: i32,
+    pub shape: Option<CursorShape>,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -55,6 +74,10 @@ pub enum Input {
         y: u16,
         buttons: u8,
         wheel: i16,
+    },
+    Resize {
+        width: u32,
+        height: u32,
     },
     Shutdown,
     Force,
@@ -73,7 +96,8 @@ pub fn run(
     shares: &ShareSession,
     rx: &Receiver<Input>,
     display: &DisplayState,
-    mut present: impl FnMut(&mut Vec<u8>),
+    mut present: impl FnMut(u32, u32, &mut Vec<u8>),
+    mut present_cursor: impl FnMut(CursorUpdate),
     ready: impl FnOnce(),
 ) -> Result<Exit> {
     let disk = Arc::new(lease.disk()?);
@@ -101,23 +125,34 @@ pub fn run(
         }
         boot_thread.unpark();
     });
+    let gpu = (lease.vm.display == DisplayMode::Gpu).then(|| gpu::Gpu::new(lease.vm.resolution));
     let pci = pci::Pci::new(
         disk,
         iso,
         network.adapter()?,
         audio.device()?,
         shares.device(wake)?,
+        gpu,
     )?;
     let serial = File::options()
         .create(true)
         .append(true)
         .open(lease.dir.join(LOG))?;
     let mut board = Board::new(pci, serial);
-    boot::load(&machine, &boot, shares.is_active())?;
+    boot::load(&machine, &boot, lease.vm.display, shares.is_active())?;
     drop(boot);
-    tracing::info!(id=%lease.vm.id,installed=lease.vm.installed,cpus=machine.cpus,shares=shares.is_active(),"starting VM");
-    let result = cpu::run(&machine, &mut board, rx, display, &mut present, ready);
+    tracing::info!(id=%lease.vm.id,installed=lease.vm.installed,cpus=machine.cpus,display=?lease.vm.display,shares=shares.is_active(),"starting VM");
+    let result = cpu::run(
+        &machine,
+        &mut board,
+        rx,
+        display,
+        &mut present,
+        &mut present_cursor,
+        ready,
+    );
     display.tablet_ready.store(false, Ordering::Release);
+    display.gpu_ready.store(false, Ordering::Release);
     board.pci.close().context("close system disk")?;
     result
 }

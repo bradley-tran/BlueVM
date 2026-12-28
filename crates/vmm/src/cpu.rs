@@ -1,6 +1,6 @@
 //! The caller runs CPU 0 and owns all devices. Secondary processors run
 //! independently, synchronizing with CPU 0 only on port I/O and teardown.
-use crate::{DisplayState, Exit, Input, devices::Board, machine::Machine, topology};
+use crate::{CursorUpdate, DisplayState, Exit, Input, devices::Board, machine::Machine, topology};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     sync::{
@@ -34,12 +34,14 @@ impl Drop for Signal<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     m: &Machine,
     board: &mut Board,
     input: &Receiver<Input>,
     display: &DisplayState,
-    present: &mut impl FnMut(&mut Vec<u8>),
+    present: &mut impl FnMut(u32, u32, &mut Vec<u8>),
+    present_cursor: &mut impl FnMut(CursorUpdate),
     ready: impl FnOnce(),
 ) -> Result<Exit> {
     let partition = m.partition.as_ref();
@@ -83,7 +85,16 @@ pub fn run(
             }
             drop(tx);
             ready();
-            let result = primary(m, board, input, display, present, stop, &requests);
+            let result = primary(
+                m,
+                board,
+                input,
+                display,
+                present,
+                present_cursor,
+                stop,
+                &requests,
+            );
             drop(stopping);
             // Also unblock workers waiting for a reply to queued requests.
             drop(requests);
@@ -122,12 +133,14 @@ fn secondary(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn primary(
     m: &Machine,
     b: &mut Board,
     rx: &Receiver<Input>,
     display: &DisplayState,
-    present: &mut impl FnMut(&mut Vec<u8>),
+    present: &mut impl FnMut(u32, u32, &mut Vec<u8>),
+    present_cursor: &mut impl FnMut(CursorUpdate),
     stop: &AtomicBool,
     requests: &Receiver<Request>,
 ) -> Result<Exit> {
@@ -157,17 +170,51 @@ fn primary(
                 .tablet_ready
                 .store(b.pci.tablet.ready(), Ordering::Release);
         }
+        let gpu_active = b.pci.gpu.as_ref().is_some_and(|g| g.activated());
+        if display.gpu_ready.load(Ordering::Relaxed) != gpu_active {
+            display.gpu_ready.store(gpu_active, Ordering::Release);
+        }
         let active = display.visible.load(Ordering::Relaxed);
-        let interval = if active {
-            Duration::from_nanos(1_000_000_000 / 30)
+        if let Some(gpu) = b.pci.gpu.as_mut()
+            && gpu.activated()
+        {
+            let interval = if active {
+                Duration::from_nanos(1_000_000_000 / 60)
+            } else {
+                Duration::from_secs(1)
+            };
+            if gpu.is_dirty()
+                && (gpu.size_changed() || (active && !visible) || last.elapsed() >= interval)
+                && let Some((w, h)) = gpu.take_frame(&mut frame)
+            {
+                last = Instant::now();
+                tracing::trace!(
+                    visible = active,
+                    width = w,
+                    height = h,
+                    "presenting virtio-gpu frame"
+                );
+                present(w, h, &mut frame);
+            }
+            if let Some(cursor) = gpu.take_cursor() {
+                present_cursor(cursor);
+            }
         } else {
-            Duration::from_secs(1)
-        };
-        if (active && !visible) || last.elapsed() >= interval {
-            last = Instant::now();
-            tracing::trace!(visible = active, "sampling framebuffer");
-            m.ram.frame(&mut frame);
-            present(&mut frame);
+            let interval = if active {
+                Duration::from_nanos(1_000_000_000 / 30)
+            } else {
+                Duration::from_secs(1)
+            };
+            if (active && !visible) || last.elapsed() >= interval {
+                last = Instant::now();
+                tracing::trace!(visible = active, "sampling framebuffer");
+                m.ram.frame(&mut frame);
+                present(
+                    m.ram.display.width as u32,
+                    m.ram.display.height as u32,
+                    &mut frame,
+                );
+            }
         }
         visible = active;
         if let Some(irq) = b.next(&m.ram)? {

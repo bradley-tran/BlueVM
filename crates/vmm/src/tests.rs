@@ -45,6 +45,7 @@ fn whp_secondary_exit() -> Result<()> {
                 None,
                 None,
                 None,
+                None,
             )?;
             let mut board = Board::new(pci, serial.try_clone()?);
             let (_tx, rx) = std::sync::mpsc::channel();
@@ -53,6 +54,7 @@ fn whp_secondary_exit() -> Result<()> {
                 &mut board,
                 &rx,
                 &DisplayState::default(),
+                &mut |_, _, _| {},
                 &mut |_| {},
                 || {},
             );
@@ -78,6 +80,7 @@ fn live_boot() -> Result<()> {
         "tests::live_boot",
         InstallerId::Debian,
         bluevm_core::Network::offline(),
+        bluevm_core::DisplayMode::Framebuffer,
         bluevm_core::AudioMode::Off,
     )
 }
@@ -89,6 +92,7 @@ fn live_boot_nat() -> Result<()> {
         "tests::live_boot_nat",
         InstallerId::Debian,
         bluevm_core::Network::default(),
+        bluevm_core::DisplayMode::Gpu,
         bluevm_core::AudioMode::On,
     )
 }
@@ -100,6 +104,7 @@ fn ubuntu_live_boot() -> Result<()> {
         "tests::ubuntu_live_boot",
         InstallerId::Ubuntu,
         bluevm_core::Network::offline(),
+        bluevm_core::DisplayMode::Framebuffer,
         bluevm_core::AudioMode::Off,
     )
 }
@@ -111,6 +116,7 @@ fn ubuntu_live_boot_nat() -> Result<()> {
         "tests::ubuntu_live_boot_nat",
         InstallerId::Ubuntu,
         bluevm_core::Network::default(),
+        bluevm_core::DisplayMode::Gpu,
         bluevm_core::AudioMode::On,
     )
 }
@@ -119,6 +125,7 @@ fn boot_matrix(
     test: &str,
     installer: InstallerId,
     config: bluevm_core::Network,
+    display: bluevm_core::DisplayMode,
     audio: bluevm_core::AudioMode,
 ) -> Result<()> {
     supervised(
@@ -133,6 +140,7 @@ fn boot_matrix(
             check_boot(
                 installer,
                 config,
+                display,
                 audio,
                 bluevm_core::Library::at(dir.to_owned())?,
                 cpus,
@@ -187,16 +195,18 @@ fn supervised(
 fn check_boot(
     installer: InstallerId,
     config: bluevm_core::Network,
+    display_mode: bluevm_core::DisplayMode,
     audio_mode: bluevm_core::AudioMode,
     lib: bluevm_core::Library,
     cpus: u32,
 ) -> Result<()> {
     let expect_nic = config.mode == bluevm_core::NetworkMode::Nat;
+    let expect_gpu = display_mode == bluevm_core::DisplayMode::Gpu;
     let expect_audio = audio_mode == bluevm_core::AudioMode::On;
     let expect_shares = expect_nic;
     let share_dir = if expect_shares {
         let dir = tempfile::tempdir()?;
-        std::fs::write(dir.path().join("marker.txt"), b"bluevm-v08")?;
+        std::fs::write(dir.path().join("marker.txt"), b"bluevm-v09")?;
         Some(dir)
     } else {
         None
@@ -224,6 +234,7 @@ fn check_boot(
         bluevm_core::Resources {
             cpus,
             memory_mib: None,
+            display: display_mode,
             resolution,
             audio: audio_mode,
         },
@@ -248,8 +259,11 @@ fn check_boot(
         &shares,
         &rx,
         &DisplayState::default(),
-        |data| {
-            assert_eq!(data.len(), width * height * 4);
+        |w, h, data| {
+            if !expect_gpu {
+                assert_eq!((w as usize, h as usize), (width, height));
+            }
+            assert_eq!(data.len(), w as usize * h as usize * 4);
             if check.elapsed() < Duration::from_millis(500) {
                 return;
             }
@@ -260,6 +274,7 @@ fn check_boot(
                 tx.send(Input::Force).unwrap();
             }
         },
+        |_| {},
         || {},
     )?;
     assert_eq!(result, Exit::Off);
@@ -281,11 +296,22 @@ fn check_boot(
                 || (topo("Max. logical packages:", 1)
                     && topo("Max. threads per core:", 1)
                     && topo("Num. cores per package:", cpus)))
-            && match installer {
-                InstallerId::Debian =>
-                    output.contains(&format!("vesafb: mode is {width}x{height}x32")),
-                InstallerId::Ubuntu =>
-                    output.contains("simpledrm") && output.contains("boot=casper"),
+            && if expect_gpu {
+                output.contains("[1af4:1050]")
+                    && output.contains("virtio_gpu")
+                    && (installer != InstallerId::Ubuntu
+                        || (output.contains("fb0: virtio_gpudrmfb")
+                            && !output.contains("simpledrm")))
+            } else {
+                !output.contains("[1af4:1050]")
+                    && match installer {
+                        InstallerId::Debian => {
+                            output.contains(&format!("vesafb: mode is {width}x{height}x32"))
+                        }
+                        InstallerId::Ubuntu => {
+                            output.contains("simpledrm") && output.contains("boot=casper")
+                        }
+                    }
             }
             && output.contains("[1af4:1052]")
             && output.contains("[1af4:1059]") == expect_audio
