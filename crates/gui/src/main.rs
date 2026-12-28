@@ -4,9 +4,9 @@ mod tests;
 mod view;
 use anyhow::{Context, Result};
 use bluevm_core::{
-    AudioMode, ClipboardMode, DEFAULT_CPUS, DisplayMode, Forward, GUEST_SHARE_ROOT, INSTALLERS,
-    InstallerId, Library, MAX_SHARES, Network, NetworkMode, Resolution, Resources, ShareAccess,
-    SharedFolder, Uuid, Vm,
+    AudioMode, Candidate, ClipboardMode, DEFAULT_CPUS, DisplayMode, Forward, GUEST_SHARE_ROOT,
+    INSTALLERS, InstallerId, Library, MAX_SHARES, Network, NetworkMode, Resolution, Resources,
+    ShareAccess, SharedFolder, Uuid, Vm,
     control::{self, Action, State},
     suggest_share_name, validate_shares,
 };
@@ -114,7 +114,9 @@ impl Default for ShareDraft {
 struct Form {
     name: String,
     iso: String,
-    candidate: Option<InstallerId>,
+    /// The image behind `iso`, or why it cannot be used.
+    image: Option<Result<Candidate, String>>,
+    allow_unverified: bool,
     ram_edited: bool,
     cpus: u32,
     ram: String,
@@ -128,6 +130,20 @@ struct Form {
     shares: Vec<ShareDraft>,
 }
 impl Form {
+    fn installer(&self) -> Option<InstallerId> {
+        match self.image {
+            Some(Ok(Candidate::Catalog(id))) => Some(id),
+            Some(Ok(Candidate::Custom(_))) => Some(InstallerId::Other),
+            _ => None,
+        }
+    }
+    fn guest_name(&self) -> &str {
+        match &self.image {
+            Some(Ok(Candidate::Catalog(id))) => id.image().map_or("Linux", |i| i.name),
+            Some(Ok(Candidate::Custom(label))) => label,
+            _ => "Linux",
+        }
+    }
     fn resources(&self) -> Result<Resources> {
         let memory_mib = self.ram.parse().context("Enter memory in MiB")?;
         anyhow::ensure!(
@@ -182,13 +198,11 @@ impl Default for Form {
         Self {
             name: String::new(),
             iso: String::new(),
-            candidate: None,
+            image: None,
+            allow_unverified: false,
             ram_edited: false,
             cpus: DEFAULT_CPUS,
-            ram: InstallerId::default()
-                .image()
-                .default_memory_mib
-                .to_string(),
+            ram: InstallerId::default().default_memory_mib().to_string(),
             display: DisplayMode::default(),
             resolution: Resolution::default(),
             audio: AudioMode::default(),
@@ -242,8 +256,9 @@ enum Msg {
     SnapshotName(String),
     KeepCurrent(bool),
     Iso(String),
-    Detected(String, Option<InstallerId>),
-    Download(InstallerId),
+    Detected(String, Option<Result<Candidate, String>>),
+    AllowUnverified(bool),
+    Download(&'static str),
     Cpus(u32),
     Display(DisplayMode),
     Resolution(Resolution),
@@ -315,12 +330,7 @@ impl App {
         let needle = self.search.trim().to_lowercase();
         self.items.iter().filter(move |i| {
             i.vm.name.to_lowercase().contains(&needle)
-                || i.vm
-                    .installer_id
-                    .image()
-                    .name
-                    .to_lowercase()
-                    .contains(&needle)
+                || i.vm.guest_name().to_lowercase().contains(&needle)
         })
     }
     fn name_error(&self) -> Option<String> {
@@ -573,7 +583,11 @@ impl App {
                             i.vm.name.clone()
                         },
                         iso: i.vm.iso.display().to_string(),
-                        candidate: Some(i.vm.installer_id),
+                        image: Some(Ok(match &i.vm.custom_iso {
+                            Some(custom) => Candidate::Custom(custom.label.clone()),
+                            None => Candidate::Catalog(i.vm.installer_id),
+                        })),
+                        allow_unverified: i.vm.custom_iso.is_some(),
                         ram_edited: true,
                         cpus: i.vm.cpus,
                         ram: i.vm.memory_mib.to_string(),
@@ -610,64 +624,60 @@ impl App {
             Msg::Name(v) => self.form.name = v,
             Msg::SnapshotName(v) => self.snapshot_name = v,
             Msg::KeepCurrent(v) => self.keep_current = v,
-            Msg::Download(id) => {
+            Msg::Download(url) => {
                 use windows_sys::Win32::UI::{
                     Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL,
                 };
-                let url: Vec<u16> = id.image().download_url.encode_utf16().chain([0]).collect();
+                let wide: Vec<u16> = url.encode_utf16().chain([0]).collect();
                 // SAFETY: only a static, NUL-terminated catalog HTTPS URL is passed.
                 let result = unsafe {
                     ShellExecuteW(
                         std::ptr::null_mut(),
                         std::ptr::null(),
-                        url.as_ptr(),
+                        wide.as_ptr(),
                         std::ptr::null(),
                         std::ptr::null(),
                         SW_SHOWNORMAL,
                     )
                 };
                 if result as isize <= 32 {
-                    self.error = Some(format!(
-                        "Could not open your browser. Download from {}",
-                        id.image().download_url
-                    ));
+                    self.error = Some(format!("Could not open your browser. Download from {url}"));
                 }
             }
             Msg::Iso(path) => {
                 self.form.iso = path.clone();
                 if self.page == Page::Create {
-                    self.form.candidate = None;
+                    self.form.image = None;
+                    self.form.allow_unverified = false;
                     if !self.form.ram_edited {
-                        self.form.ram = InstallerId::default()
-                            .image()
-                            .default_memory_mib
-                            .to_string();
+                        self.form.ram = InstallerId::default().default_memory_mib().to_string();
                     }
                     if !path.is_empty() {
                         return Task::perform(
                             async move {
-                                let p = path.clone();
-                                let id = blocking(move || {
-                                    Ok(InstallerId::candidate(std::fs::metadata(p)?.len()))
+                                let p = std::path::PathBuf::from(&path);
+                                let image = blocking(move || {
+                                    // A path can still be incomplete while typing.
+                                    p.is_file().then(|| bluevm_core::detect_iso(&p)).transpose()
                                 })
                                 .await
-                                .ok()
-                                .flatten();
-                                (path, id)
+                                .transpose();
+                                (path, image)
                             },
-                            |(path, id)| Msg::Detected(path, id),
+                            |(path, image)| Msg::Detected(path, image),
                         );
                     }
                 }
             }
-            Msg::Detected(path, id) if self.page == Page::Create && self.form.iso == path => {
-                self.form.candidate = id;
+            Msg::Detected(path, image) if self.page == Page::Create && self.form.iso == path => {
+                self.form.image = image;
                 if !self.form.ram_edited
-                    && let Some(id) = id
+                    && let Some(id) = self.form.installer()
                 {
-                    self.form.ram = id.image().default_memory_mib.to_string();
+                    self.form.ram = id.default_memory_mib().to_string();
                 }
             }
+            Msg::AllowUnverified(v) => self.form.allow_unverified = v,
             Msg::Cpus(v) => self.form.cpus = v,
             Msg::Display(d) => self.form.display = d,
             Msg::Resolution(r) => self.form.resolution = r,
@@ -793,6 +803,7 @@ impl App {
                                     let vm = lib.create(
                                         form.name,
                                         form.iso.into(),
+                                        form.allow_unverified,
                                         Resources {
                                             memory_mib: form
                                                 .ram_edited
@@ -811,7 +822,7 @@ impl App {
                                         vm.id,
                                         format!(
                                             "VM created. Start it to install {}.",
-                                            vm.installer_id.image().name
+                                            vm.guest_name()
                                         ),
                                     ));
                                 }

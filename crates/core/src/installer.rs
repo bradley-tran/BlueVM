@@ -1,6 +1,7 @@
-//! Offline installer catalog. A size match is only a hint until the entire
-//! locked file has been hashed.
-use anyhow::{Context, Result, ensure};
+//! Offline installer catalog and unverified images. A size match is only a hint
+//! until the entire locked file has been hashed.
+use crate::{bootcfg, iso::Iso};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -17,12 +18,39 @@ pub enum InstallerId {
     Debian,
     #[serde(rename = "ubuntu-26.04.1-desktop-amd64")]
     Ubuntu,
+    #[serde(rename = "Fedora-Workstation-Live-45-1.4.x86_64")]
+    Fedora,
+    /// Any other Linux image, described by the VM's `CustomIso`.
+    #[serde(rename = "other")]
+    Other,
 }
+
+/// An image that no publisher checksum in the catalog vouches for. The hash is
+/// taken when the VM is created, so the file cannot change unnoticed later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomIso {
+    pub label: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+/// What a file looks like before it has been hashed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Candidate {
+    Catalog(InstallerId),
+    /// A bootable Linux image outside the catalog, with its volume label.
+    Custom(String),
+}
+
+pub const UNVERIFIED_WARNING: &str = "BlueVM cannot verify this image and has not tested it. Compare its SHA-256 with the publisher's before you install.";
+const DEFAULT_MEMORY_MIB: u32 = 4096;
 
 #[derive(Debug, Serialize)]
 pub struct Installer {
     pub installer_id: InstallerId,
     pub name: &'static str,
+    #[serde(skip)]
+    pub short_name: &'static str,
     pub filename: &'static str,
     pub size_bytes: u64,
     pub sha256: &'static str,
@@ -30,30 +58,48 @@ pub struct Installer {
     pub default_memory_mib: u32,
 }
 
-pub const INSTALLERS: [Installer; 2] = [
+pub const INSTALLERS: [Installer; 3] = [
     Installer {
         installer_id: InstallerId::Debian,
         name: "Debian 13.8.0 Xfce",
+        short_name: "Debian 13.8.0 Xfce",
         filename: "debian-live-13.8.0-amd64-xfce.iso",
         size_bytes: 3_847_454_720,
         sha256: "99e40aa5a1602454f28042a1199852e90c283182f29ba3736cb4f3f0fe174dae",
         download_url: "https://cdimage.debian.org/debian-cd/13.8.0-live/amd64/iso-hybrid/debian-live-13.8.0-amd64-xfce.iso",
-        default_memory_mib: 4096,
+        default_memory_mib: DEFAULT_MEMORY_MIB,
     },
     Installer {
         installer_id: InstallerId::Ubuntu,
         name: "Ubuntu Desktop 26.04.1 LTS",
+        short_name: "Ubuntu 26.04.1 LTS",
         filename: "ubuntu-26.04.1-desktop-amd64.iso",
         size_bytes: 6_482_409_472,
         sha256: "601e30fbf5d97759367c632e2c33630665039b7e2158fd068403da3ccf1bda1f",
         download_url: "https://releases.ubuntu.com/26.04.1/ubuntu-26.04.1-desktop-amd64.iso",
         default_memory_mib: 6144,
     },
+    Installer {
+        installer_id: InstallerId::Fedora,
+        name: "Fedora Workstation 45",
+        short_name: "Fedora Workstation 45",
+        filename: "Fedora-Workstation-Live-45-1.4.x86_64.iso",
+        size_bytes: 2_925_092_864,
+        sha256: "68338c6bfe4f0d64151f2e47efe9f44a8855ad05b460e56b844fb3fa2c9a3beb",
+        download_url: "https://download.fedoraproject.org/pub/fedora/linux/releases/45/Workstation/x86_64/iso/Fedora-Workstation-Live-45-1.4.x86_64.iso",
+        default_memory_mib: DEFAULT_MEMORY_MIB,
+    },
 ];
 
 impl InstallerId {
-    pub fn image(self) -> &'static Installer {
-        INSTALLERS.iter().find(|i| i.installer_id == self).unwrap()
+    /// Catalog details, unless the VM uses another image.
+    pub fn image(self) -> Option<&'static Installer> {
+        INSTALLERS.iter().find(|i| i.installer_id == self)
+    }
+
+    pub fn default_memory_mib(self) -> u32 {
+        self.image()
+            .map_or(DEFAULT_MEMORY_MIB, |i| i.default_memory_mib)
     }
 
     pub fn warning(self, cpus: u32, memory_mib: u32, disk_gib: u32) -> Option<&'static str> {
@@ -67,20 +113,20 @@ impl InstallerId {
             .find(|i| i.size_bytes == size_bytes)
             .map(|i| i.installer_id)
     }
-
-    pub fn open(self, path: &Path) -> Result<File> {
-        let (actual, file) = verified_iso(path)?;
-        ensure!(
-            actual == self,
-            "This VM requires {}. The selected image is {}.",
-            self.image().filename,
-            actual.image().filename
-        );
-        Ok(file)
-    }
 }
 
-fn verify(mut file: File, image: &Installer) -> Result<File> {
+fn lock(path: &Path) -> Result<File> {
+    // Other programs may read the image, but not change it while in use.
+    OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(path)
+        .with_context(|| format!("open installer {}", path.display()))
+}
+
+/// Hash the whole file and return to its start.
+fn digest(file: &mut File) -> Result<String> {
+    file.rewind()?;
     let mut hash = Sha256::new();
     let mut buf = vec![0; 1024 * 1024];
     loop {
@@ -90,24 +136,101 @@ fn verify(mut file: File, image: &Installer) -> Result<File> {
         }
         hash.update(&buf[..n]);
     }
+    file.rewind()?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn verify(mut file: File, image: &Installer) -> Result<File> {
     ensure!(
-        format!("{:x}", hash.finalize()) == image.sha256,
+        digest(&mut file)? == image.sha256,
         "Installer SHA-256 mismatch. Use the official {}",
         image.filename
     );
-    file.rewind()?;
     Ok(file)
 }
 
-pub fn verified_iso(path: &Path) -> Result<(InstallerId, File)> {
-    let file = OpenOptions::new()
-        .read(true)
-        .share_mode(1)
-        .open(path)
-        .with_context(|| format!("open installer {}", path.display()))?;
-    let id = InstallerId::candidate(file.metadata()?.len())
-        .context("Unsupported ISO size. Choose a supported installer or run bluevm images.")?;
-    Ok((id, verify(file, id.image())?))
+fn candidate(path: &Path, file: &File) -> Result<Candidate> {
+    if let Some(id) = InstallerId::candidate(file.metadata()?.len()) {
+        return Ok(Candidate::Catalog(id));
+    }
+    // A partial download of a known image must not pass as another image.
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if let Some(image) = INSTALLERS
+        .iter()
+        .find(|i| i.filename.eq_ignore_ascii_case(&name))
+    {
+        bail!(
+            "{} is incomplete or modified. Download it again from the publisher.",
+            image.filename
+        );
+    }
+    let iso = Iso::open(file).context("This file is not a Linux installation ISO")?;
+    iso.check_complete()?;
+    bootcfg::media(&iso)?.context(
+        "BlueVM found no Linux kernel and initrd in this ISO's boot menu, so it cannot start it.",
+    )?;
+    let label = match iso.label() {
+        "" => path.file_stem().unwrap_or_default().to_string_lossy(),
+        label => label.into(),
+    };
+    Ok(Candidate::Custom(label.into_owned()))
+}
+
+/// Look at an image without hashing it.
+pub fn detect_iso(path: &Path) -> Result<Candidate> {
+    candidate(path, &lock(path)?)
+}
+
+/// Identify and hash an image for a new VM. A file that looks like a catalog
+/// image must match its checksum, even if unverified images are allowed.
+pub fn identify_iso(
+    path: &Path,
+    allow_unverified: bool,
+) -> Result<(InstallerId, Option<CustomIso>)> {
+    let mut file = lock(path)?;
+    match candidate(path, &file)? {
+        Candidate::Catalog(id) => {
+            verify(file, id.image().unwrap())?;
+            Ok((id, None))
+        }
+        Candidate::Custom(label) => {
+            ensure!(
+                allow_unverified,
+                "{label} is not a verified BlueVM image. Choose an image from bluevm images, or pass --allow-unverified to use it anyway."
+            );
+            let custom = CustomIso {
+                label,
+                size_bytes: file.metadata()?.len(),
+                sha256: digest(&mut file)?,
+            };
+            Ok((InstallerId::Other, Some(custom)))
+        }
+    }
+}
+
+/// Open the image a VM was created with. A moved or renamed copy also works.
+pub fn open_iso(path: &Path, id: InstallerId, custom: Option<&CustomIso>) -> Result<File> {
+    let mut file = lock(path)?;
+    let size = file.metadata()?.len();
+    match (id.image(), custom) {
+        (Some(image), _) => {
+            ensure!(
+                size == image.size_bytes,
+                "This VM requires {}. The selected file is a different image.",
+                image.filename
+            );
+            verify(file, image)
+        }
+        (None, Some(custom)) => {
+            ensure!(
+                size == custom.size_bytes && digest(&mut file)? == custom.sha256,
+                "This is not the {} image the VM was created with. Restore the original ISO or create a new VM.",
+                custom.label
+            );
+            Ok(file)
+        }
+        (None, None) => bail!("missing installation image details"),
+    }
 }
 
 #[cfg(test)]
@@ -119,6 +242,7 @@ mod tests {
         for i in &INSTALLERS {
             assert_eq!(InstallerId::candidate(i.size_bytes), Some(i.installer_id));
             assert!(i.download_url.ends_with(i.filename));
+            assert!(detect_iso(Path::new(i.filename)).is_err());
             assert_eq!(i.sha256.len(), 64);
             assert!(i.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
             assert_eq!(
@@ -127,8 +251,12 @@ mod tests {
             );
         }
         assert_eq!(InstallerId::candidate(0), None);
-        assert_eq!(InstallerId::Debian.image().default_memory_mib, 4096);
-        assert_eq!(InstallerId::Ubuntu.image().default_memory_mib, 6144);
+        assert_eq!(InstallerId::Debian.default_memory_mib(), 4096);
+        assert_eq!(InstallerId::Ubuntu.default_memory_mib(), 6144);
+        assert_eq!(InstallerId::Fedora.default_memory_mib(), 4096);
+        assert_eq!(InstallerId::Other.default_memory_mib(), 4096);
+        assert!(InstallerId::Other.image().is_none());
+        assert_eq!(serde_json::to_value(InstallerId::Other).unwrap(), "other");
         assert!(InstallerId::Ubuntu.warning(2, 6144, 25).is_none());
         for (c, m, d) in [(1, 6144, 25), (2, 6143, 25), (2, 6144, 24)] {
             assert!(InstallerId::Ubuntu.warning(c, m, d).is_some());
@@ -141,7 +269,10 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join(INSTALLERS[1].filename);
         std::fs::write(&path, b"abc")?;
-        assert!(verified_iso(&path).is_err());
+        for allow in [false, true] {
+            let error = identify_iso(&path, allow).unwrap_err().to_string();
+            assert!(error.contains("incomplete"), "{error}");
+        }
         let mut image = INSTALLERS.into_iter().next().unwrap();
         image.sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         let mut f = verify(File::open(&path)?, &image)?;
@@ -149,6 +280,57 @@ mod tests {
         drop(f);
         std::fs::write(&path, b"abd")?;
         assert!(verify(File::open(path)?, &image).is_err());
+        Ok(())
+    }
+
+    const MENU: &[u8] =
+        b"menuentry 'Live' {\n linux /live/vmlinuz root=live:X quiet\n initrd /live/initrd\n}";
+
+    fn save(path: &Path, files: &[(&str, &[u8])]) -> Result<()> {
+        let mut image = crate::iso::tests::image("Example 1.0", files)?;
+        image.rewind()?;
+        std::io::copy(&mut image, &mut File::create(path)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn unverified_images_need_consent_and_stay_pinned() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("example.iso");
+        let files = [
+            ("/boot/grub/grub.cfg", MENU),
+            ("/live/vmlinuz", b"kernel"),
+            ("/live/initrd", b"initrd"),
+        ];
+        save(&path, &files)?;
+        assert_eq!(detect_iso(&path)?, Candidate::Custom("Example 1.0".into()));
+        let error = identify_iso(&path, false).unwrap_err().to_string();
+        assert!(error.contains("--allow-unverified"), "{error}");
+        let (id, custom) = identify_iso(&path, true)?;
+        let custom = custom.unwrap();
+        assert_eq!((id, custom.sha256.len()), (InstallerId::Other, 64));
+        assert_eq!(custom.size_bytes, std::fs::metadata(&path)?.len());
+
+        let moved = dir.path().join("moved.iso");
+        std::fs::copy(&path, &moved)?;
+        open_iso(&moved, id, Some(&custom))?;
+        assert!(open_iso(&moved, InstallerId::Fedora, None).is_err());
+        assert!(open_iso(&moved, id, None).is_err());
+        // The same size with one changed byte is a different image.
+        let mut bytes = std::fs::read(&moved)?;
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&moved, &bytes)?;
+        assert!(open_iso(&moved, id, Some(&custom)).is_err());
+
+        // Partial, unbootable and unrelated files are refused with consent too.
+        bytes.truncate(bytes.len() - 2048);
+        std::fs::write(&moved, &bytes)?;
+        assert!(identify_iso(&moved, true).is_err());
+        save(&moved, &files[..2])?;
+        let error = identify_iso(&moved, true).unwrap_err().to_string();
+        assert!(error.contains("boot menu"), "{error}");
+        std::fs::write(&moved, b"text")?;
+        assert!(identify_iso(&moved, true).is_err());
         Ok(())
     }
 }

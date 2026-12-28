@@ -31,6 +31,7 @@ fn library(running: bool) -> App {
         clipboard: ClipboardMode::Off,
         disk_gib: 32,
         installer_id: Default::default(),
+        custom_iso: None,
         iso: bluevm_core::INSTALLERS[0].filename.into(),
         installed: false,
         storage: None,
@@ -329,7 +330,7 @@ fn restore_defaults_to_preserving_current_disk() {
 #[test]
 #[ignore = "writes local design review snapshots under target"]
 fn render_views() {
-    for name in [
+    let names = [
         "empty",
         "ubuntu",
         "library",
@@ -341,86 +342,137 @@ fn render_views() {
         "installed",
         "clone",
         "progress",
-    ] {
-        let mut app = library(name == "running");
-        app.items[0].vm.network = Network {
-            mode: NetworkMode::Nat,
-            forwards: vec!["2222:22".parse().unwrap()],
-        };
-        app.items[0].vm.shares = vec![SharedFolder {
-            name: "docs".into(),
-            path: std::env::temp_dir(),
-            read_only: true,
-        }];
-        app.items[0].vm.resolution = Resolution::FullHd;
-        if name == "empty" {
-            app.items.clear();
-            app.selection = None;
+        "fedora",
+        "custom",
+        "unverified",
+        "refused",
+    ];
+    // Drawing in software is slow, and the views do not depend on each other.
+    // Drawing on the GPU from several threads can abort the process.
+    let software = std::env::var("ICED_TEST_BACKEND").is_ok_and(|name| name == "tiny-skia");
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..if software { 6 } else { 1 } {
+            scope.spawn(|| {
+                while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    render_view(name);
+                }
+            });
+        }
+    });
+}
+
+fn render_view(name: &str) {
+    let mut app = library(name == "running");
+    app.items[0].vm.network = Network {
+        mode: NetworkMode::Nat,
+        forwards: vec!["2222:22".parse().unwrap()],
+    };
+    app.items[0].vm.shares = vec![SharedFolder {
+        name: "docs".into(),
+        path: std::env::temp_dir(),
+        read_only: true,
+    }];
+    app.items[0].vm.resolution = Resolution::FullHd;
+    if name == "empty" {
+        app.items.clear();
+        app.selection = None;
+    } else {
+        let mut second = app.items[0].clone();
+        second.vm.name = "Development".into();
+        second.vm.id = Uuid::new_v4();
+        second.state = if name != "running" {
+            State::Running
         } else {
-            let mut second = app.items[0].clone();
-            second.vm.name = "Development".into();
-            second.vm.id = Uuid::new_v4();
-            second.state = if name != "running" {
-                State::Running
-            } else {
-                State::Stopped
-            };
-            app.items.push(second);
-        }
-        if name == "ubuntu" {
-            let vm = &mut app.items[0].vm;
-            vm.name = "Workstation".into();
-            vm.installer_id = InstallerId::Ubuntu;
-            vm.iso = vm.installer_id.image().filename.into();
-            vm.memory_mib = 6144;
-            vm.cpus = 2;
-        }
-        if name == "running" {
-            app.items[0].vm.installed = true
-        }
-        let page = match name {
-            "create" => Page::Create,
-            "settings" => Page::Edit,
-            "snapshots" => {
-                with_snapshots(&mut app);
-                Page::Snapshots
-            }
-            "installed" => {
-                with_snapshots(&mut app);
-                Page::Home
-            }
-            "restore" => Page::Restore(with_snapshots(&mut app)),
-            "clone" | "progress" => Page::Clone(Some(with_snapshots(&mut app))),
-            _ => Page::Home,
+            State::Stopped
         };
-        drop(app.update(Msg::Navigate(page)));
-        if name == "progress" {
-            drop(app.update(Msg::Submit));
-            app.clone_job
-                .as_ref()
-                .unwrap()
-                .processed
-                .store(14 << 30, Ordering::Relaxed);
+        app.items.push(second);
+    }
+    if name == "ubuntu" {
+        let vm = &mut app.items[0].vm;
+        vm.name = "Workstation".into();
+        vm.installer_id = InstallerId::Ubuntu;
+        vm.iso = vm.installer_id.image().unwrap().filename.into();
+        vm.memory_mib = 6144;
+        vm.cpus = 2;
+    }
+    if name == "fedora" {
+        let vm = &mut app.items[0].vm;
+        vm.name = "Fedora".into();
+        vm.installer_id = InstallerId::Fedora;
+        vm.iso = vm.installer_id.image().unwrap().filename.into();
+    }
+    if name == "custom" {
+        let item = &mut app.items[0];
+        item.vm.name = "Mint".into();
+        item.vm.installer_id = InstallerId::Other;
+        item.vm.iso = "linuxmint-27-cinnamon-64bit.iso".into();
+        item.vm.custom_iso = Some(bluevm_core::CustomIso {
+            label: "Linux Mint 27 Cinnamon 64-bit".into(),
+            size_bytes: 3_322_363_904,
+            sha256: "0123456789abcdef".repeat(4),
+        });
+        item.error = Some("The virtual disk has no Linux system that BlueVM can start. It contains Btrfs, which BlueVM cannot read. BlueVM started the installer again. Complete the installation with /boot on an ext4 partition, without encryption or LVM.".into());
+    }
+    if name == "running" {
+        app.items[0].vm.installed = true
+    }
+    let page = match name {
+        "create" | "unverified" | "refused" => Page::Create,
+        "settings" => Page::Edit,
+        "snapshots" => {
+            with_snapshots(&mut app);
+            Page::Snapshots
         }
-        for (theme, mode) in [(Theme::Light, "light"), (Theme::Dark, "dark")] {
-            for (size, label) in [
-                (iced::Size::new(1050., 708.), "default"),
-                (iced::Size::new(890., 590.), "min"),
-            ] {
-                let mut ui = Simulator::with_size(
-                    iced::Settings {
-                        default_font: iced::Font::with_name("Segoe UI"),
-                        ..Default::default()
-                    },
-                    size,
-                    app.view(),
-                );
-                let path = format!("../../target/ui/v012-{name}-{mode}-{label}");
-                assert!(
-                    ui.snapshot(&theme).unwrap().matches_image(&path).unwrap(),
-                    "Remove stale snapshot to review changes to {path}"
-                );
-            }
+        "installed" => {
+            with_snapshots(&mut app);
+            Page::Home
+        }
+        "restore" => Page::Restore(with_snapshots(&mut app)),
+        "clone" | "progress" => Page::Clone(Some(with_snapshots(&mut app))),
+        _ => Page::Home,
+    };
+    drop(app.update(Msg::Navigate(page)));
+    if matches!(name, "unverified" | "refused") {
+        let iso = r"D:\ISO\linuxmint-27-cinnamon-64bit.iso";
+        let image = if name == "refused" {
+            Err(
+                "This ISO is incomplete (1321029632 of 3322363904 bytes). Download it again."
+                    .into(),
+            )
+        } else {
+            Ok(Candidate::Custom("Linux Mint 27 Cinnamon 64-bit".into()))
+        };
+        drop(app.update(Msg::Name("Mint".into())));
+        drop(app.update(Msg::Iso(iso.into())));
+        drop(app.update(Msg::Detected(iso.into(), Some(image))));
+    }
+    if name == "progress" {
+        drop(app.update(Msg::Submit));
+        app.clone_job
+            .as_ref()
+            .unwrap()
+            .processed
+            .store(14 << 30, Ordering::Relaxed);
+    }
+    for (theme, mode) in [(Theme::Light, "light"), (Theme::Dark, "dark")] {
+        for (size, label) in [
+            (iced::Size::new(1050., 708.), "default"),
+            (iced::Size::new(890., 590.), "min"),
+        ] {
+            let mut ui = Simulator::with_size(
+                iced::Settings {
+                    default_font: iced::Font::with_name("Segoe UI"),
+                    ..Default::default()
+                },
+                size,
+                app.view(),
+            );
+            let path = format!("../../target/ui/v014-{name}-{mode}-{label}");
+            assert!(
+                ui.snapshot(&theme).unwrap().matches_image(&path).unwrap(),
+                "Remove stale snapshot to review changes to {path}"
+            );
         }
     }
 }
@@ -430,11 +482,14 @@ fn auto_memory_follows_current_image_until_edited() {
     let (mut app, _) = App::new();
     drop(app.update(Msg::Picked(Some("first.iso".into()))));
     drop(app.update(Msg::Iso("second.iso".into())));
-    drop(app.update(Msg::Detected("first.iso".into(), Some(InstallerId::Ubuntu))));
-    assert_eq!(app.form.candidate, None);
+    drop(app.update(Msg::Detected(
+        "first.iso".into(),
+        Some(Ok(Candidate::Catalog(InstallerId::Ubuntu))),
+    )));
+    assert_eq!(app.form.image, None);
     drop(app.update(Msg::Detected(
         "second.iso".into(),
-        Some(InstallerId::Ubuntu),
+        Some(Ok(Candidate::Catalog(InstallerId::Ubuntu))),
     )));
     assert_eq!(app.form.ram, "6144");
     assert!(
@@ -444,11 +499,61 @@ fn auto_memory_follows_current_image_until_edited() {
     );
     drop(app.update(Msg::Ram("4096".into())));
     drop(app.update(Msg::Iso("again.iso".into())));
-    drop(app.update(Msg::Detected("again.iso".into(), Some(InstallerId::Ubuntu))));
+    drop(app.update(Msg::Detected(
+        "again.iso".into(),
+        Some(Ok(Candidate::Catalog(InstallerId::Ubuntu))),
+    )));
     assert_eq!(app.form.ram, "4096");
     assert!(
         Simulator::new(app.view())
             .find(InstallerId::Ubuntu.warning(2, 4096, 32).unwrap())
             .is_ok()
     );
+}
+
+#[test]
+fn unverified_images_need_consent_each_time() {
+    let (mut app, _) = App::new();
+    click(&mut app, "Create a VM");
+    drop(app.update(Msg::Name("Mint".into())));
+    let can_submit = |app: &App| {
+        let mut ui = Simulator::new(app.view());
+        ui.click("Create VM").unwrap();
+        ui.into_messages().any(|m| matches!(m, Msg::Submit))
+    };
+    let custom = || Some(Ok(Candidate::Custom("Linux Mint 27".into())));
+    drop(app.update(Msg::Iso("mint.iso".into())));
+    drop(app.update(Msg::Detected("mint.iso".into(), custom())));
+    assert_eq!(app.form.ram, "4096");
+    assert!(
+        Simulator::new(app.view())
+            .find(bluevm_core::UNVERIFIED_WARNING)
+            .is_ok()
+    );
+    assert!(!can_submit(&app));
+    click(&mut app, "Use this unverified image");
+    assert!(app.form.allow_unverified && can_submit(&app));
+
+    // Consent covers one file. A different path starts again.
+    drop(app.update(Msg::Iso("other.iso".into())));
+    assert!(!app.form.allow_unverified);
+    drop(app.update(Msg::Detected("other.iso".into(), custom())));
+    assert!(!can_submit(&app));
+    drop(app.update(Msg::Detected(
+        "other.iso".into(),
+        Some(Err("This ISO is incomplete".into())),
+    )));
+    assert!(!can_submit(&app));
+    assert!(
+        Simulator::new(app.view())
+            .find("This ISO is incomplete")
+            .is_ok()
+    );
+    // Catalog images need no consent.
+    drop(app.update(Msg::Iso("fedora.iso".into())));
+    drop(app.update(Msg::Detected(
+        "fedora.iso".into(),
+        Some(Ok(Candidate::Catalog(InstallerId::Fedora))),
+    )));
+    assert!(can_submit(&app));
 }

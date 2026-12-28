@@ -157,7 +157,7 @@ fn value<'a>(title: &'a str, content: impl Into<String>) -> Ui<'a> {
     .into()
 }
 
-fn download_link<'a>(id: InstallerId, title: &'a str) -> Ui<'a> {
+fn download_link<'a>(url: &'static str, title: &'a str) -> Ui<'a> {
     button(
         row![
             text(title).size(14).style(accent),
@@ -166,7 +166,7 @@ fn download_link<'a>(id: InstallerId, title: &'a str) -> Ui<'a> {
         .spacing(7)
         .align_y(Center),
     )
-    .on_press(Msg::Download(id))
+    .on_press(Msg::Download(url))
     .style(button::text)
     .into()
 }
@@ -185,7 +185,7 @@ fn downloads<'a>() -> Ui<'a> {
         .spacing(2)
         .width(Fill);
         images = images
-            .push(row![info, download_link(image.installer_id, "Download ISO")].align_y(Center));
+            .push(row![info, download_link(image.download_url, "Download ISO")].align_y(Center));
     }
     images.into()
 }
@@ -234,10 +234,12 @@ impl App {
                 icon('\u{e7f4}').size(19).style(quiet),
                 column![
                     text(&item.vm.name).font(strong()).size(15).width(Fill),
-                    hint(match item.vm.installer_id {
-                        InstallerId::Debian => "Debian 13.8.0 Xfce",
-                        InstallerId::Ubuntu => "Ubuntu 26.04.1 LTS",
-                    }),
+                    hint(
+                        item.vm
+                            .installer_id
+                            .image()
+                            .map_or(item.vm.guest_name(), |i| i.short_name)
+                    ),
                     status(if active && self.clone_job.is_some() {
                         State::Busy
                     } else {
@@ -384,7 +386,7 @@ impl App {
         let mut head = row![
             column![
                 text(&vm.name).font(strong()).size(25).width(Fill),
-                row![status(item.state), hint(vm.installer_id.image().name)]
+                row![status(item.state), hint(vm.guest_name())]
                     .spacing(12)
                     .align_y(Center)
             ]
@@ -450,22 +452,44 @@ impl App {
             );
         }
         if !vm.installed {
-            let (title, action) = match vm.installer_id {
+            let disk = format!("the {} GiB virtual disk (/dev/vda)", vm.disk_gib);
+            let (title, instructions) = match vm.installer_id {
                 InstallerId::Debian => (
                     "Install Debian Xfce",
-                    "Open Install Debian on the live desktop. Choose Erase disk",
+                    format!(
+                        "Open Install Debian on the live desktop. Choose Erase disk on {disk}. Keep unencrypted ext4 without LVM, then restart."
+                    ),
                 ),
                 InstallerId::Ubuntu => (
                     "Install Ubuntu Desktop",
-                    "Choose Install Ubuntu and Interactive installation. Choose Erase disk and install Ubuntu",
+                    format!(
+                        "Choose Install Ubuntu and Interactive installation. Choose Erase disk and install Ubuntu on {disk}. Keep unencrypted ext4 without LVM, then restart."
+                    ),
+                ),
+                InstallerId::Fedora => (
+                    "Install Fedora Workstation",
+                    format!(
+                        "Choose Install Fedora. Let it use all of {disk} with the default partitions. Leave encryption off, then restart."
+                    ),
+                ),
+                InstallerId::Other => (
+                    "Install Linux",
+                    format!(
+                        "Install to {disk}. Use GRUB and keep /boot on ext4, without encryption or LVM. Then restart."
+                    ),
                 ),
             };
-            let instructions = format!(
-                "{action} on the {} GiB virtual disk (/dev/vda). Keep unencrypted ext4 without LVM, then restart.",
-                vm.disk_gib
-            );
             let source = vm.iso.file_name().unwrap_or_default().to_string_lossy();
-            let guide = column![text(instructions).size(14), hint(source)].spacing(7);
+            let mut guide = column![text(instructions).size(14), hint(source)].spacing(7);
+            if let Some(custom) = &vm.custom_iso {
+                guide = guide
+                    .push(
+                        text(bluevm_core::UNVERIFIED_WARNING)
+                            .size(14)
+                            .style(text::warning),
+                    )
+                    .push(hint(format!("SHA-256  {}", custom.sha256)));
+            }
             body = body.push(section('\u{e946}', title, guide));
         }
         let (w, h) = vm.resolution.dimensions();
@@ -891,28 +915,55 @@ impl App {
         }
         if needs_iso {
             valid &= !f.iso.trim().is_empty();
-            general = general
-                .push(label("Installation ISO"))
-                .push(
-                    row![
-                        text_input("Path to ISO", &f.iso)
-                            .on_input(Msg::Iso)
-                            .size(15)
-                            .padding(8),
-                        action("Browse…", Msg::Pick).style(outline)
-                    ]
-                    .spacing(10),
-                )
-                .push(hint(if !creating {
-                    format!(
-                        "Required image    {}",
-                        f.candidate.unwrap_or_default().image().filename
-                    )
-                } else if let Some(id) = f.candidate {
-                    format!("{}    ·    SHA-256 checked on creation", id.image().name)
-                } else {
-                    "Choose a supported image. BlueVM checks its size and SHA-256.".into()
-                }));
+            general = general.push(label("Installation ISO")).push(
+                row![
+                    text_input("Path to ISO", &f.iso)
+                        .on_input(Msg::Iso)
+                        .size(15)
+                        .padding(8),
+                    action("Browse…", Msg::Pick).style(outline)
+                ]
+                .spacing(10),
+            );
+            match &f.image {
+                Some(Err(e)) => {
+                    valid = false;
+                    general = general.push(text(e).size(13).style(text::danger));
+                }
+                Some(Ok(Candidate::Custom(label))) if creating => {
+                    valid &= f.allow_unverified;
+                    general = general
+                        .push(hint(format!("{label}    ·    Not a verified image")))
+                        .push(
+                            text(bluevm_core::UNVERIFIED_WARNING)
+                                .size(13)
+                                .style(text::warning),
+                        )
+                        .push(
+                            checkbox(f.allow_unverified)
+                                .label("Use this unverified image")
+                                .on_toggle(Msg::AllowUnverified),
+                        );
+                }
+                Some(Ok(_)) if creating => {
+                    general = general.push(hint(format!(
+                        "{}    ·    SHA-256 checked on creation",
+                        f.guest_name()
+                    )));
+                }
+                _ => {
+                    general = general.push(hint(if creating {
+                        "Choose a supported image or another Linux ISO.".into()
+                    } else {
+                        format!(
+                            "Required image    {}",
+                            f.installer()
+                                .and_then(InstallerId::image)
+                                .map_or(f.guest_name(), |i| i.filename)
+                        )
+                    }));
+                }
+            }
             if creating {
                 general = general
                     .push(rule::horizontal(1))
@@ -921,15 +972,16 @@ impl App {
                         iced::widget::Row::with_children(
                             INSTALLERS
                                 .iter()
-                                .map(|image| download_link(image.installer_id, image.name)),
+                                .map(|image| download_link(image.download_url, image.name)),
                         )
-                        .spacing(8),
+                        .spacing(8)
+                        .wrap(),
                     );
             }
         } else {
             general = general.push(value(
                 "Boot source",
-                format!("Installed {}", f.candidate.unwrap_or_default().image().name),
+                format!("Installed {}", f.guest_name()),
             ))
         }
         let mut fields = row![
@@ -977,7 +1029,7 @@ impl App {
         if let Some(w) = bluevm_core::cpu_warning(f.cpus) {
             hardware = hardware.push(text(w).size(14).style(text::warning))
         }
-        if let Some(id) = f.candidate
+        if let Some(id) = f.installer()
             && let (Ok(resources), Ok(disk)) = (f.resources(), f.disk_size())
             && let Some(warning) = id.warning(f.cpus, resources.memory_mib, disk)
         {
@@ -1248,10 +1300,7 @@ impl App {
                 .height(Fill),
             rule::horizontal(1),
             row![
-                hint(format!(
-                    "{}    ·    x86-64",
-                    f.candidate.map_or("Linux", |id| id.image().name)
-                )),
+                hint(format!("{}    ·    x86-64", f.guest_name())),
                 space().width(Fill),
                 action("Cancel", Msg::Navigate(back)).style(outline),
                 save

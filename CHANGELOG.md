@@ -1,5 +1,15 @@
 # Revision history of BlueVM
 
+## 0.14.0 -- 2026-12-24
+
+- Add Fedora Workstation 45 as a verified installer alongside Debian and Ubuntu. Its default layout works, with `/boot` on a separate ext4 partition and the root on Btrfs.
+- Use other Linux ISOs after an explicit opt-in: **Use this unverified image** in the manager or `create --allow-unverified`. BlueVM starts the first usable entry in the ISO's own boot menu. It records the file's SHA-256 and refuses to boot the ISO if the file changes. See [Use another Linux ISO](README.md#use-another-linux-iso).
+- Boot installed Fedora and unverified guests through their Boot Loader Specification entries or `grub.cfg`, following the default entry that the guest has saved.
+- Explain why an installed system cannot start, for example because `/boot` is on Btrfs or encrypted, and start the installer again.
+- Tell guests that they run in a virtual machine. On GNOME, **Shut down** now powers off the guest. Without this, Fedora suspended and its screen stayed black.
+- Report an ISO that is an incomplete download before computing its checksum.
+- **v0.13 and older cannot list a library that contains a Fedora VM or a VM made from an unverified ISO.** Upgrade all three executables together. Existing VMs need no changes.
+
 ## 0.13.0 -- 2026-12-23
 
 - Improve sparse RAW disk writes on new VMs and independent clones. BlueVM gathers payloads directly into reusable buffers, merges adjacent writes, and wakes the VM once per batch.

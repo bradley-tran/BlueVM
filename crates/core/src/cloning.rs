@@ -63,6 +63,7 @@ impl Library {
             disk_gib: original.disk_gib,
             iso: original.iso.clone(),
             installer_id: original.installer_id,
+            custom_iso: original.custom_iso.clone(),
             cpus: options.cpus.unwrap_or(original.cpus),
             memory_mib: options.memory_mib.unwrap_or(original.memory_mib),
             display: options.display.unwrap_or(original.display),
