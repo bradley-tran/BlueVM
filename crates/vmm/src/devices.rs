@@ -1,4 +1,4 @@
-//! Legacy PC peripherals for the one-vCPU Linux profile.
+//! Legacy PC peripherals owned by the boot processor's thread.
 use crate::{Exit, Input, machine::Ram, pci::Pci};
 use anyhow::Result;
 use std::{

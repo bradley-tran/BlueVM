@@ -31,7 +31,7 @@ impl Queue {
             return Ok(None);
         }
         let avail = self.base() + 16 * u64::from(Q);
-        let end = u16::from_le_bytes(ram.read(avail + 2)?);
+        let end = ram.load_index(avail + 2)?;
         ensure!(end.wrapping_sub(self.last) <= Q, "virtqueue overflow");
         if end == self.last {
             return Ok(None);
@@ -72,6 +72,6 @@ impl Queue {
         ram.put(rec, &u32::from(head).to_le_bytes())?;
         ram.put(rec + 4, &written.to_le_bytes())?;
         self.last = self.last.wrapping_add(1);
-        ram.put(used + 2, &self.last.to_le_bytes())
+        ram.store_index(used + 2, self.last)
     }
 }

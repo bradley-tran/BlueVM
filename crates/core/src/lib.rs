@@ -12,12 +12,43 @@ use std::{
     path::{Path, PathBuf},
 };
 pub use uuid::Uuid;
-use windows_sys::Win32::System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_SPARSE};
+use windows_sys::Win32::System::{
+    IO::DeviceIoControl,
+    Ioctl::FSCTL_SET_SPARSE,
+    Threading::{GetCurrentProcess, GetProcessAffinityMask},
+};
 pub const ISO_NAME: &str = "debian-live-13.8.0-amd64-xfce.iso";
 const HASH: &str = "99e40aa5a1602454f28042a1199852e90c283182f29ba3736cb4f3f0fe174dae";
 pub const DISK: &str = "disk.raw";
 pub const LOG: &str = "serial.log";
 pub const ERROR: &str = "last-error.txt";
+pub const DEFAULT_CPUS: u32 = 2;
+pub const MAX_CPUS: u32 = 8;
+
+fn legacy_cpus() -> u32 {
+    1
+}
+
+pub fn cpu_warning(cpus: u32) -> Option<String> {
+    // On Windows available_parallelism can count CPUs outside the affinity
+    // mask inherited by the runner. A multi-group process may have no mask.
+    let (mut process, mut system) = (0, 0);
+    // SAFETY: both outputs are writable and the pseudo-handle is always valid.
+    let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) };
+    let host = if ok != 0 && process != 0 {
+        process.count_ones() as usize
+    } else {
+        std::thread::available_parallelism().ok()?.get()
+    };
+    cpu_warning_for(cpus, host)
+}
+
+fn cpu_warning_for(cpus: u32, host: usize) -> Option<String> {
+    (cpus as usize > host).then(|| {
+        let suffix = if host == 1 { "" } else { "s" };
+        format!("This VM requests {cpus} vCPUs. BlueVM can use {host} logical processor{suffix} on this host. Performance may suffer.")
+    })
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum InventoryError {
@@ -33,6 +64,8 @@ pub struct Vm {
     pub version: u32,
     pub id: Uuid,
     pub name: String,
+    #[serde(default = "legacy_cpus")]
+    pub cpus: u32,
     pub memory_mib: u32,
     pub disk_gib: u32,
     pub iso: PathBuf,
@@ -52,6 +85,10 @@ impl Vm {
                 && !self.name.starts_with('-')
                 && self.name.parse::<Uuid>().is_err(),
             "use a short name without leading dashes or surrounding whitespace"
+        );
+        ensure!(
+            (1..=MAX_CPUS).contains(&self.cpus),
+            "choose 1–{MAX_CPUS} vCPUs"
         );
         ensure!(
             (2048..=16384).contains(&self.memory_mib),
@@ -210,6 +247,7 @@ impl Library {
         &self,
         name: String,
         iso: PathBuf,
+        cpus: u32,
         memory_mib: u32,
         disk_gib: u32,
         network: Network,
@@ -218,6 +256,7 @@ impl Library {
             version: 1,
             id: Uuid::new_v4(),
             name,
+            cpus,
             memory_mib,
             disk_gib,
             iso: iso.canonicalize().context("locate Debian ISO")?,
@@ -288,15 +327,32 @@ impl Library {
         lease.save()?;
         Ok(lease.vm)
     }
+    pub fn set_resources(&self, id: Uuid, cpus: Option<u32>, memory: Option<u32>) -> Result<Vm> {
+        ensure!(
+            cpus.is_some() || memory.is_some(),
+            "specify CPU count or memory"
+        );
+        let mut lease = self.acquire(id)?;
+        if let Some(n) = cpus {
+            lease.vm.cpus = n;
+        }
+        if let Some(mib) = memory {
+            lease.vm.memory_mib = mib;
+        }
+        lease.save()?;
+        Ok(lease.vm)
+    }
     pub fn settings(
         &self,
         id: Uuid,
+        cpus: u32,
         memory: u32,
         iso: Option<PathBuf>,
         network: Network,
     ) -> Result<()> {
         let mut lease = self.acquire(id)?;
         lease.vm.network = network;
+        lease.vm.cpus = cpus;
         lease.vm.memory_mib = memory;
         if let Some(path) = iso {
             let path = path.canonicalize()?;
@@ -356,6 +412,12 @@ pub fn log_to(
 mod tests {
     use super::*;
     #[test]
+    fn oversubscription_is_advisory() {
+        assert!(cpu_warning_for(8, 8).is_none());
+        assert!(cpu_warning_for(2, 8).is_none());
+        assert!(cpu_warning_for(8, 4).unwrap().contains("8 vCPUs"));
+    }
+    #[test]
     fn inventory_round_trip() -> Result<()> {
         let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
         let lib = Library::at(root.clone())?;
@@ -363,6 +425,7 @@ mod tests {
             version: 1,
             id: Uuid::new_v4(),
             name: "Test".into(),
+            cpus: DEFAULT_CPUS,
             memory_mib: 4096,
             disk_gib: 32,
             iso: "missing.iso".into(),
@@ -372,18 +435,23 @@ mod tests {
         let id = vm.id;
         vm.validate()?;
         let mut legacy = serde_json::to_value(&vm)?;
+        assert_eq!(legacy["cpus"], 2);
+        legacy.as_object_mut().unwrap().remove("cpus");
+        let v02: Vm = serde_json::from_value(legacy.clone())?;
+        assert_eq!(v02.cpus, 1);
+        assert_eq!(v02.network, Network::default());
         legacy.as_object_mut().unwrap().remove("network");
-        assert_eq!(
-            serde_json::from_value::<Vm>(legacy)?.network,
-            Network::offline()
-        );
+        let v01: Vm = serde_json::from_value(legacy)?;
+        assert_eq!(v01.cpus, 1);
+        assert_eq!(v01.network, Network::offline());
         lib.insert(vm.clone())?;
         assert!(lib.insert(vm).is_err());
         let lease = lib.acquire(id)?;
         assert!(lib.delete(id).is_err());
         assert!(lib.acquire(id).is_err());
         assert!(lib.configure_network(id, NetworkMode::Off, None).is_err());
-        assert!(lib.settings(id, 3072, None, Network::offline()).is_err());
+        assert!(lib.settings(id, 2, 3072, None, Network::offline()).is_err());
+        assert!(lib.set_resources(id, Some(1), None).is_err());
         let disk = lease.disk()?;
         assert!(lease.disk().is_err());
         drop(disk);
@@ -393,7 +461,22 @@ mod tests {
             mode: NetworkMode::Nat,
             forwards: vec![rule],
         };
-        lib.settings(id, 3072, None, network.clone())?;
+        lib.settings(id, 3, 3072, None, network.clone())?;
+        assert_eq!(lib.get(id)?.cpus, 3);
+        assert!(lib.set_resources(id, None, None).is_err());
+        for n in [0, 9, u32::MAX] {
+            assert!(lib.set_resources(id, Some(n), Some(4096)).is_err());
+        }
+        assert!(lib.set_resources(id, Some(8), Some(1024)).is_err());
+        let unchanged = lib.get(id)?;
+        assert_eq!((unchanged.cpus, unchanged.memory_mib), (3, 3072));
+        for n in 1..=8 {
+            let updated = lib.set_resources(id, Some(n), None)?;
+            assert_eq!((updated.cpus, updated.memory_mib), (n, 3072));
+        }
+        assert_eq!(lib.set_resources(id, None, Some(8192))?.cpus, 8);
+        let updated = lib.set_resources(id, Some(5), Some(3072))?;
+        assert_eq!((updated.cpus, updated.memory_mib), (5, 3072));
         assert_eq!(lib.get(id)?.network, network);
         lib.configure_network(id, NetworkMode::Off, None)?;
         assert_eq!(lib.get(id)?.network.forwards, vec![rule]);
@@ -404,6 +487,7 @@ mod tests {
         assert_eq!(lib.get(id)?.network.mode, NetworkMode::Off);
         lib.configure_network(id, NetworkMode::Nat, Some(vec![]))?;
         assert_eq!(lib.get(id)?.network, Network::default());
+        assert_eq!(lib.get(id)?.cpus, 5);
         assert_eq!(lib.find("test")?.memory_mib, 3072);
         lib.delete(id)?;
         assert!(lib.list()?.is_empty());

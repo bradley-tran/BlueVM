@@ -1,5 +1,8 @@
 use anyhow::{Context, Result, bail, ensure};
-use std::ptr::NonNull;
+use std::{
+    ptr::NonNull,
+    sync::atomic::{AtomicU8, AtomicU16, AtomicU32, Ordering},
+};
 use whp::{
     ExitReason, Partition, PartitionConfig, PartitionProperty, Register64 as R,
     RegisterSegment as S, RegisterTable, abi::*,
@@ -22,26 +25,50 @@ pub fn doctor() -> Result<()> {
         )?,
         "Enable CPU virtualization in firmware and Windows Hypervisor Platform in optionalfeatures.exe, then reboot"
     );
-    let _ = partition()?;
+    let _ = partition(1)?;
     Ok(())
 }
 
-fn partition() -> Result<Partition> {
+fn partition(cpus: u32) -> Result<Partition> {
+    ensure!(
+        (1..=bluevm_core::MAX_CPUS).contains(&cpus),
+        "invalid CPU count"
+    );
     let mut config = PartitionConfig::new().context("create WHP partition")?;
-    config.set_property(PartitionProperty::ProcessorCount(1))?;
+    config.set_property(PartitionProperty::ProcessorCount(cpus))?;
+    if cpus > 1 {
+        ensure!(
+            whp::capabilities::features()?.0 & WHV_CAPABILITY_FEATURES::LocalApicEmulation.0 != 0,
+            "WHP does not support local APIC emulation"
+        );
+        config.set_property(PartitionProperty::LocalApicEmulationMode(
+            WHvX64LocalApicEmulationModeXApic,
+        ))?;
+        config.set_property(PartitionProperty::ExtendedVmExits(
+            WHV_EXTENDED_VM_EXITS::X64CpuidExit,
+        ))?;
+        let leaves = crate::topology::leaves(whp::capabilities::processor_vendor()?);
+        config.set_property(PartitionProperty::CpuidExitList(leaves))?;
+    }
     let p = config.create().context("set up WHP partition")?;
-    p.create_vp(0).create()?;
+    for i in 0..cpus {
+        p.create_vp(i)
+            .create()
+            .with_context(|| format!("create vCPU {i}"))?;
+    }
     Ok(p)
 }
 
 /// Guest addresses are always translated and range checked before copying.
-/// No reference to guest memory survives a WHP run.
+/// Only the boot processor's thread accesses these mappings from Rust.
+/// Other processors may be running guest code concurrently.
 pub struct Ram {
     base: NonNull<u8>,
     pub len: usize,
 }
 impl Ram {
     pub(crate) fn new(len: usize) -> Result<Self> {
+        ensure!(len.is_multiple_of(4096), "RAM length must be page aligned");
         // SAFETY: Windows returns a private, zeroed, page-aligned allocation.
         let ptr = unsafe {
             VirtualAlloc(
@@ -95,21 +122,34 @@ impl Ram {
     pub fn check_range(&self, addr: u64, len: usize) -> Result<()> {
         self.ptr(addr, len).map(|_| ())
     }
+    fn bytes(&self, addr: u64, len: usize) -> Result<&[AtomicU8]> {
+        let ptr = self.ptr(addr, len)?;
+        // SAFETY: the checked region is initialized, writable and remains
+        // mapped for this borrow. No ordinary references into guest RAM exist.
+        Ok(unsafe { std::slice::from_raw_parts(ptr.cast(), len) })
+    }
+    fn index(&self, addr: u64) -> Result<&AtomicU16> {
+        ensure!(addr.is_multiple_of(2), "unaligned virtqueue index");
+        // SAFETY: both mappings are page aligned. CPU 0 serializes host
+        // accesses, so this borrow never overlaps a byte-wise host access.
+        Ok(unsafe { AtomicU16::from_ptr(self.ptr(addr, 2)?.cast()) })
+    }
+    pub fn load_index(&self, addr: u64) -> Result<u16> {
+        Ok(self.index(addr)?.load(Ordering::Acquire))
+    }
+    pub fn store_index(&self, addr: u64, val: u16) -> Result<()> {
+        self.index(addr)?.store(val, Ordering::Release);
+        Ok(())
+    }
     pub fn put(&self, addr: u64, data: &[u8]) -> Result<()> {
-        // SAFETY: device buffers live outside guest memory, and the vCPU is stopped.
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), self.ptr(addr, data.len())?, data.len())
+        for (dst, &src) in self.bytes(addr, data.len())?.iter().zip(data) {
+            dst.store(src, Ordering::Relaxed);
         }
         Ok(())
     }
     pub fn get(&self, addr: u64, data: &mut [u8]) -> Result<()> {
-        // SAFETY: same invariants as put.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                self.ptr(addr, data.len())?,
-                data.as_mut_ptr(),
-                data.len(),
-            )
+        for (src, dst) in self.bytes(addr, data.len())?.iter().zip(data) {
+            *dst = src.load(Ordering::Relaxed);
         }
         Ok(())
     }
@@ -119,13 +159,17 @@ impl Ram {
         Ok(bytes)
     }
     pub fn frame(&self) -> Vec<u8> {
-        // SAFETY: the separately mapped framebuffer follows RAM in the allocation.
-        let mut frame =
-            unsafe { std::slice::from_raw_parts(self.base.as_ptr().add(self.len), FB_LEN) }
-                .to_vec();
-        for px in frame.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-            px[3] = 255;
+        // SAFETY: the page-aligned framebuffer follows RAM in the allocation.
+        let pixels = unsafe {
+            std::slice::from_raw_parts(
+                self.base.as_ptr().add(self.len).cast::<AtomicU32>(),
+                WIDTH * HEIGHT,
+            )
+        };
+        let mut frame = vec![0; FB_LEN];
+        for (px, src) in frame.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+            let [b, g, r, _] = src.load(Ordering::Relaxed).to_le_bytes();
+            *px = [r, g, b, 255];
         }
         frame
     }
@@ -142,14 +186,21 @@ impl Drop for Ram {
 pub struct Machine {
     pub partition: Partition,
     pub ram: Ram,
+    pub cpus: u32,
 }
 impl Machine {
-    pub fn new(mib: u32) -> Result<Self> {
+    pub fn new(mib: u32, cpus: u32) -> Result<Self> {
         ensure!((8..=16384).contains(&mib), "invalid RAM size");
         let ram = Ram::new((mib as usize) << 20)?;
-        let partition = partition()?;
+        let partition = partition(cpus).with_context(|| {
+            format!("WHP could not configure {cpus} vCPU(s). Check virtualization support or try fewer vCPUs")
+        })?;
         ram.map(&partition)?;
-        Ok(Self { partition, ram })
+        Ok(Self {
+            partition,
+            ram,
+            cpus,
+        })
     }
     pub fn enter(&self, entry: u64, params: u64) -> Result<()> {
         let vp = self.partition.vp(0);
@@ -197,7 +248,7 @@ impl Machine {
 
 pub fn smoke_test() -> Result<()> {
     doctor()?;
-    let m = Machine::new(8)?;
+    let m = Machine::new(8, 1)?;
     // mov dx,COM1 ; mov al,'B' ; out dx,al ; hlt
     m.ram
         .put(0x10000, &[0x66, 0xba, 0xf8, 3, 0xb0, b'B', 0xee, 0xf4])?;
@@ -225,15 +276,25 @@ pub fn smoke_test() -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    #[ignore = "requires WHP and CPU virtualization"]
-    fn whp_serial() {
-        smoke_test().unwrap();
-    }
-    #[test]
     fn memory_bounds() {
         let m = Ram::new(8 << 20).unwrap();
         assert!(m.put(m.len as u64 - 1, &[1, 2]).is_err());
         assert!(m.read::<8>(u64::MAX).is_err());
         assert!(m.read::<1>(FB_BASE as u64).is_err());
+        assert!(m.load_index(1).is_err());
+        assert!(m.store_index(m.len as u64, 0).is_err());
+        m.store_index(0x1002, 0x1234).unwrap();
+        assert_eq!(m.read::<2>(0x1002).unwrap(), [0x34, 0x12]);
+        assert_eq!(m.load_index(0x1002).unwrap(), 0x1234);
+    }
+    #[test]
+    fn framebuffer_snapshot() {
+        let ram = Ram::new(8 << 20).unwrap();
+        // SAFETY: this test owns the aligned framebuffer, with no WHP mappings.
+        unsafe { AtomicU32::from_ptr(ram.base.as_ptr().add(ram.len).cast()) }
+            .store(0x01234567, Ordering::Relaxed);
+        let frame = ram.frame();
+        assert_eq!(frame.len(), FB_LEN);
+        assert_eq!(&frame[..8], &[0x23, 0x45, 0x67, 255, 0, 0, 0, 255]);
     }
 }

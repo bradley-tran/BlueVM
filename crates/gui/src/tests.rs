@@ -17,6 +17,7 @@ fn library(running: bool) -> App {
         version: 1,
         id: Uuid::new_v4(),
         name: "Debian".into(),
+        cpus: 1,
         memory_mib: 4096,
         disk_gib: 32,
         iso: bluevm_core::ISO_NAME.into(),
@@ -37,6 +38,8 @@ fn creation_and_confirmation_can_be_canceled() {
     click(&mut app, "Create a VM");
     assert_eq!(app.page, Page::Create);
     assert_eq!(app.form.ram, "4096");
+    assert_eq!(app.form.cpus, 2);
+    assert!(Simulator::new(app.view()).find("Virtual CPUs").is_ok());
     assert_eq!(app.form.network().unwrap(), Network::default());
     click(&mut app, "Cancel");
     assert_eq!(app.page, Page::Home);
@@ -52,6 +55,8 @@ fn creation_and_confirmation_can_be_canceled() {
 fn edit_and_preserve_disabled_forwards() {
     let mut app = library(false);
     drop(app.update(Msg::Navigate(Page::Edit)));
+    assert_eq!(app.form.cpus, 1);
+    drop(app.update(Msg::Cpus(8)));
     assert_eq!(app.form.mode, NetworkMode::Off);
     drop(app.update(Msg::Network(NetworkMode::Nat)));
     click(&mut app, "Add TCP forward");
@@ -65,6 +70,7 @@ fn edit_and_preserve_disabled_forwards() {
     );
     click(&mut app, "Remove");
     assert_eq!(app.form.network().unwrap(), Network::offline());
+    assert_eq!(app.form.cpus, 8);
 }
 
 #[test]
@@ -73,6 +79,7 @@ fn running_controls() {
     let mut ui = Simulator::new(app.view());
     assert!(ui.find("Open console").is_ok());
     assert!(ui.find("Delete VM").is_err());
+    assert!(ui.find("Settings").is_err());
     drop(ui);
     click(&mut app, "Force off");
     assert_eq!(app.page, Page::Force);
@@ -87,9 +94,9 @@ fn render_views() {
         forwards: vec!["2222:22".parse().unwrap()],
     };
     for (page, name) in [
-        (Page::Home, "library-v02"),
-        (Page::Create, "create-v02"),
-        (Page::Edit, "network-v02"),
+        (Page::Home, "library-v03"),
+        (Page::Create, "create-v03"),
+        (Page::Edit, "settings-v03"),
     ] {
         drop(app.update(Msg::Navigate(page)));
         let mut ui = Simulator::with_size(

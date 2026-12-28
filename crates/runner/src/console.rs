@@ -13,7 +13,8 @@ use iced::{
 use std::collections::HashSet;
 use windows_sys::Win32::{
     Foundation::POINT,
-    UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos},
+    System::Threading::GetCurrentThreadId,
+    UI::WindowsAndMessaging::{GetCursorPos, PostThreadMessageW, SetCursorPos, WM_NULL},
 };
 
 pub fn run(name: String, shared: Arc<Shared>) -> iced::Result {
@@ -112,6 +113,11 @@ impl Console {
         match msg {
             Msg::Tick => {
                 if self.shared.done.load(Ordering::Acquire) {
+                    // Iced handles the tick during winit's AboutToWait. With
+                    // no window left, nothing wakes the ensuing Win32 wait
+                    // to observe the exit request.
+                    // SAFETY: post a payload-free message to this UI thread.
+                    unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_NULL, 0, 0) };
                     return iced::exit();
                 }
                 if self.shared.show.swap(false, Ordering::AcqRel) {

@@ -210,7 +210,7 @@ impl App {
                     text("Your first virtual machine").font(strong()).size(30),
                     text("Install Debian Xfce from a local ISO. Your VM and its files stay on this PC.").size(16),
                     container(column![label("Debian Live Xfce   /   amd64"),text(bluevm_core::ISO_NAME).size(15),
-                        text("1 vCPU    ·    4 GiB memory    ·    32 GiB sparse disk").size(14).style(quiet)].spacing(9)).style(panel).padding(20).width(Fill),
+                        text(format!("{DEFAULT_CPUS} vCPUs    ·    4 GiB memory    ·    32 GiB sparse disk")).size(14).style(quiet)].spacing(9)).style(panel).padding(20).width(Fill),
                     row![action("Create a VM",Msg::Navigate(Page::Create)),action("Choose ISO",Msg::Pick).style(outline)].spacing(10),
                     text("You can also drop an ISO onto this window.").size(14).style(quiet)
                 ].spacing(19).max_width(540)).center_x(Fill).padding([80,0]).into()
@@ -291,7 +291,10 @@ impl App {
             head,
             screen,
             row![
-                metric("Processor", "1 vCPU".into()),
+                metric(
+                    "Processor",
+                    format!("{} vCPU{}", vm.cpus, if vm.cpus == 1 { "" } else { "s" })
+                ),
                 metric("Memory", format!("{} MiB", vm.memory_mib)),
                 metric("Virtual disk", format!("{} GiB", vm.disk_gib)),
                 metric("Network", vm.network.mode.to_string())
@@ -299,6 +302,9 @@ impl App {
             .spacing(12)
         ]
         .spacing(16);
+        if let Some(warning) = bluevm_core::cpu_warning(vm.cpus) {
+            body = body.push(text(warning).style(text::warning).size(15))
+        }
         if let Some(e) = &item.error {
             body = body.push(text(e).style(text::danger).size(15))
         }
@@ -387,6 +393,21 @@ impl App {
         }
         let mut fields = row![
             column![
+                label("Virtual CPUs"),
+                pick_list(
+                    (1..=bluevm_core::MAX_CPUS).collect::<Vec<_>>(),
+                    Some(form.cpus),
+                    Msg::Cpus
+                )
+                .width(Fill)
+                .padding(11),
+                text(format!("1 to {} vCPUs", bluevm_core::MAX_CPUS))
+                    .size(13)
+                    .style(quiet)
+            ]
+            .width(125)
+            .spacing(7),
+            column![
                 label("Memory (MiB)"),
                 text_input("4096", &form.ram).on_input(Msg::Ram).padding(11),
                 text("2048 to 16384 MiB").size(13).style(quiet)
@@ -404,10 +425,13 @@ impl App {
                 .spacing(7),
             )
         }
-        body = body.push(fields).push(
-            text("The VM uses one virtual CPU. The sparse disk grows as Debian writes data.")
-                .size(15),
-        );
+        body = body.push(fields);
+        if let Some(warning) = bluevm_core::cpu_warning(form.cpus) {
+            body = body.push(text(warning).style(text::warning).size(15));
+        }
+        if creating {
+            body = body.push(text("The sparse disk grows as Debian writes data.").size(15));
+        }
         let hint = match form.mode {
             NetworkMode::Nat => {
                 "Shares the host’s IPv4 connection, including reachable LAN services."

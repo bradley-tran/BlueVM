@@ -1,0 +1,177 @@
+use super::*;
+use std::{
+    path::Path,
+    process::Command,
+    time::{Duration, Instant},
+};
+
+#[test]
+#[ignore = "requires WHP and CPU virtualization"]
+fn whp_serial() -> Result<()> {
+    supervised("tests::whp_serial", [1], 15, |_, _| smoke_test())
+}
+
+#[test]
+#[ignore = "requires WHP and CPU virtualization"]
+fn whp_secondary_exit() -> Result<()> {
+    supervised("tests::whp_secondary_exit", [3], 15, |_, cpus| {
+        use whp::abi::*;
+        // CPU 0 spins. CPU 1 emits a serial byte then triggers a reboot or
+        // an unsupported port instruction. CPU 2 stays in startup suspend.
+        for fault in [false, true] {
+            let m = Machine::new(8, cpus)?;
+            m.ram.put(0x10000, &[0xeb, 0xfe])?;
+            m.enter(0x10000, 0)?;
+            let mut ap = vec![0xba, 0xf8, 3, 0xb0, b'A', 0xee]; // out COM1, 'A'
+            if fault {
+                ap.push(0x6e); // outsb
+            } else {
+                ap.extend_from_slice(&[0xb0, 0xfe, 0xe6, 0x64]); // i8042 reset
+            }
+            ap.extend_from_slice(&[0xeb, 0xfe]);
+            m.ram.put(0x20000, &ap)?;
+            m.partition.interrupt(
+                WHvX64InterruptTypeSipi,
+                WHvX64InterruptDestinationModePhysical,
+                WHvX64InterruptTriggerModeEdge,
+                1,
+                0x20,
+            )?;
+            let serial = tempfile::tempfile()?;
+            let pci = pci::Pci::new(tempfile::tempfile()?, None, None)?;
+            let mut board = Board::new(pci, serial.try_clone()?);
+            let (_tx, rx) = std::sync::mpsc::channel();
+            let result = cpu::run(&m, &mut board, &rx, &mut |_| {}, || {});
+            assert_eq!(serial.metadata()?.len(), 1);
+            if fault {
+                let error = format!("{:#}", result.unwrap_err());
+                assert!(
+                    error.contains("vCPU 1 failed") && error.contains("unsupported I/O"),
+                    "{error}"
+                );
+            } else {
+                assert_eq!(result?, Exit::Reboot);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_ISO"]
+fn live_boot() -> Result<()> {
+    boot_matrix("tests::live_boot", bluevm_core::Network::offline())
+}
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_ISO"]
+fn live_boot_nat() -> Result<()> {
+    boot_matrix("tests::live_boot_nat", bluevm_core::Network::default())
+}
+
+fn boot_matrix(test: &str, config: bluevm_core::Network) -> Result<()> {
+    supervised(test, 1..=bluevm_core::MAX_CPUS, 180, |dir, cpus| {
+        check_boot(config, bluevm_core::Library::at(dir.to_owned())?, cpus)
+    })
+}
+// Run each hardware case in a child so a stuck WHP call or worker join
+// cannot defeat the timeout. The parent owns the disposable disk.
+fn supervised(
+    test: &str,
+    counts: impl IntoIterator<Item = u32>,
+    seconds: u64,
+    run_case: impl FnOnce(&Path, u32) -> Result<()>,
+) -> Result<()> {
+    if let Some(dir) = std::env::var_os("BLUEVM_BOOT_TMP") {
+        let cpus = std::env::var("BLUEVM_BOOT_CPUS")?.parse()?;
+        let root = Path::new(&dir);
+        eprintln!("Running {test} with {cpus} vCPU(s)");
+        run_case(root, cpus)?;
+        // A test binary also exits successfully if the filter matched nothing.
+        std::fs::write(root.join("passed"), [])?;
+        return Ok(());
+    }
+    for cpus in counts {
+        let root = tempfile::tempdir()?;
+        let mut child = Command::new(std::env::current_exe()?)
+            .args(["--exact", test, "--ignored", "--nocapture"])
+            .env("BLUEVM_BOOT_TMP", root.path())
+            .env("BLUEVM_BOOT_CPUS", cpus.to_string())
+            .spawn()?;
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                ensure!(
+                    status.success() && root.path().join("passed").is_file(),
+                    "{test} failed with {cpus} vCPU(s)"
+                );
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(seconds) {
+                child.kill()?;
+                child.wait()?;
+                anyhow::bail!("{test} timed out with {cpus} vCPU(s)");
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    Ok(())
+}
+
+fn check_boot(config: bluevm_core::Network, lib: bluevm_core::Library, cpus: u32) -> Result<()> {
+    let expect_nic = config.mode == bluevm_core::NetworkMode::Nat;
+    let iso = std::env::var_os("BLUEVM_TEST_ISO").context("BLUEVM_TEST_ISO")?;
+    let vm = lib.create("Live".into(), iso.into(), cpus, 4096, 32, config)?;
+    let mut lease = lib.acquire(vm.id)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut has_pixels = false;
+    let mut check = Instant::now();
+    let log = lease.dir.join(LOG);
+    let network = NetworkSession::new(&lease.vm)?;
+    let result = run(
+        &mut lease,
+        &network,
+        &rx,
+        |data| {
+            if check.elapsed() < Duration::from_millis(500) {
+                return;
+            }
+            check = Instant::now();
+            has_pixels |= data.as_chunks::<4>().0.iter().any(|p| p[..3] != [0; 3]);
+            let output = std::fs::read_to_string(&log).unwrap_or_default();
+            if output.contains("systemd[1]:") || output.contains("Kernel panic") {
+                tx.send(Input::Force).unwrap();
+            }
+        },
+        || {},
+    )?;
+    assert_eq!(result, Exit::Off);
+    let output = std::fs::read_to_string(log)?;
+    let online = format!(
+        "smp: Brought up 1 node, {cpus} CPU{}",
+        if cpus == 1 { "" } else { "s" }
+    );
+    let topo = |name: &str, count: u32| {
+        output.lines().any(|line| {
+            line.split_once(name)
+                .is_some_and(|(_, n)| n.trim().parse::<u32>() == Ok(count))
+        })
+    };
+    ensure!(
+        has_pixels
+            && output.lines().any(|l| l.ends_with(&online))
+            && (cpus == 1
+                || (topo("Max. logical packages:", 1)
+                    && topo("Max. threads per core:", 1)
+                    && topo("Num. cores per package:", cpus)))
+            && output.contains("Run /init")
+            && output.contains("[vda]")
+            && output.contains("[vdb]")
+            && output.contains("virtio_net") == expect_nic
+            && output.contains("[1af4:1000]") == expect_nic
+            && output.contains("systemd[1]:")
+            && !output.contains("Kernel panic"),
+        "Debian live boot failed. Guest serial output follows\n{output}"
+    );
+    Ok(())
+}

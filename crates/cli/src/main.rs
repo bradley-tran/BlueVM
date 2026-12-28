@@ -1,7 +1,8 @@
 use anyhow::{Result, ensure};
 use bluevm_core::{
-    ERROR, Forward, Library, Network, NetworkMode, Vm,
+    DEFAULT_CPUS, ERROR, Forward, Library, MAX_CPUS, Network, NetworkMode, Vm,
     control::{self, Action},
+    cpu_warning,
 };
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -28,6 +29,9 @@ enum Command {
         name: String,
         #[arg(long)]
         iso: PathBuf,
+        /// Number of virtual CPUs (1–8).
+        #[arg(long, default_value_t = DEFAULT_CPUS, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
+        cpus: u32,
         /// RAM in MiB.
         #[arg(long, default_value_t = 4096)]
         memory: u32,
@@ -40,6 +44,16 @@ enum Command {
         /// Forward a localhost TCP port. Repeat for more ports.
         #[arg(long, value_name = "HOST:GUEST")]
         forward: Vec<Forward>,
+    },
+    /// Change CPU count and/or RAM on a stopped VM.
+    Set {
+        name: String,
+        /// Number of virtual CPUs (1–8).
+        #[arg(long, required_unless_present = "memory", value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
+        cpus: Option<u32>,
+        /// RAM in MiB.
+        #[arg(long)]
+        memory: Option<u32>,
     },
     /// Change a stopped VM's network. Omitted forwarding rules are preserved.
     Network {
@@ -93,17 +107,29 @@ fn details(lib: &Library, vm: &Vm) -> serde_json::Value {
     item["last_error"] = json!(std::fs::read_to_string(dir.join(ERROR)).ok());
     item
 }
+fn warn_host(vm: &Vm, json: bool) {
+    if let Some(warning) = cpu_warning(vm.cpus) {
+        if json {
+            eprintln!("{}", json!({"warning":warning}));
+        } else {
+            eprintln!("Warning: {warning}");
+        }
+    }
+}
 fn show(lib: &Library, vm: &Vm, json: bool) {
+    warn_host(vm, json);
     let item = details(lib, vm);
     if json {
         println!("{item}");
         return;
     }
     println!(
-        "{}  [{}]  {}\n1 vCPU   {} MiB   {} GiB\n{}\nInstaller  {}",
+        "{}  [{}]  {}\n{} vCPU{}   {} MiB   {} GiB\n{}\nInstaller  {}",
         vm.name,
         item["state"].as_str().unwrap(),
         vm.id,
+        vm.cpus,
+        if vm.cpus == 1 { "" } else { "s" },
         vm.memory_mib,
         vm.disk_gib,
         lib.dir(vm.id).display(),
@@ -139,6 +165,7 @@ async fn execute(args: Args) -> Result<()> {
         Command::Create {
             name,
             iso,
+            cpus,
             memory,
             disk,
             network,
@@ -147,6 +174,7 @@ async fn execute(args: Args) -> Result<()> {
             let vm = lib.create(
                 name,
                 iso,
+                cpus,
                 memory,
                 disk,
                 Network {
@@ -154,6 +182,10 @@ async fn execute(args: Args) -> Result<()> {
                     forwards: forward,
                 },
             )?;
+            show(&lib, &vm, json)
+        }
+        Command::Set { name, cpus, memory } => {
+            let vm = lib.set_resources(lib.find(&name)?.id, cpus, memory)?;
             show(&lib, &vm, json)
         }
         Command::Network {
@@ -180,18 +212,19 @@ async fn execute(args: Args) -> Result<()> {
                 )
             } else {
                 println!(
-                    "{:<28} {:<10} {:>9} {:>9}   ID",
-                    "NAME", "STATE", "RAM/MiB", "DISK/GiB"
+                    "{:<28} {:<10} {:>5} {:>9} {:>9}   ID",
+                    "NAME", "STATE", "vCPUs", "RAM/MiB", "DISK/GiB"
                 );
                 for vm in machines {
                     println!(
-                        "{:<28} {:<10} {:>9} {:>9}   {}",
+                        "{:<28} {:<10} {:>5} {:>9} {:>9}   {}",
                         vm.name,
                         if lib.busy(vm.id) {
                             "running"
                         } else {
                             "stopped"
                         },
+                        vm.cpus,
                         vm.memory_mib,
                         vm.disk_gib,
                         vm.id
@@ -213,6 +246,7 @@ async fn execute(args: Args) -> Result<()> {
             let id = vm.id;
             let message = match cmd {
                 Command::Start { .. } => {
+                    warn_host(&vm, json);
                     control::start(&lib, id).await?;
                     "Started"
                 }
@@ -291,6 +325,54 @@ async fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_arguments() {
+        let parse = |args: &[&str]| {
+            Args::try_parse_from(["bluevm"].into_iter().chain(args.iter().copied()))
+        };
+        assert!(matches!(
+            parse(&["create", "vm", "--iso", "x"]).unwrap().command,
+            Command::Create { cpus: 2, .. }
+        ));
+        assert!(matches!(
+            parse(&["create", "vm", "--iso", "x", "--cpus", "8"])
+                .unwrap()
+                .command,
+            Command::Create { cpus: 8, .. }
+        ));
+        assert!(matches!(
+            parse(&["set", "vm", "--cpus", "3"]).unwrap().command,
+            Command::Set {
+                cpus: Some(3),
+                memory: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["set", "vm", "--memory", "4096"]).unwrap().command,
+            Command::Set {
+                cpus: None,
+                memory: Some(4096),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["set", "vm", "--cpus", "1", "--memory", "8192"])
+                .unwrap()
+                .command,
+            Command::Set {
+                cpus: Some(1),
+                memory: Some(8192),
+                ..
+            }
+        ));
+        assert!(parse(&["set", "vm"]).is_err());
+        for bad in ["0", "9", "-1", "2.5"] {
+            assert!(parse(&["set", "vm", "--cpus", bad]).is_err());
+            assert!(parse(&["create", "vm", "--iso", "x", "--cpus", bad]).is_err());
+        }
+    }
 
     #[test]
     fn network_arguments() {
