@@ -120,7 +120,7 @@ impl Widget<Msg, Theme, iced::Renderer> for Pointer {
 
 /// Everything the console shows or acts on besides the picture and pointer.
 #[derive(PartialEq)]
-struct Flags([bool; 6], u64, Option<String>);
+struct Flags([bool; 6], u64, Option<String>, NoPicture);
 impl Flags {
     fn read(shared: &Shared) -> Self {
         let display = &shared.display;
@@ -136,6 +136,7 @@ impl Flags {
             .map(|flag| flag.load(Ordering::Acquire)),
             shared.boot.load(Ordering::Acquire),
             shared.saving(),
+            display.no_picture.lock().unwrap().clone(),
         )
     }
 }
@@ -311,6 +312,8 @@ struct Console {
     size: Size,
     scale_factor: f32,
     boot: u64,
+    /// Whether there is a notice in place of the picture.
+    notified: bool,
     fullscreen: bool,
     reveal: bool,
     edge: Option<Instant>,
@@ -349,6 +352,7 @@ impl Console {
             size: Size::ZERO,
             scale_factor: 1.,
             boot: 0,
+            notified: false,
             fullscreen: false,
             reveal: false,
             edge: None,
@@ -491,10 +495,12 @@ impl Console {
             }
         }
     }
-    /// Boot menus wait only a few seconds. With UEFI firmware, they get the
-    /// keyboard without a click, until the guest has a driver for the tablet.
-    fn focus_boot_menu(&mut self) {
-        if self.active && self.shared.uefi && !self.seamless && !self.manual {
+    /// Boot menus wait only a few seconds, and nothing but the console can show
+    /// some questions. Both get the keyboard without a click, until the guest
+    /// has a driver for the tablet.
+    fn focus_early(&mut self) {
+        let early = self.shared.uefi || self.notified;
+        if self.active && early && !self.seamless && !self.manual {
             self.focused = true;
         }
     }
@@ -546,8 +552,11 @@ impl Console {
             self.boot = boot;
         }
         self.sync_mode();
-        if started {
-            self.focus_boot_menu();
+        let notified = self.notice().is_some();
+        let asked = notified && !self.notified;
+        self.notified = notified;
+        if started || asked {
+            self.focus_early();
         }
         let latest = self.shared.frame.lock().unwrap().clone();
         if let Some(f) = latest {
@@ -773,7 +782,7 @@ impl Console {
             }
             Msg::Event(Event::Window(window::Event::Focused)) => {
                 self.active = true;
-                self.focus_boot_menu();
+                self.focus_early();
             }
             Msg::Event(Event::Window(window::Event::Unfocused)) => {
                 self.release();
@@ -848,6 +857,21 @@ impl Console {
         }
         Task::none()
     }
+    /// What to show in place of the picture: the question of the guest, if it
+    /// has one, and what to do.
+    fn notice(&self) -> Option<(Option<String>, &'static str)> {
+        match self.shared.display.no_picture.lock().unwrap().clone() {
+            NoPicture::Fine => None,
+            NoPicture::Late => Some((
+                None,
+                "The guest has not started its display yet. If its disk is encrypted, it may be waiting for the password. Type it and press Enter.",
+            )),
+            NoPicture::Question(question) => Some((
+                Some(question),
+                "The guest has not started its display yet, so it cannot show what you type. Press Enter after your answer.",
+            )),
+        }
+    }
     fn view(&self, _: window::Id) -> Element<'_, Msg> {
         let screen: Element<'_, Msg> = match &self.frame {
             Some(frame) => {
@@ -876,6 +900,19 @@ impl Console {
                 .center(Fill)
                 .into(),
         };
+        let notice = self.notice().map(|(question, hint)| {
+            let question = question.map(|q| text(q).size(18).font(iced::Font::MONOSPACE));
+            container(
+                column![]
+                    .push(question)
+                    .push(text(hint).size(14))
+                    .spacing(16)
+                    .align_x(iced::Alignment::Center),
+            )
+            .padding(24)
+            .center(Fill)
+        });
+        let screen = stack![screen].push(notice);
         let hide = self.anchor.is_some() || (self.seamless && self.pointer.is_some());
         let area = mouse_area(
             container(screen)
@@ -1070,9 +1107,46 @@ mod tests {
             *shared.display.snapshot.lock().unwrap() = LiveSnapshot::Saving(7);
             assert!(told().await);
             assert!(!told().await);
+            *shared.display.no_picture.lock().unwrap() = NoPicture::Late;
+            assert!(told().await);
+            assert!(!told().await);
             shared.done.store(true, Ordering::Release);
             assert!(told().await && told().await);
         });
+    }
+
+    #[test]
+    fn the_console_shows_what_a_guest_without_a_picture_asks() {
+        let (ui, _rx) = console();
+        assert!(ui.notice().is_none());
+        let waits = |state| *ui.shared.display.no_picture.lock().unwrap() = state;
+        waits(NoPicture::Late);
+        assert!(ui.notice().unwrap().0.is_none());
+        waits(NoPicture::Question("Password:".into()));
+        assert_eq!(ui.notice().unwrap().0.as_deref(), Some("Password:"));
+    }
+
+    #[test]
+    fn a_question_gets_the_keyboard_without_a_click() {
+        let (mut ui, _rx) = console();
+        ui.shared
+            .display
+            .tablet_ready
+            .store(false, Ordering::Release);
+        ui.active = true;
+        let _ = ui.tick();
+        assert!(!ui.seamless && !ui.focused);
+        let waits = |ui: &Console, state| *ui.shared.display.no_picture.lock().unwrap() = state;
+        waits(&ui, NoPicture::Late);
+        let _ = ui.tick();
+        assert!(ui.focused);
+        // Not again after Right Ctrl.
+        ui.release();
+        waits(&ui, NoPicture::Question("Password:".into()));
+        let _ = ui.tick();
+        assert!(!ui.focused);
+        let _ = ui.update(Msg::Event(Event::Window(window::Event::Focused)));
+        assert!(ui.focused);
     }
 
     #[test]

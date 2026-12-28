@@ -23,6 +23,13 @@ fn firmware() -> Firmware {
     std::env::var("BLUEVM_TEST_FIRMWARE").map_or(Firmware::Direct, |name| name.parse().unwrap())
 }
 
+/// `BLUEVM_TEST_SECURITY=on` gives them a TPM and Secure Boot as well.
+fn security() -> Option<bool> {
+    std::env::var("BLUEVM_TEST_SECURITY")
+        .ok()
+        .map(|on| on == "on")
+}
+
 /// Lets a guest with UEFI firmware write its kernel's messages to the serial
 /// port, where other guests have them.
 fn kernel_log() -> Vec<String> {
@@ -719,6 +726,8 @@ fn check_boot(
         None,
         installer == InstallerId::Other,
         firmware(),
+        security(),
+        security(),
         bluevm_core::Resources {
             cpus,
             memory_mib: None,

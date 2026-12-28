@@ -12,7 +12,7 @@ use crate::{
     vcpu::{self, Host, Vcpu},
 };
 use anyhow::{Context, Result};
-use bluevm_core::{Firmware, Lease, Snapshot};
+use bluevm_core::{Lease, Snapshot, secret::Key};
 use serde::{Deserialize, Serialize};
 use std::{fs, sync::Arc, time::Instant};
 
@@ -68,6 +68,9 @@ pub struct Saver<'a> {
     pub board: &'a mut Board,
     pub lease: &'a mut Lease,
     pub origin: &'a Origin,
+    /// Created in advance, because a suspend can happen while Windows signs
+    /// the user out.
+    pub key: &'a mut Option<Key>,
     /// For the worker of the disk, if it has to open again.
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -141,6 +144,7 @@ impl Saver<'_> {
             board,
             lease,
             origin,
+            key,
             ..
         } = self;
         let path = lease.new_state_file()?;
@@ -159,14 +163,14 @@ impl Saver<'_> {
             hyper_v,
             board: board.save()?,
         };
-        let format = match lease.vm.firmware() {
-            _ if lease.vm.windows.is_some() => state::WINDOWS,
-            Firmware::Direct => state::DIRECT,
-            Firmware::Uefi => state::UEFI,
+        // The next state needs another key.
+        let key = match key.take() {
+            Some(key) => key,
+            None => Key::create().context("encrypt the memory")?,
         };
         let blobs = board.pci.blobs();
-        let result = state::write(&path, format, machine.image(), &blobs, saved, progress)
-            .and_then(|bytes| {
+        let result =
+            state::write(&path, &key, machine.image(), &blobs, saved, progress).and_then(|bytes| {
                 // Find out now whether the configuration can still be written,
                 // while the disk is open.
                 lease.save()?;
@@ -193,7 +197,8 @@ impl Saver<'_> {
     fn run_on(&mut self, bytes: u64) -> Result<Option<anyhow::Error>> {
         let result = (|| {
             if let Some(vars) = self.lease.vars() {
-                self.board.move_vars(&vars)?;
+                self.board
+                    .move_firmware(&vars, self.lease.tpm().as_deref())?;
             }
             let disk = self.lease.disk()?;
             self.board.pci.attach_disk(disk, self.wake.clone())?;

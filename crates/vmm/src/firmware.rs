@@ -5,9 +5,11 @@ use crate::{
     flash::{self, Flash},
     fwcfg::FwCfg,
     machine::{HIGH_BASE, LOW_LIMIT, Machine, Ram},
+    pci::restore,
     tables,
+    tpm::{SavedTpm, Tpm},
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use bluevm_core::{GUEST_SHARE_ROOT, SHARE_TAG};
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::Path};
@@ -21,49 +23,75 @@ const MENU_WAIT_MS: u16 = 2000;
 pub struct Firmware {
     pub config: FwCfg,
     pub flash: Flash,
+    pub tpm: Option<Tpm>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct SavedFirmware {
     config: FwCfg,
     flash: flash::Command,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tpm: Option<SavedTpm>,
 }
 
 impl Firmware {
-    /// Prepare the machine to start with these variables. The guest finds
-    /// `strings` in its SMBIOS tables.
+    /// Prepare the machine to start with these variables and this TPM. The
+    /// guest finds `strings` in its SMBIOS tables.
     pub fn start(
         m: &Machine,
         vars: &Path,
+        tpm: Option<&Path>,
         windows: Option<[u8; 16]>,
         strings: &[String],
     ) -> Result<Self> {
         let flash = Flash::load(&m.ram, CODE, vars)?;
         m.enter_firmware()?;
         Ok(Self {
-            config: config(m, windows, strings),
+            config: config(m, windows, tpm.is_some(), strings),
             flash,
+            tpm: tpm.map(Tpm::start).transpose()?,
         })
     }
 
     /// For a machine whose memory was restored. `restore` does the rest.
-    pub fn resume(ram: &Ram, vars: &Path) -> Result<Self> {
+    pub fn resume(ram: &Ram, vars: &Path, tpm: Option<&Path>) -> Result<Self> {
         Ok(Self {
             config: FwCfg::default(),
             flash: Flash::resume(ram, vars)?,
+            tpm: tpm.map(Tpm::start).transpose()?,
         })
+    }
+
+    /// Bring everything to the drive. The guest must not run.
+    pub fn sync(&mut self, ram: &Ram) -> Result<()> {
+        if let Some(tpm) = &mut self.tpm {
+            tpm.quiesce();
+        }
+        self.flash.sync(ram)
+    }
+
+    /// Use these copies of the files from now on.
+    pub fn move_to(&mut self, vars: &Path, tpm: Option<&Path>) -> Result<()> {
+        self.flash.move_to(vars)?;
+        match (&mut self.tpm, tpm) {
+            (Some(tpm), Some(path)) => tpm.move_to(path),
+            (None, None) => Ok(()),
+            _ => bail!("the TPM was turned on or off while the VM was running"),
+        }
     }
 
     pub fn save(&self) -> SavedFirmware {
         SavedFirmware {
             config: self.config.clone(),
             flash: self.flash.save(),
+            tpm: self.tpm.as_ref().map(Tpm::save),
         }
     }
 
-    pub fn restore(&mut self, saved: SavedFirmware) {
+    pub fn restore(&mut self, saved: SavedFirmware) -> Result<()> {
         self.config = saved.config;
         self.flash.restore(saved.flash);
+        restore(&mut self.tpm, saved.tpm, Tpm::restore)
     }
 }
 
@@ -88,7 +116,7 @@ pub fn prepare(vars: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn config(m: &Machine, windows: Option<[u8; 16]>, strings: &[String]) -> FwCfg {
+fn config(m: &Machine, windows: Option<[u8; 16]>, tpm: bool, strings: &[String]) -> FwCfg {
     let low = m.ram.len.min(LOW_LIMIT);
     let mut e820 = Vec::new();
     for (address, len, kind) in [
@@ -114,7 +142,7 @@ fn config(m: &Machine, windows: Option<[u8; 16]>, strings: &[String]) -> FwCfg {
         ("etc/boot-menu-wait", MENU_WAIT_MS.to_le_bytes().to_vec()),
         ("bootorder", order.to_vec()),
     ];
-    files.extend(tables::files(m.ram.len, m.cpus, windows, strings));
+    files.extend(tables::files(m.ram.len, m.cpus, windows, tpm, strings));
     FwCfg::new(m.cpus, files)
 }
 

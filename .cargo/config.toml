@@ -1,0 +1,5 @@
+# The TPM library has an `assert` where it reports an internal failure, for
+# example a drive that takes no more writes. That would end the whole VM. A TPM
+# with such a failure only stops working until the next start.
+[env]
+CFLAGS_x86_64_pc_windows_msvc = "-DNDEBUG"

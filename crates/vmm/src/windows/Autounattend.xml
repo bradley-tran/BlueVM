@@ -1,20 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Windows Setup reads this file from a CD that BlueVM generates. It only
-     skips the checks for a TPM and Secure Boot, and starts the scripts next to
-     it. Everything else is up to the person who installs Windows. -->
+     starts the scripts next to it. In a VM without a TPM or Secure Boot, it also
+     skips Setup's check for them. Everything else is up to the person who
+     installs Windows. Without settings for windowsPE, Setup would ignore the
+     whole file. -->
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
   <settings pass="windowsPE">
     <component name="Microsoft-Windows-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
       <RunSynchronous>
-        <RunSynchronousCommand wcm:action="add">
-          <Order>1</Order>
-          <Path>reg.exe add HKLM\SYSTEM\Setup\LabConfig /v BypassTPMCheck /t REG_DWORD /d 1 /f</Path>
-        </RunSynchronousCommand>
-        <RunSynchronousCommand wcm:action="add">
-          <Order>2</Order>
-          <Path>reg.exe add HKLM\SYSTEM\Setup\LabConfig /v BypassSecureBootCheck /t REG_DWORD /d 1 /f</Path>
-        </RunSynchronousCommand>
-      </RunSynchronous>
+@CHECKS@      </RunSynchronous>
     </component>
   </settings>
   <settings pass="specialize">

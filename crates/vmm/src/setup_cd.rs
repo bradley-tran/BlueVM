@@ -21,6 +21,8 @@ const FILES: [(&str, &str); 3] = [
     ),
     ("bluevm-tools.cmd", include_str!("windows/bluevm-tools.cmd")),
 ];
+const SKIP_CHECKS: &str = include_str!("windows/skip-checks.xml");
+const KEEP_CHECKS: &str = include_str!("windows/keep-checks.xml");
 
 /// The name of the host's time zone, as `tzutil` in the guest expects it.
 fn time_zone() -> String {
@@ -38,12 +40,21 @@ fn time_zone() -> String {
     name
 }
 
-fn files(time_zone: &str) -> [(&'static str, Vec<u8>); 3] {
-    FILES.map(|(name, text)| (name, text.replace("@TIME_ZONE@", time_zone).into_bytes()))
+fn files(time_zone: &str, skip_checks: bool) -> [(&'static str, Vec<u8>); 3] {
+    let checks = if skip_checks {
+        SKIP_CHECKS
+    } else {
+        KEEP_CHECKS
+    };
+    FILES.map(|(name, text)| {
+        let text = text.replace("@TIME_ZONE@", time_zone);
+        (name, text.replace("@CHECKS@", checks).into_bytes())
+    })
 }
 
-/// The CD as a temporary file, which goes away together with its handle.
-pub fn file() -> Result<File> {
+/// The CD as a temporary file, which goes away together with its handle. Setup
+/// needs the last answer for a VM without a TPM or Secure Boot.
+pub fn file(skip_checks: bool) -> Result<File> {
     static NUMBER: AtomicU32 = AtomicU32::new(0);
     let number = NUMBER.fetch_add(1, Ordering::Relaxed);
     let name = format!("bluevm-setup-{}-{number}.iso", std::process::id());
@@ -56,7 +67,7 @@ pub fn file() -> Result<File> {
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
         .open(path)
         .context("create the CD for Windows Setup")?;
-    file.write_all(&build("BLUEVM", &files(&time_zone())))?;
+    file.write_all(&build("BLUEVM", &files(&time_zone(), skip_checks)))?;
     Ok(file)
 }
 
@@ -195,10 +206,10 @@ mod tests {
 
     #[test]
     fn our_reader_finds_the_files() {
-        let files = files(&time_zone());
+        let files = files(&time_zone(), true);
         let image = build("BLUEVM", &files);
         assert!(image.len().is_multiple_of(SECTOR));
-        let file = file().unwrap();
+        let file = file(true).unwrap();
         assert_eq!(file.metadata().unwrap().len(), image.len() as u64);
         let iso = bluevm_core::iso::Iso::open(&file).unwrap();
         assert_eq!(iso.label(), "BLUEVM");
@@ -215,5 +226,20 @@ mod tests {
         // The records of a directory must not cross its only sector.
         assert_eq!(image[24 * SECTOR - 1], 0);
         assert_eq!(image[25 * SECTOR - 1], 0);
+    }
+
+    #[test]
+    fn setup_only_skips_checks_that_would_fail() {
+        for skip in [false, true] {
+            let answers = String::from_utf8(files("UTC", skip)[0].1.clone()).unwrap();
+            assert_eq!(answers.contains("LabConfig"), skip);
+            // Setup ignores a file without settings for its first phase.
+            assert!(answers.contains("<settings pass=\"windowsPE\">"));
+            let commands = answers.matches("<RunSynchronousCommand ").count();
+            assert_eq!(commands, if skip { 3 } else { 2 });
+            let ends = answers.matches("</RunSynchronousCommand>").count();
+            assert_eq!(ends, commands);
+            assert!(!answers.contains('@'));
+        }
     }
 }

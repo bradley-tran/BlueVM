@@ -1,3 +1,5 @@
+// OpenSSL comes without the debug information that its objects name.
+#![allow(linker_messages)]
 #![windows_subsystem = "windows"]
 mod console;
 mod session;
@@ -7,7 +9,9 @@ use bluevm_core::{
     Resolution, Uuid,
     control::{self, Action, Request},
 };
-use bluevm_vmm::{CursorUpdate, DisplayState, Exit, Input, LiveSnapshot, Reclaim, Rect, Started};
+use bluevm_vmm::{
+    CursorUpdate, DisplayState, Exit, Input, LiveSnapshot, NoPicture, Reclaim, Rect, Started,
+};
 use bytes::Bytes;
 use std::{
     fs::{self, File},

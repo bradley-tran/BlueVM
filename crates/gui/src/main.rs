@@ -6,7 +6,8 @@ use anyhow::{Context, Result};
 use bluevm_core::{
     AudioMode, Candidate, ClipboardMode, DEFAULT_CPUS, Detected, DisplayMode, Edit, Firmware,
     Forward, GUEST_SHARE_ROOT, INSTALLERS, InstallerId, Library, MAX_SHARES, Network, NetworkMode,
-    Protocol, Resolution, Resources, ShareAccess, SharedFolder, Uuid, Vm,
+    Protocol, Resolution, Resources, Security, ShareAccess, SharedFolder, Snapshot, Unreadable,
+    Uuid, Vm,
     control::{self, Action, Applied, State},
     suggest_share_name, validate_shares, windows,
 };
@@ -99,6 +100,13 @@ struct Item {
     error: Option<String>,
     /// Bytes that the VM takes on the host.
     used: Option<u64>,
+    /// Snapshots whose memory an older version has saved.
+    unencrypted: Vec<Uuid>,
+}
+#[derive(Debug, Clone, Default)]
+struct Inventory {
+    items: Vec<Item>,
+    unreadable: Vec<Unreadable>,
 }
 #[derive(Debug, Clone)]
 struct ShareDraft {
@@ -132,6 +140,8 @@ struct Form {
     allow_unverified: bool,
     firmware: Firmware,
     firmware_edited: bool,
+    security: Security,
+    security_edited: bool,
     ram_edited: bool,
     cpus: u32,
     cpus_edited: bool,
@@ -168,6 +178,9 @@ impl Form {
             self.firmware = self
                 .detected()
                 .map_or_else(Firmware::default, Detected::firmware);
+        }
+        if !self.security_edited {
+            self.security = Security::suggested(windows);
         }
         if !self.ram_edited {
             let installer = self.installer().unwrap_or_default();
@@ -268,6 +281,8 @@ impl Default for Form {
             allow_unverified: false,
             firmware: Firmware::default(),
             firmware_edited: false,
+            security: Security::default(),
+            security_edited: false,
             ram_edited: false,
             cpus: DEFAULT_CPUS,
             cpus_edited: false,
@@ -295,6 +310,8 @@ struct App {
     page: Page,
     appearance: Appearance,
     items: Vec<Item>,
+    /// VMs that this version cannot use.
+    unreadable: Vec<Unreadable>,
     selection: Option<Uuid>,
     search: String,
     form: Form,
@@ -319,7 +336,7 @@ enum Msg {
     CancelClone,
     Tick,
     Refresh,
-    Loaded(Result<Vec<Item>, String>),
+    Loaded(Result<Inventory, String>),
     Select(Uuid),
     Search(String),
     Preview(Uuid, Option<image::Handle>),
@@ -333,6 +350,7 @@ enum Msg {
     Drivers(String),
     AllowUnverified(bool),
     Firmware(Firmware),
+    Security(Security),
     Download(&'static str),
     Cpus(u32),
     Display(DisplayMode),
@@ -435,6 +453,7 @@ impl App {
             page: Page::Home,
             appearance: Appearance::System,
             items: vec![],
+            unreadable: vec![],
             selection: None,
             search: String::new(),
             form: Form::default(),
@@ -460,12 +479,24 @@ impl App {
             ]),
         )
     }
-    fn matching(&self) -> impl Iterator<Item = &Item> {
+    fn matching(&self) -> (Vec<&Item>, Vec<&Unreadable>) {
         let needle = self.search.trim().to_lowercase();
-        self.items.iter().filter(move |i| {
-            i.vm.name.to_lowercase().contains(&needle)
-                || i.vm.guest_name().to_lowercase().contains(&needle)
-        })
+        let matches = |text: &str| text.to_lowercase().contains(&needle);
+        let items = self.items.iter();
+        let unreadable = self.unreadable.iter();
+        (
+            items
+                .filter(|i| matches(&i.vm.name) || matches(i.vm.guest_name()))
+                .collect(),
+            unreadable.filter(|vm| matches(&vm.label())).collect(),
+        )
+    }
+    /// Whether another VM has this name, also one that cannot be used.
+    fn is_taken(&self, name: &str, own: Option<Uuid>) -> bool {
+        let same = |other: &str| other.to_lowercase() == name.to_lowercase();
+        let mut items = self.items.iter().filter(|i| Some(i.vm.id) != own);
+        let mut names = self.unreadable.iter().filter_map(|vm| vm.name.as_deref());
+        items.any(|i| same(&i.vm.name)) || names.any(same)
     }
     fn name_error(&self) -> Option<String> {
         if let Err(e) = bluevm_core::validate_name(&self.form.name) {
@@ -476,15 +507,17 @@ impl App {
             Page::Edit | Page::EditRunning => self.selection,
             _ => None,
         };
-        if self.items.iter().any(|i| {
-            Some(i.vm.id) != own && i.vm.name.to_lowercase() == self.form.name.to_lowercase()
-        }) {
+        if self.is_taken(&self.form.name, own) {
             return Some("A VM with this name already exists.".into());
         }
         None
     }
     fn selected(&self) -> Option<&Item> {
         self.items.iter().find(|i| Some(i.vm.id) == self.selection)
+    }
+    fn selected_unreadable(&self) -> Option<&Unreadable> {
+        let mut all = self.unreadable.iter();
+        all.find(|vm| Some(vm.id) == self.selection)
     }
     fn clone_name(&self, source: &str) -> String {
         for n in 1.. {
@@ -495,11 +528,7 @@ impl App {
             };
             let stem = &source[..source.floor_char_boundary((64 - suffix.len()).min(source.len()))];
             let name = format!("{}{suffix}", stem.trim_end());
-            if !self
-                .items
-                .iter()
-                .any(|item| item.vm.name.to_lowercase() == name.to_lowercase())
-            {
+            if !self.is_taken(&name, None) {
                 return name;
             }
         }
@@ -593,31 +622,41 @@ impl App {
                 self.loading = true;
                 return Task::perform(
                     async {
-                        let (lib, mut items) = blocking(|| {
+                        let (lib, mut found) = blocking(|| {
                             let lib = Library::open()?;
-                            let items = lib
-                                .list()?
+                            let found = lib.list()?;
+                            let items = found.vms;
+                            let items = items
                                 .into_iter()
                                 .map(|vm| {
                                     let error = std::fs::read_to_string(
                                         lib.dir(vm.id).join(bluevm_core::ERROR),
                                     )
                                     .ok();
+                                    let old = |s: &&Snapshot| {
+                                        let memory = s.memory.as_ref();
+                                        memory.is_some_and(|memory| {
+                                            memory.is_unencrypted(&lib.dir(vm.id)).unwrap_or(false)
+                                        })
+                                    };
+                                    let old = vm.snapshots().iter().filter(old);
                                     Item {
+                                        unencrypted: old.map(|s| s.id).collect(),
                                         used: lib.disk_usage(vm.id).ok(),
                                         vm,
                                         state: State::Stopped,
                                         error,
                                     }
                                 })
-                                .collect::<Vec<_>>();
-                            Ok((lib, items))
+                                .collect();
+                            let unreadable = found.unreadable;
+                            Ok((lib, Inventory { items, unreadable }))
                         })
                         .await?;
-                        for item in &mut items {
+                        for item in &mut found.items {
                             item.state = control::state(&lib, item.vm.id).await;
                         }
-                        Ok(items)
+                        Ok(found)
                     },
                     Msg::Loaded,
                 );
@@ -628,18 +667,24 @@ impl App {
                 if std::mem::take(&mut self.reload) {
                     return self.update(Msg::Refresh);
                 }
-                self.items = match result {
-                    Ok(items) => items,
+                match result {
+                    Ok(found) => {
+                        self.items = found.items;
+                        self.unreadable = found.unreadable;
+                    }
                     Err(e) => {
                         self.error = Some(e);
                         return Task::none();
                     }
-                };
+                }
                 if self.selected().is_none() {
                     if self.page != Page::Create {
                         self.page = Page::Home
                     }
-                    self.selection = self.items.first().map(|i| i.vm.id);
+                    if self.selected_unreadable().is_none() {
+                        let first = self.items.first().map(|i| i.vm.id);
+                        self.selection = first.or(self.unreadable.first().map(|vm| vm.id));
+                    }
                     self.preview = None;
                 }
                 if let Some(item) = self.selected()
@@ -748,6 +793,8 @@ impl App {
                         allow_unverified: i.vm.custom_iso.is_some(),
                         firmware: i.vm.firmware(),
                         firmware_edited: true,
+                        security: i.vm.security(),
+                        security_edited: true,
                         ram_edited: true,
                         cpus: i.vm.cpus,
                         cpus_edited: true,
@@ -853,6 +900,10 @@ impl App {
             Msg::Firmware(v) => {
                 self.form.firmware_edited = true;
                 self.form.firmware = v;
+            }
+            Msg::Security(v) => {
+                self.form.security_edited = true;
+                self.form.security = v;
             }
             Msg::Cpus(v) => {
                 self.form.cpus_edited = true;
@@ -1027,12 +1078,15 @@ impl App {
                                     let disk = form.disk_size()?;
                                     let drivers =
                                         form.is_windows().then(|| form.drivers.trim().into());
+                                    let uefi = form.firmware == Firmware::Uefi;
                                     let vm = lib.create(
                                         form.name,
                                         form.iso.into(),
                                         drivers,
                                         form.allow_unverified,
                                         form.firmware,
+                                        uefi.then_some(form.security.tpm),
+                                        uefi.then_some(form.security.secure_boot),
                                         Resources {
                                             memory_mib: form
                                                 .ram_edited
@@ -1078,6 +1132,7 @@ impl App {
                                     lib.settings(
                                         id,
                                         resources,
+                                        form.security,
                                         disk,
                                         (vm.iso != iso).then_some(iso),
                                         vm.windows.is_some_and(new).then_some(drivers),

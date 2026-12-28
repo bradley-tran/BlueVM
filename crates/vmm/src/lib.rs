@@ -1,4 +1,6 @@
 //! Windows Hypervisor Platform backend.
+// OpenSSL comes without the debug information that its objects name.
+#![cfg_attr(test, allow(linker_messages))]
 mod agent;
 mod ahci;
 mod audio;
@@ -16,12 +18,14 @@ mod fwcfg;
 mod gpu;
 mod hda;
 mod ioapic;
+mod keys;
 mod machine;
 mod mmio;
 mod net;
 mod partition;
 mod pci;
 mod q35;
+mod question;
 mod rng;
 mod serial;
 mod setup_cd;
@@ -34,6 +38,7 @@ mod suspend;
 mod tables;
 mod tablet;
 mod topology;
+mod tpm;
 mod udp;
 mod vcpu;
 mod vdagent;
@@ -44,7 +49,8 @@ pub use agent::Reclaim;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 pub use audio::AudioSession;
 use bluevm_core::{
-    Desktop, Disk, DisplayMode, ERROR, Edit, Firmware, InventoryError, LOG, Lease, Vm,
+    Desktop, Disk, DisplayMode, ERROR, Edit, Firmware, InventoryError, LOG, Lease, Security, Vm,
+    secret::Key,
     windows::{self, Patch},
 };
 pub use clipboard::ClipboardSession;
@@ -56,9 +62,11 @@ use machine::Machine;
 pub use machine::{doctor, hyper_v_features, smoke_test};
 pub use net::NetworkSession;
 use pci::Drives;
+pub use question::NoPicture;
 pub use share::ShareSession;
 use std::{
     fs::File,
+    path::Path,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, TryLockError,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -82,6 +90,7 @@ pub struct DisplayState {
     pub suspending: AtomicU32,
     pub reclaim: Mutex<Reclaim>,
     pub snapshot: Mutex<LiveSnapshot>,
+    pub no_picture: Mutex<NoPicture>,
 }
 impl Default for DisplayState {
     fn default() -> Self {
@@ -94,6 +103,7 @@ impl Default for DisplayState {
             suspending: 0.into(),
             reclaim: Default::default(),
             snapshot: Default::default(),
+            no_picture: Default::default(),
         }
     }
 }
@@ -318,7 +328,7 @@ fn boot(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, Origi
                 let _ = std::fs::write(
                     lease.dir.join(ERROR),
                     format!(
-                        "{reason} BlueVM started the installer again. Complete the installation without encryption."
+                        "{reason} BlueVM started the installer again. Complete the installation. If you encrypt the disk, /boot has to stay unencrypted."
                     ),
                 );
             }
@@ -355,7 +365,11 @@ fn set_installed(lease: &mut Lease) -> Result<()> {
 }
 
 /// What is in the DVD drives of a Windows guest.
-fn discs(iso: Option<File>, drivers: Option<File>) -> Result<Vec<(File, Vec<Patch>)>> {
+fn discs(
+    iso: Option<File>,
+    drivers: Option<File>,
+    security: Security,
+) -> Result<Vec<(File, Vec<Patch>)>> {
     let mut discs = Vec::new();
     if let Some(iso) = iso {
         let patches = windows::boot_without_prompt(&iso).unwrap_or_else(|error| {
@@ -366,7 +380,7 @@ fn discs(iso: Option<File>, drivers: Option<File>) -> Result<Vec<(File, Vec<Patc
     }
     if let Some(drivers) = drivers {
         discs.push((drivers, Vec::new()));
-        discs.push((setup_cd::file()?, Vec::new()));
+        discs.push((setup_cd::file(!security.is_complete())?, Vec::new()));
     }
     Ok(discs)
 }
@@ -375,6 +389,7 @@ fn discs(iso: Option<File>, drivers: Option<File>) -> Result<Vec<(File, Vec<Patc
 /// which is only attached until then.
 fn boot_uefi(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, Origin)> {
     let vars = lease.vars().context("the VM has no UEFI variables")?;
+    let tpm = lease.tpm();
     let disk = Arc::new(lease.disk()?);
     if lease.vm.expand {
         partition::restore(&disk)?;
@@ -410,6 +425,7 @@ fn boot_uefi(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, 
         tracing::warn!("{note}");
         let _ = std::fs::write(lease.dir.join(ERROR), note);
     }
+    apply_secure_boot(lease, &vars)?;
     let drivers = match &lease.vm.windows {
         Some(windows) if !windows.ready => match bluevm_core::open_drivers(&windows.drivers) {
             Ok(file) => Some(file),
@@ -431,7 +447,7 @@ fn boot_uefi(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, 
         Some(_) => (
             Platform::HyperV(hyper_v_features()?),
             Drives::Sata {
-                dvds: discs(iso, drivers)?,
+                dvds: discs(iso, drivers, lease.vm.security())?,
                 installing: !installed,
             },
         ),
@@ -447,10 +463,39 @@ fn boot_uefi(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, 
     };
     #[cfg(test)]
     let strings = [strings, tests::STRINGS.with_borrow(Clone::clone)].concat();
-    let firmware = firmware::Firmware::start(&machine, &vars, id, &strings)?;
+    let firmware = firmware::Firmware::start(&machine, &vars, tpm.as_deref(), id, &strings)?;
     sessions.use_firmware(vm, &mut board, &machine, firmware);
     machine.remap(board.mappings().unwrap_or_default())?;
     Ok((machine, board, origin))
+}
+
+/// Turn Secure Boot on or off in the variables as the VM's settings say.
+fn apply_secure_boot(lease: &Lease, vars: &Path) -> Result<()> {
+    let on = lease.vm.security().secure_boot;
+    let mut contents = std::fs::read(vars).context("read the UEFI variables")?;
+    match keys::switch(&mut contents, on, lease.vm.windows.is_some()) {
+        Ok(true) => lease.replace_vars(&contents),
+        Ok(false) => Ok(()),
+        // Without Secure Boot, the firmware can do with them what it wants.
+        Err(error) if !on => {
+            tracing::warn!("cannot read the UEFI variables: {error:#}");
+            Ok(())
+        }
+        Err(error) => Err(error.context("cannot turn on Secure Boot in the UEFI variables")),
+    }
+}
+
+/// The menu of the firmware can also turn Secure Boot on or off. The settings
+/// show what is true after the VM has stopped.
+fn note_secure_boot(lease: &mut Lease) -> Result<()> {
+    let Some(vars) = lease.vars() else {
+        return Ok(());
+    };
+    let security = Security {
+        secure_boot: keys::is_on(&std::fs::read(vars)?)?,
+        ..lease.vm.security()
+    };
+    lease.set_security(security)
 }
 
 /// Let the guest's root use the whole disk after the disk has grown. Returns
@@ -518,7 +563,7 @@ fn resume(
     machine.partition.suspend_time()?;
     let (saved, blobs) = reader.load(machine.image())?;
     let firmware = vars
-        .map(|vars| firmware::Firmware::resume(&machine.ram, &vars))
+        .map(|vars| firmware::Firmware::resume(&machine.ram, &vars, lease.tpm().as_deref()))
         .transpose()?;
     // Opening a disk can already change its file, so this comes last.
     let disk = lease.disk()?;
@@ -534,7 +579,7 @@ fn resume(
             None => Drives::Virtio(iso),
             Some(_) => Drives::Sata {
                 installing: iso.is_some(),
-                dvds: discs(iso, drivers)?,
+                dvds: discs(iso, drivers, lease.vm.security())?,
             },
         };
         let mut board = sessions.board(lease, &machine, disk, drives, shares)?;
@@ -681,7 +726,14 @@ pub fn run(
         }
     }
     let mut started = Started::New;
+    let mut key = None;
     let result = loop {
+        if key.is_none() {
+            // Without one, a suspend tries it again.
+            key = Key::create()
+                .inspect_err(|error| tracing::warn!("no key for the memory: {error:#}"))
+                .ok();
+        }
         let (exit, stopped) = cpu::run(
             &machine,
             board,
@@ -703,6 +755,7 @@ pub fn run(
             board: &mut board,
             lease: &mut lease,
             origin: &origin,
+            key: &mut key,
             wake,
         };
         if exit == Exit::Snapshot {
@@ -768,10 +821,14 @@ pub fn run(
     display.tablet_ready.store(false, Ordering::Release);
     display.gpu_ready.store(false, Ordering::Release);
     display.clipboard_ready.store(false, Ordering::Release);
+    *lock(&display.no_picture) = NoPicture::Fine;
     display.cancel_requests();
     let has_tools = board.pci.serial.agent_answered();
     board.close(&machine.ram)?;
     let mut lease = lock(lease);
+    if let Err(error) = note_secure_boot(&mut lease) {
+        tracing::warn!("cannot tell whether Secure Boot is on: {error:#}");
+    }
     if let Some(windows) = lease.vm.windows.as_mut().filter(|w| has_tools && !w.ready) {
         // It has all drivers, so the next start needs no DVDs.
         windows.ready = true;
