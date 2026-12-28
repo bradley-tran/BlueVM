@@ -1,8 +1,8 @@
 use anyhow::{Result, ensure};
 use bluevm_core::{
-    AudioMode, ClipboardMode, DEFAULT_CPUS, DISCARD_WARNING, DisplayMode, ERROR, Edit, Forward,
-    GUEST_SHARE_ROOT, INSTALLERS, Library, MAX_CPUS, Network, NetworkMode, Resolution, Resources,
-    SharedFolder, UNVERIFIED_WARNING, Vm,
+    AudioMode, ClipboardMode, DEFAULT_CPUS, DISCARD_WARNING, DisplayMode, ERROR, Edit, Firmware,
+    Forward, GUEST_SHARE_ROOT, INSTALLERS, Library, MAX_CPUS, Network, NetworkMode, Resolution,
+    Resources, SharedFolder, UEFI_WARNING, UNVERIFIED_WARNING, Vm,
     control::{self, Action, Applied},
     cpu_warning, size_label,
 };
@@ -51,6 +51,9 @@ enum Command {
         /// Use a Linux ISO that is not listed by `images`.
         #[arg(long)]
         allow_unverified: bool,
+        /// Start Linux directly, or let UEFI firmware start what the disk has. Cannot change later.
+        #[arg(long, default_value = "direct", value_name = "direct|uefi")]
+        firmware: Firmware,
         /// Number of virtual CPUs (1–8).
         #[arg(long, default_value_t = DEFAULT_CPUS, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
         cpus: u32,
@@ -179,6 +182,7 @@ async fn details(lib: &Library, vm: &Vm) -> serde_json::Value {
     let dir = lib.dir(vm.id);
     let mut item = json!(vm);
     item["state"] = json!(control::state(lib, vm.id).await.label());
+    item["firmware"] = json!(vm.firmware());
     item["snapshot_count"] = json!(vm.snapshots().len());
     item["layer_depth"] = json!(vm.depth());
     item["directory"] = json!(dir);
@@ -197,11 +201,14 @@ fn warn_resources(vm: &Vm, json: bool) {
     .into_iter()
     .flatten()
     {
-        if json {
-            eprintln!("{}", json!({"warning":warning}));
-        } else {
-            eprintln!("Warning: {warning}");
-        }
+        warn(&warning, json);
+    }
+}
+fn warn(warning: &str, json: bool) {
+    if json {
+        eprintln!("{}", json!({"warning":warning}));
+    } else {
+        eprintln!("Warning: {warning}");
     }
 }
 /// Say when a change takes effect. Returns whether the guest already sees it.
@@ -242,6 +249,7 @@ async fn show(lib: &Library, vm: &Vm, json: bool) {
         let used = size_label(used);
         println!("Disk       {} GiB  ({used} used on Windows)", vm.disk_gib);
     }
+    println!("Firmware   {}", vm.firmware());
     println!("Display    {}  ({})", vm.resolution, vm.display);
     println!("Audio      {}", vm.audio);
     println!("Clipboard  {}", vm.clipboard);
@@ -326,6 +334,7 @@ async fn execute(args: Args) -> Result<()> {
             name,
             iso,
             allow_unverified,
+            firmware,
             cpus,
             memory,
             display,
@@ -345,10 +354,14 @@ async fn execute(args: Args) -> Result<()> {
             for spec in share_rw {
                 shares.push(SharedFolder::parse_spec(&spec, false)?);
             }
+            if firmware == Firmware::Uefi {
+                warn(UEFI_WARNING, json);
+            }
             let vm = lib.create(
                 name,
                 iso,
                 allow_unverified,
+                firmware,
                 Resources {
                     cpus,
                     memory_mib: memory,

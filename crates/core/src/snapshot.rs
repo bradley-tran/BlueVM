@@ -2,7 +2,7 @@
 //! Sharing an ancestor costs one UUID per snapshot. Only the active leaf
 //! is writable. vm.json publishes all branches in a single rename.
 use crate::{
-    Disk, ERROR, Edit, Lease, Library, Memory, Uuid, Vm, disk, suspend::Stamp, validate_name,
+    Disk, ERROR, Edit, Lease, Library, Memory, Uefi, Uuid, Vm, disk, suspend::Stamp, validate_name,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,8 @@ pub struct Snapshot {
     /// `Vm::expand` when the snapshot was created.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) expand: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) uefi: Option<Uefi>,
     /// What the VM had in memory, unless it was shut down.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<Memory>,
@@ -61,7 +63,8 @@ impl Storage {
         std::iter::once(self.active.as_slice())
             .chain(self.snapshots.iter().map(|s| s.chain.as_slice()))
     }
-    pub(crate) fn validate(&self) -> Result<()> {
+    /// `uefi` is what the VM uses now.
+    pub(crate) fn validate(&self, uefi: Option<&Uefi>) -> Result<()> {
         let mut names = HashSet::new();
         let mut ids = HashSet::new();
         let head = self.active.last().context("no writable layer")?;
@@ -78,6 +81,11 @@ impl Storage {
             ensure!(
                 s.chain.len() < MAX_DEPTH && !s.chain.contains(head),
                 "invalid snapshot chain"
+            );
+            // The running guest changes its variables. A snapshot keeps them.
+            ensure!(
+                s.uefi.is_some() == uefi.is_some() && (uefi.is_none() || s.uefi.as_ref() != uefi),
+                "invalid UEFI variables in a snapshot"
             );
         }
         let mut parents = HashMap::new();
@@ -139,9 +147,15 @@ impl Vm {
         let layers = chains.flatten().copied().map(disk::filename);
         let memories = self.snapshots().iter().filter_map(|s| s.memory.as_ref());
         let suspended = self.suspended.as_ref().map(|s| s.file());
+        let vars = self
+            .snapshots()
+            .iter()
+            .filter_map(|s| s.uefi)
+            .chain(self.uefi);
         layers
             .chain(memories.map(Memory::file))
             .chain(suspended)
+            .chain(vars.map(|uefi| uefi.file()))
             .collect()
     }
 
@@ -155,6 +169,7 @@ impl Vm {
             created_utc,
             chain: self.active().to_vec(),
             expand: self.expand,
+            uefi: self.uefi,
             memory: self.share_state(),
         };
         let storage = self.storage.get_or_insert_default();
@@ -207,6 +222,7 @@ impl Vm {
         let previous = keep.then(|| vm.preserve()).transpose()?;
         vm.storage.as_mut().context("no snapshots")?.active = target.chain;
         vm.expand = target.expand;
+        vm.uefi = target.uefi;
         vm.suspended = None;
         if let Some(memory) = target.memory {
             vm.set_resources(memory.resources);
@@ -273,7 +289,8 @@ impl Lease {
 
     /// Continue as `vm` on a new layer that has its full disk size. The layer
     /// goes on top of the chain in `vm`, or replaces the present one. If the VM
-    /// is suspended, its state from now on belongs to the new layer.
+    /// is suspended, its state from now on belongs to the new layer. A copy of
+    /// the UEFI variables in `vm` goes along with it.
     pub(crate) fn fork(&mut self, mut vm: Vm, compact: bool) -> Result<()> {
         let id = Uuid::new_v4();
         let chain = if compact {
@@ -287,15 +304,25 @@ impl Lease {
             storage.active.clear();
         }
         storage.active.push(id);
-        vm.version = 2;
+        let vars = vm.uefi.filter(|_| !compact);
+        if vars.is_some() {
+            vm.uefi = Some(Uefi::new());
+        }
+        vm.version = vm.needed_version();
         vm.validate()?;
         let layer = disk::filename(id);
         let old = self.vm.files();
         let new: Vec<_> = vm.files().difference(&old).cloned().collect();
         let result = (|| {
-            // Only a snapshot of a suspended VM adds anything besides the layer.
-            for name in new.iter().filter(|name| **name != layer) {
-                self.link_state(name)?;
+            let own = vm.uefi.map(|uefi| uefi.file());
+            if let (Some(vars), Some(copy)) = (vars, &vm.uefi) {
+                vars.copy(&self.dir, copy, &self.dir)?;
+            }
+            // Only a snapshot of a suspended VM adds anything else.
+            for name in &new {
+                if *name != layer && Some(name) != own.as_ref() {
+                    self.link_state(name)?;
+                }
             }
             let size = vm.sizes().disk;
             source.child(&self.dir, vm.id, id, size, compact)?;

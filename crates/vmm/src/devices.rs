@@ -1,17 +1,22 @@
 //! Legacy PC peripherals, I/O APIC, and PCI bus protected by `Mutex<Board>`.
 use crate::{
     Exit, Input,
+    firmware::{Firmware, SavedFirmware},
+    flash::Flash,
+    fwcfg::FwCfg,
     ioapic::{self, InterruptSink, IoApic},
-    machine::Ram,
-    pci::{Pci, SavedPci},
+    machine::{Mappings, Ram},
+    pci::{Pci, SavedPci, restore},
     state::saved,
+    video::Video,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     fs::File,
     io::Write,
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -132,6 +137,12 @@ struct Pit {
     read_high: bool,
     latch: Option<u16>,
     mode: u8,
+    /// The guest has not looked at channel 2 since it started it.
+    #[serde(default)]
+    unseen: bool,
+    /// It has looked at it since the time was up.
+    #[serde(default)]
+    done: bool,
 }
 impl Pit {
     fn count(&self) -> u64 {
@@ -171,8 +182,23 @@ impl Pit {
             self.write_high = !self.write_high
         }
         if !self.write_high || self.mode == 2 {
+            self.start = Some(now);
+            self.unseen = true;
+            self.done = false
+        }
+    }
+    /// Output of channel 2. Linux polls it to measure the processor clock, and
+    /// reads the clock after it starts the channel and after each look but the
+    /// last. The host can interrupt it at any time. So that no interruption is
+    /// missing from its measurement, time starts with the first look, and the
+    /// guest gets one more look when the time is up. Linux can only detect a
+    /// measurement that took too long. Its clock would otherwise run too fast.
+    fn output(&mut self, now: Duration) -> bool {
+        if std::mem::take(&mut self.unseen) {
             self.start = Some(now)
         }
+        let up = self.ticks(now) >= self.count();
+        std::mem::replace(&mut self.done, up) && up
     }
     fn read(&mut self, now: Duration) -> u8 {
         let val = self.latch.unwrap_or_else(|| self.value(now));
@@ -291,6 +317,7 @@ impl Ps2 {
 }
 pub struct Board {
     pub pci: Pci,
+    firmware: Option<Firmware>,
     serial: File,
     uart: [u8; 8],
     divisor: [u8; 2],
@@ -330,6 +357,8 @@ pub struct SavedBoard {
     clock: Duration,
     fields: Fields,
     pub pci: SavedPci,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    firmware: Option<SavedFirmware>,
 }
 impl Board {
     pub fn new(pci: Pci, serial: File, sink: Arc<dyn InterruptSink>) -> Self {
@@ -340,6 +369,7 @@ impl Board {
         rtc[0x14] = 2;
         Self {
             pci,
+            firmware: None,
             serial,
             uart: [0; 8],
             divisor: [1, 0],
@@ -365,6 +395,39 @@ impl Board {
         }
     }
 
+    /// Become the board of a VM with UEFI firmware.
+    pub fn use_firmware(&mut self, firmware: Firmware, video: Option<Video>, ram: &Ram) {
+        self.firmware = Some(firmware);
+        self.pci.use_q35(video, ram, &*self.sink);
+    }
+
+    /// The memory that the guest can see now, if that can change at all.
+    pub fn mappings(&self) -> Option<Mappings> {
+        self.firmware.as_ref().map(|firmware| Mappings {
+            vars: firmware.flash.is_readable(),
+            video: self.pci.video.as_ref().and_then(Video::address),
+        })
+    }
+
+    /// Read several bytes at once from a port that supports it.
+    pub fn read_string(&mut self, port: u16, data: &mut [u8]) -> bool {
+        match &mut self.firmware {
+            Some(firmware) if port == crate::fwcfg::DATA => {
+                firmware.config.read(data);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The variables of the firmware are in this file from now on.
+    pub fn move_vars(&mut self, vars: &Path) -> Result<()> {
+        match &mut self.firmware {
+            Some(firmware) => firmware.flash.move_to(vars),
+            None => Ok(()),
+        }
+    }
+
     /// Let guest time pass. A restored board starts paused.
     pub fn resume_time(&mut self) {
         self.clock.resume();
@@ -378,7 +441,21 @@ impl Board {
     pub fn quiesce(&mut self, ram: &Ram) -> Result<()> {
         self.pci.quiesce(ram, &*self.sink)?;
         self.pci.sync_intx(&mut self.ioapic, &*self.sink);
-        Ok(())
+        self.save_vars(ram)
+    }
+
+    fn save_vars(&mut self, ram: &Ram) -> Result<()> {
+        match &mut self.firmware {
+            Some(firmware) => firmware.flash.sync(ram),
+            None => Ok(()),
+        }
+    }
+
+    /// The guest has stopped for good.
+    pub fn close(mut self, ram: &Ram) -> Result<()> {
+        let vars = self.save_vars(ram);
+        self.pci.close().context("close system disk")?;
+        vars
     }
 
     /// Everything but `Pci::blobs`. Quiesce the board first.
@@ -387,12 +464,17 @@ impl Board {
             clock: self.clock.now(),
             fields: self.save_fields(),
             pci: self.pci.save()?,
+            firmware: self.firmware.as_ref().map(Firmware::save),
         })
     }
 
     pub fn restore(&mut self, saved: SavedBoard, blobs: Vec<Vec<u8>>, ram: &Ram) -> Result<()> {
         self.clock = Clock::paused(saved.clock);
         self.load_fields(saved.fields);
+        restore(&mut self.firmware, saved.firmware, |firmware, saved| {
+            firmware.restore(saved);
+            Ok(())
+        })?;
         self.pci.restore(saved.pci, blobs, ram)
     }
 
@@ -453,6 +535,11 @@ impl Board {
     }
 
     pub fn poll(&mut self, ram: &Ram) -> Option<u8> {
+        if let Some(firmware) = &mut self.firmware
+            && let Err(error) = firmware.flash.poll(ram)
+        {
+            tracing::warn!("{error:#}");
+        }
         self.pci.poll(ram, &*self.sink);
         self.pci.sync_intx(&mut self.ioapic, &*self.sink);
         if self.pit[0].expired(self.clock.now()) {
@@ -470,11 +557,19 @@ impl Board {
         self.ioapic.eoi(vector, &*self.sink);
     }
 
-    pub fn mmio(&mut self, gpa: u64, data: &mut [u8], write: bool) -> Result<()> {
+    pub fn mmio(&mut self, ram: &Ram, gpa: u64, data: &mut [u8], write: bool) -> Result<()> {
         if IoApic::contains(gpa) {
             self.ioapic
                 .mmio(gpa - ioapic::BASE, data, write, &*self.sink);
-        } else if self.pci.mmio(gpa, data, write, &*self.sink) {
+        } else if let Some(firmware) = &mut self.firmware
+            && Flash::contains(gpa)
+        {
+            if write {
+                firmware.flash.write(ram, gpa, data)?;
+            } else {
+                firmware.flash.read(data);
+            }
+        } else if self.pci.mmio(ram, gpa, data, write, &*self.sink) {
             self.pci.sync_intx(&mut self.ioapic, &*self.sink);
         } else if !write {
             data.fill(0xff);
@@ -533,16 +628,13 @@ impl Board {
             }
             0x61 => {
                 let now = self.clock.now();
-                if w {
-                    self.speaker = v & 3
-                }
-                self.speaker
-                    | if self.pit[2].ticks(now) >= self.pit[2].count() {
-                        32
-                    } else {
-                        0
-                    }
-                    | (((now.as_micros() / 15) as u8 & 1) << 4)
+                let output = if w {
+                    self.speaker = v & 3;
+                    false
+                } else {
+                    self.pit[2].output(now)
+                };
+                self.speaker | (u8::from(output) << 5) | (((now.as_micros() / 15) as u8 & 1) << 4)
             }
             0x70 => {
                 if w {
@@ -654,6 +746,11 @@ impl Board {
                 self.exit = Some(Exit::Reboot);
                 0
             }
+            _ if FwCfg::contains(port)
+                && let Some(firmware) = &mut self.firmware =>
+            {
+                return Ok(firmware.config.io(r, port, width, write));
+            }
             _ => {
                 let value = self.pci.access(r, port, width, write, &*self.sink)?;
                 self.pci.sync_intx(&mut self.ioapic, &*self.sink);
@@ -755,6 +852,42 @@ mod tests {
     }
 
     #[test]
+    fn interruptions_never_shorten_a_clock_measurement() -> Result<()> {
+        let ram = Ram::new(8 << 20)?;
+        let mut board = new_board(1)?;
+        let interrupt = || std::thread::sleep(Duration::from_millis(15));
+        // Like Linux: count 10 ms on channel 2, and read the clock before the
+        // first look and after each one that finds the output low.
+        for interrupted in [None, Some(0), Some(1), Some(2)] {
+            for (port, value) in [(0x61, 1), (0x43, 0xb0), (0x42, 0x9b), (0x42, 0x2e)] {
+                board.io(&ram, port, 1, Some(value))?;
+            }
+            if interrupted == Some(0) {
+                interrupt();
+            }
+            let start = board.clock.now();
+            let mut end = start;
+            for look in 1.. {
+                if interrupted == Some(look) {
+                    interrupt();
+                }
+                if board.io(&ram, 0x61, 1, None)? & 0x20 != 0 {
+                    break;
+                }
+                end = board.clock.now();
+            }
+            assert!(
+                end - start >= Duration::from_micros(9_999),
+                "{interrupted:?}: {:?}",
+                end - start
+            );
+            // The output stays high until the next start.
+            assert_ne!(board.io(&ram, 0x61, 1, None)? & 0x20, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn board_survives_a_restore() -> Result<()> {
         let ram = Ram::new(8 << 20)?;
         let mut board = new_board(1)?;
@@ -794,6 +927,103 @@ mod tests {
                 .restore(serde_json::from_slice(&saved)?, Vec::new(), &ram)
                 .is_err()
         );
+        Ok(())
+    }
+
+    /// A configuration register through port 0xcf8.
+    fn register(board: &mut Board, ram: &Ram, slot: u32, at: u32, write: Option<u32>) -> u32 {
+        let address = 0x8000_0000 | slot << 11 | at;
+        board.io(ram, 0xcf8, 4, Some(address)).unwrap();
+        board.io(ram, 0xcfc, 4, write).unwrap()
+    }
+
+    #[test]
+    fn q35_devices_start_without_addresses() -> Result<()> {
+        use crate::{firmware::prepare, q35::ECAM_BASE};
+        let ram = Ram::new(1 << 20)?;
+        let dir = tempfile::tempdir()?;
+        let vars = dir.path().join("vars.fd");
+        prepare(&vars)?;
+        ram.put_flash(0, &std::fs::read(&vars)?)?;
+        let uefi = || -> Result<Board> {
+            let mut board = new_board(1)?;
+            let firmware = Firmware::resume(&ram, &vars)?;
+            let video = Some(Video::new(Default::default()));
+            board.use_firmware(firmware, video, &ram);
+            Ok(board)
+        };
+        let mut board = uefi()?;
+        // Other VMs show no chipset, and their devices keep their identity.
+        let mut direct = new_board(1)?;
+        assert_eq!(register(&mut direct, &ram, 0, 0, None), 0x1237_8086);
+        assert_eq!(register(&mut direct, &ram, 31, 0, None), u32::MAX);
+        assert_eq!(register(&mut direct, &ram, 1, 0x2c, None) >> 16, 2);
+        assert_ne!(register(&mut direct, &ram, 1, 0x14, None), 0);
+        assert!(direct.mappings().is_none());
+
+        assert_eq!(register(&mut board, &ram, 0, 0, None), 0x29c0_8086);
+        assert_eq!(register(&mut board, &ram, 31, 0, None), 0x2918_8086);
+        assert_eq!(register(&mut board, &ram, 1, 0x2c, None) >> 16, 0x42);
+        for at in [0x10, 0x14] {
+            assert_eq!(register(&mut board, &ram, 1, at, None) & !15, 0);
+        }
+        assert_eq!(register(&mut board, &ram, 1, 4, None) & 7, 0);
+
+        // The size of an address range, and then its place.
+        register(&mut board, &ram, 1, 0x14, Some(u32::MAX));
+        let size = !(register(&mut board, &ram, 1, 0x14, None) & !15) + 1;
+        assert!(size.is_power_of_two() && size >= 4096, "{size:#x}");
+        register(&mut board, &ram, 1, 0x14, Some(0xc000_0000));
+        register(&mut board, &ram, 1, 4, Some(6));
+
+        // The same registers in memory, once the firmware has enabled that.
+        let at = |slot: u64, at: u64| ECAM_BASE + (slot << 15) + at;
+        let mut value = [0; 4];
+        board.mmio(&ram, at(1, 0x14), &mut value, false)?;
+        assert_eq!(value, [0xff; 4]);
+        register(&mut board, &ram, 0, 0x60, Some(ECAM_BASE as u32 | 1));
+        for slot in 0..32 {
+            for offset in (0..256).step_by(4) {
+                board.mmio(&ram, at(slot, offset), &mut value, false)?;
+                let expected = register(&mut board, &ram, slot as u32, offset as u32, None);
+                assert_eq!(u32::from_le_bytes(value), expected, "{slot} {offset:#x}");
+            }
+        }
+        let mut byte = [0];
+        board.mmio(&ram, at(1, 0x17), &mut byte, false)?;
+        assert_eq!(byte, [0xc0]);
+        // Nothing is behind the 256 bytes, on other buses and other functions.
+        for address in [at(1, 0x100), at(32, 0), at(1, 0) + 0x1000] {
+            board.mmio(&ram, address, &mut value, false)?;
+            assert_eq!(value, [0xff; 4], "{address:#x}");
+        }
+
+        // The power management registers stay where BlueVM has them.
+        register(&mut board, &ram, 31, 0x40, Some(0xb001));
+        assert_eq!(register(&mut board, &ram, 31, 0x40, None), 0x601);
+
+        // Everything survives a suspend, also in the middle of a command.
+        register(&mut board, &ram, 7, 0x10, Some(0xc100_0000));
+        register(&mut board, &ram, 7, 4, Some(2));
+        board.mmio(&ram, crate::flash::BASE, &mut [0x70], true)?;
+        let mappings = board.mappings();
+        let expected = Mappings {
+            vars: false,
+            video: Some(0xc100_0000),
+        };
+        assert_eq!(mappings, Some(expected));
+        board.pause_time();
+        board.quiesce(&ram)?;
+        let saved = serde_json::to_vec(&board.save()?)?;
+        let mut resumed = uefi()?;
+        resumed.restore(serde_json::from_slice(&saved)?, Vec::new(), &ram)?;
+        assert_eq!(resumed.mappings(), Some(expected));
+        assert_eq!(register(&mut resumed, &ram, 1, 0x14, None), 0xc000_0000);
+        resumed.mmio(&ram, at(0, 0), &mut value, false)?;
+        assert_eq!(u32::from_le_bytes(value), 0x29c0_8086);
+        // A VM keeps its kind of firmware.
+        let saved = serde_json::from_slice(&saved)?;
+        assert!(direct.restore(saved, Vec::new(), &ram).is_err());
         Ok(())
     }
 }

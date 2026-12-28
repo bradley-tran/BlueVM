@@ -21,6 +21,10 @@ try {
         $writer.WriteLine("BlueVM $version dependency notices (including build and test tools)")
         $writer.WriteLine("OpenVMM (WHP, Consomme, VHDX, VirtioFS and supporting libraries)     https://github.com/microsoft/openvmm")
         $writer.WriteLine("Copyright (c) Microsoft Corporation. Licensed under the MIT License.")
+        $writer.WriteLine()
+        $writer.WriteLine("---- OVMF, the UEFI firmware from EDK II edk2-stable202611, unmodified    BSD-2-Clause-Patent AND MIT ----")
+        $writer.WriteLine("https://github.com/tianocore/edk2")
+        $writer.WriteLine([System.IO.File]::ReadAllText((Resolve-Path 'crates/vmm/firmware/LICENSE.txt')))
         foreach ($package in ($metadata.packages | Where-Object source | Sort-Object name,version)) {
             $writer.WriteLine()
             $writer.WriteLine("---- $($package.name) $($package.version)    $($package.license) ----")

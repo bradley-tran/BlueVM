@@ -15,7 +15,34 @@ cargo test --workspace --locked
 
 The GUI and CLI start the `bluevm-runner.exe` beside them. After changing VM code, run `cargo build --workspace --locked` and start the VM again. Running `cargo run -p bluevm-gui` alone can leave an older runner in place. The debug profile optimizes the virtual machine monitor while keeping debug assertions enabled.
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.20.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.21.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
+
+## UEFI firmware
+
+`crates/vmm/firmware` contains OVMF from EDK II `edk2-stable202611` (commit `556dcfb466e9f05affeaff881d738807f8156d3c`), built from unmodified sources. `code.fd` is the read-only firmware, and `vars.fd` the template for the variables of a new VM. To build it again, run the script on Ubuntu or in WSL with `git`, `make`, `g++`, `python3` and `uuid-dev`. It takes a few minutes, unpacks NASM and ACPICA into its work folder and changes nothing else:
+
+```bash
+bash scripts/build-firmware.sh
+```
+
+The script leaves out Secure Boot, TPM support, network boot, the UEFI shell and the drivers of devices that BlueVM does not have. Another build with the same compiler gives the same files:
+
+| File | SHA-256 |
+| --- | --- |
+| `code.fd` | `08899daa94e65dfa795e6b552cf291516720959623bf79a3c7a5dc7bc3a43484` |
+| `vars.fd` | `5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e` |
+
+Without firmware, BlueVM passes kernel arguments. UEFI guests get the same information in other ways:
+
+| Kernel argument | With UEFI firmware |
+| --- | --- |
+| `no_timer_check` | CPUID names KVM as the hypervisor, for which Linux skips this check. No KVM features are offered. |
+| `tsc=reliable`, `clocksource=tsc` | CPUID offers the `TSC_ADJUST` register, which always reads as 0, so Linux trusts the TSC. Without it, Linux compares the TSC with its timer ticks and rejects it if a busy host delays them. OVMF reads the frequencies from CPUID leaf `0x40000010`. |
+| `pci=conf1,nocrs` | The DSDT lists the address ranges of the PCI bus, and the MCFG table describes the access in memory. |
+| `i8042.nopnp`, `reboot=k` | The DSDT lists the PS/2 devices, and the FADT has a reset register. |
+| `systemd.mount-extra`, `tmpfiles.extra`, `systemd-growfs-root.service` | systemd credentials in SMBIOS strings of type 11 |
+
+The chipset looks like Intel's Q35 to the firmware, but only has what OVMF needs: the flash chip, `fw_cfg`, PCI configuration in memory and the power management registers. The **Software framebuffer** is QEMU's `bochs-display` in these VMs.
 
 ## Measuring RAW write performance
 
@@ -117,6 +144,8 @@ cargo test --locked -p bluevm-vmm --lib -- --include-ignored --test-threads=1
 
 `BLUEVM_TEST_CUSTOM_ISO` can be any Linux ISO that is not in the catalog, if its live system starts systemd and shows the messages of its drivers. Arch Linux, Fedora KDE and Linux Mint do. AlmaLinux, CachyOS and MX Linux hide these messages, and the installers of Debian and openSUSE do not use systemd, so start these by hand. On a host with enough free RAM for two guests, build once with `--no-run` and run the test binary twice at the same time with different test names. A complete Fedora or Debian matrix takes about two minutes per display mode. Do not compile or run other heavy work at the same time.
 
+Set `BLUEVM_TEST_FIRMWARE` to `uefi` to run the boot tests and the tests with a Debian live guest with UEFI firmware. A systemd credential then lets the guest copy its kernel messages to the serial port. The first suspend of a boot test happens in the boot loader instead of the kernel.
+
 The tests that end in `_suspend` cover suspend and resume. The boot tests suspend each guest as the kernel starts, in the initramfs and after systemd starts, at 1, 2, 4 and 8 vCPUs, and resume it with new host sessions. Their first attempt cannot write its file, so they also check that the guest continues after a failed save. `live_workload_suspend` suspends a Debian live guest 20 times while it writes checksummed files to its disk and to a shared folder, then verifies every file and runs `e2fsck`. It takes about four minutes.
 
 `live_snapshots` takes snapshots of a Debian live guest while it writes checksummed files, and restores them in mixed order, with and without keeping the present state. After each step, the guest verifies every file and runs `e2fsck`, and the test checks that it continued from the right moment. Before that, the test blocks each step of a snapshot once: the state file, both changes of `vm.json` and opening the disk again. The guest has to continue, or stay suspended in the last case. It takes two to four minutes and needs 15 GiB of free space. The log shows how long each save took, which mostly depends on the drive.
@@ -141,6 +170,8 @@ cargo test --locked -p bluevm-vmm --lib -- --ignored --exact tests::growth::inst
 The boot checks stop at systemd. For release validation, complete each graphical installation and log into the installed desktop. Verify Xfce on Debian and GNOME Wayland on Ubuntu and Fedora at all three resolutions. Check that the tablet appears in `/proc/bus/input/devices` and verify edge alignment, scrolling, dragging, and clicks near the letterbox bars. Switch between seamless and captured input. Test keyboard focus, Right Ctrl, fullscreen, and moving the console between monitors with different scaling. Close and reopen it from the other client and check the manager preview. [Measure frame delivery](#measuring-frame-delivery) during continuous movement at 1080p, then check the reduced sampling rate with the console closed.
 
 Install Fedora with its default layout and confirm that BlueVM boots it from the separate ext4 `/boot`. Update the kernel, reboot and check `uname -r`. Then choose the older kernel with `sudo grubby --set-default` and confirm that BlueVM follows it. Install Linux Mint and Fedora KDE with `--allow-unverified`. Leave a disk with only a Btrfs partition and confirm that the installer starts again and that `last-error.txt` and the manager explain why. On an installed Fedora and Ubuntu desktop, choose **Shut down** in the manager and confirm that GNOME powers off instead of suspending.
+
+For UEFI firmware, install Debian, Fedora, Ubuntu and a Btrfs distribution with `--firmware uefi`, and Arch Linux with systemd-boot. Start each a second time without its ISO: the firmware then connects all devices, also the shared folder. In a clone of the Arch system, replace the boot loader with a unified kernel image and an entry from `efibootmgr`. In the console, press Esc for the firmware menu, choose an older kernel in GRUB, and suspend and resume in both. Start several VMs while all processors of the host are busy, and check that `current_clocksource` in `/sys/devices/system/clocksource/clocksource0` is `tsc` in each. Fill the variables until `/sys/firmware/efi/efivars` is full, and check after a restart that the firmware cleaned them up and kept the contents. Take a live snapshot, change the boot order and restore the snapshot.
 
 Install AlmaLinux, openSUSE Tumbleweed, Arch Linux (`archinstall` with Btrfs), CachyOS, MX Linux and Debian from the network installer with their default partitions, and Ubuntu with LVM. They cover `/boot` on XFS, Btrfs, FAT and ext4, roots on LVM, and GRUB, Limine and Boot Loader Specification menus. For each of them:
 

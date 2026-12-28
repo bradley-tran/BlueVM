@@ -13,9 +13,13 @@ use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
 
 /// Change this whenever a saved device or the file layout changes. Guest
 /// memory is only valid together with exactly these devices.
-const FORMAT: u32 = 3;
+const NEWEST_FORMAT: u32 = 4;
 /// v0.16 and v0.17. Everything that their states lack has a default.
 const OLDEST_FORMAT: u32 = 2;
+/// What v0.18 and newer write for a VM without firmware.
+pub const DIRECT: u32 = 3;
+/// v0.21 with the devices of UEFI firmware.
+pub const UEFI: u32 = 4;
 const MAGIC: [u8; 8] = *b"BLUEVMST";
 const PAGE: usize = 4096;
 const CHUNK_PAGES: usize = 1024;
@@ -115,6 +119,7 @@ fn read_all(file: &File, mut at: u64, mut data: &mut [u8]) -> std::io::Result<()
 /// removes it after an error. `progress` receives pages written and in total.
 pub fn write<T: Serialize>(
     path: &Path,
+    format: u32,
     memory: &[u8],
     blobs: &[&[u8]],
     state: T,
@@ -194,7 +199,7 @@ pub fn write<T: Serialize>(
     let mut first = Buffer::new(1);
     let page = first.bytes(1);
     page[..8].copy_from_slice(&MAGIC);
-    page[8..12].copy_from_slice(&FORMAT.to_le_bytes());
+    page[8..12].copy_from_slice(&format.to_le_bytes());
     page[12..16].copy_from_slice(&crc32c::crc32c(&header).to_le_bytes());
     page[16..24].copy_from_slice(&at.to_le_bytes());
     page[24..32].copy_from_slice(&(header.len() as u64).to_le_bytes());
@@ -223,7 +228,7 @@ impl<T: DeserializeOwned> Reader<T> {
         let long = |at: usize| u64::from_le_bytes(page[at..at + 8].try_into().unwrap());
         ensure!(page[..8] == MAGIC, DAMAGED);
         ensure!(
-            (OLDEST_FORMAT..=FORMAT).contains(&word(8)),
+            (OLDEST_FORMAT..=NEWEST_FORMAT).contains(&word(8)),
             "another version of BlueVM saved this state. Resume it with that version"
         );
         let (crc, at, size) = (word(12), long(16), long(24));
@@ -405,9 +410,14 @@ mod tests {
         let blobs = [vec![7u8; 10_000], vec![], vec![9; PAGE]];
         let slices: Vec<&[u8]> = blobs.iter().map(Vec::as_slice).collect();
         let seen = AtomicU64::new(0);
-        let size = write(&path, &memory, &slices, "devices".to_string(), &|n, _| {
-            seen.store(n, Ordering::Relaxed)
-        })
+        let size = write(
+            &path,
+            DIRECT,
+            &memory,
+            &slices,
+            "devices".to_string(),
+            &|n, _| seen.store(n, Ordering::Relaxed),
+        )
         .unwrap();
         assert_eq!(size, std::fs::metadata(&path).unwrap().len());
         assert_eq!(seen.load(Ordering::Relaxed), 200 + 1300 + 1 + 3 + 1);
@@ -422,14 +432,14 @@ mod tests {
         let reader = Reader::<String>::open(&path).unwrap();
         assert!(reader.load(&mut vec![0; PAGE]).is_err());
         // An existing file is never replaced.
-        assert!(write(&path, &memory, &[], (), &|_, _| ()).is_err());
+        assert!(write(&path, DIRECT, &memory, &[], (), &|_, _| ()).is_err());
     }
 
     #[test]
     fn empty_memory() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state");
-        write(&path, &[0; 4 * PAGE], &[], 5u32, &|_, _| ()).unwrap();
+        write(&path, DIRECT, &[0; 4 * PAGE], &[], 5u32, &|_, _| ()).unwrap();
         let reader = Reader::<u32>::open(&path).unwrap();
         let mut loaded = vec![0; 4 * PAGE];
         assert_eq!(reader.load(&mut loaded).unwrap(), (5, vec![]));
@@ -446,7 +456,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state");
         let memory = image();
-        write(&path, &memory, &[], (), &|_, _| ()).unwrap();
+        write(&path, DIRECT, &memory, &[], (), &|_, _| ()).unwrap();
         let good = std::fs::read(&path).unwrap();
         let load = |bytes: &[u8]| -> Result<()> {
             std::fs::write(&path, bytes)?;
@@ -466,7 +476,7 @@ mod tests {
         let mut unfinished = good.clone();
         unfinished[..PAGE].fill(0);
         assert!(load(&unfinished).is_err());
-        for format in [OLDEST_FORMAT as u8 - 1, FORMAT as u8 + 1] {
+        for format in [OLDEST_FORMAT as u8 - 1, NEWEST_FORMAT as u8 + 1] {
             let mut other = good.clone();
             other[8] = format;
             let error = load(&other).unwrap_err().to_string();
