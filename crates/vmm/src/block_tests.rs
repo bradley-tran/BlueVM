@@ -152,7 +152,14 @@ fn async_worker_indirect_and_any_layout() -> Result<()> {
     file.set_len(MAX_IO as u64)?;
     let ram = Ram::new(8 << 20)?;
     let sink = TestSink::new();
-    let mut dev = Block::new(1, Disk::raw(file)?, false, 2, Arc::new(|| {}))?;
+    let mut dev = Block::new(
+        1,
+        Disk::raw(file)?,
+        false,
+        FlushPolicy::Durable,
+        2,
+        Arc::new(|| {}),
+    )?;
     setup_blk(&mut dev, &ram, &sink, 2, false);
 
     // Combined header + write payload in a single readable descriptor via indirect table.
@@ -222,9 +229,9 @@ fn readonly_rejects_write_cleanly() -> Result<()> {
 
 // Manually return completions to control saturation and reset races without
 // depending on host scheduling.
-fn paused_device(raw: bool) -> (Block, Receiver<Batch>, Sender<Batch>) {
-    let (tx, commands) = bounded(CHANNEL_CAPACITY);
-    let (completions, rx) = bounded(CHANNEL_CAPACITY);
+fn paused_device(raw: bool) -> (Block, Receiver<Batch>, SyncSender<Batch>) {
+    let (tx, commands) = sync_channel(CHANNEL_CAPACITY);
+    let (completions, rx) = sync_channel(CHANNEL_CAPACITY);
     let backend = AsyncBackend {
         raw,
         cmd_tx: Some(tx),
@@ -275,7 +282,7 @@ fn merged_writes_preserve_order_and_per_request_errors() -> Result<()> {
     dev.io(&ram, NOTIFY, 2, Some(0), &sink);
     let mut batch = commands.try_recv()?;
     assert_eq!(batch.requests.len(), 5);
-    assert!(commands.is_empty());
+    assert!(commands.try_recv().is_err());
     assert!(sink.take().is_empty());
     // The worker must not read any of the payload from the guest again.
     ram.put(0x100000, &[0; 2560])?;
@@ -341,7 +348,7 @@ fn batch_boundaries_and_malformed_requests() -> Result<()> {
     let mut sizes = Vec::new();
     while let Ok(mut batch) = commands.try_recv() {
         sizes.push(batch.data.len());
-        batch.execute(&disk, false, &mut stats);
+        batch.execute(&disk, false, FlushPolicy::Durable, &mut stats);
         completions.try_send(batch).unwrap();
     }
     assert_eq!(
@@ -370,17 +377,19 @@ fn saturated_device_resumes_in_kick_order_and_ignores_stale_completions() -> Res
         dev.io(&ram, NOTIFY, 2, Some(queue.into()), &sink);
     }
     assert_eq!(dev.state.in_flight, CHANNEL_CAPACITY);
-    assert_eq!(commands.len(), CHANNEL_CAPACITY / BATCH_COUNT);
     let flush = request(&ram, 3, 0, 4, 0, 0)?;
     dev.io(&ram, NOTIFY, 2, Some(3), &sink);
     let write = request(&ram, 2, 0, 1, 0, 512)?;
     dev.io(&ram, NOTIFY, 2, Some(2), &sink);
     assert_eq!(dev.state.queues[2].ring.last, 0);
     assert_eq!(dev.state.queues[3].ring.last, 0);
+    let mut full = 0;
     while let Ok(batch) = commands.try_recv() {
         assert_eq!(batch.requests.len(), BATCH_COUNT);
         completions.try_send(batch).unwrap();
+        full += 1;
     }
+    assert_eq!(full, CHANNEL_CAPACITY / BATCH_COUNT);
     dev.poll(&ram, &sink);
     assert_eq!(dev.state.in_flight, 2);
     for q in [3, 2] {
@@ -423,7 +432,7 @@ fn byte_limit_and_unbatched_layer_writes() -> Result<()> {
         request(&ram, 0, i, 1, i.into(), 512)?;
     }
     dev.io(&ram, NOTIFY, 2, Some(0), &sink);
-    assert_eq!(commands.len(), 2);
+    assert_eq!(commands.try_iter().count(), 2);
     Ok(())
 }
 
@@ -439,6 +448,7 @@ fn worker_flushes_a_batch_before_cross_queue_read() -> Result<()> {
         1,
         Disk::raw(file)?,
         false,
+        FlushPolicy::Durable,
         3,
         Arc::new(move || {
             worker_wakes.fetch_add(1, Ordering::Relaxed);
@@ -484,6 +494,7 @@ fn close_drains_full_worker_without_polling() -> Result<()> {
     let mut backend = AsyncBackend::spawn(
         Disk::raw(file)?,
         false,
+        FlushPolicy::Durable,
         Arc::new(move || {
             count.fetch_add(1, Ordering::Relaxed);
         }),
@@ -510,6 +521,31 @@ fn close_drains_full_worker_without_polling() -> Result<()> {
     for i in 0..CHANNEL_CAPACITY {
         disk.read_at((i * 512) as u64, &mut data)?;
         assert_eq!(data, [i as u8; 512]);
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_installer_policy_defers_a_flush() -> Result<()> {
+    let file = tempfile::tempfile()?;
+    file.set_len(512)?;
+    let disk = Disk::raw(file)?;
+    for (policy, flushes, deferred) in [(FlushPolicy::Durable, 1, 0), (FlushPolicy::Deferred, 0, 1)]
+    {
+        let mut stats = Stats::default();
+        let mut batch = Batch::new();
+        batch.op = Op::Flush;
+        batch.requests.push(Request {
+            head: 0,
+            chain: DescChain { descs: vec![] },
+            offset: 0,
+            len: 0,
+            status: 0,
+        });
+        batch.execute(&disk, false, policy, &mut stats);
+        assert_eq!(batch.requests[0].status, 0);
+        assert_eq!((stats.flushes, stats.deferred), (flushes, deferred));
+        assert_eq!(stats.owed, policy == FlushPolicy::Deferred);
     }
     Ok(())
 }

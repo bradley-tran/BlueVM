@@ -1,0 +1,6 @@
+#!/bin/sh
+# mount(8) runs this for squashfs: device directory [-sfnv] [-o options].
+# The installer mounts its source again, which would otherwise get a single
+# decompressor. Options passed by the caller come last and win.
+/usr/bin/mount -i -t squashfs -o threads=multi "$@" 2>/dev/null ||
+	exec /usr/bin/mount -i -t squashfs "$@"

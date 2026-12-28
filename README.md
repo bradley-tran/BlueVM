@@ -1,6 +1,6 @@
 # BlueVM
 
-BlueVM is an experimental virtual machine manager for Windows. Its Rust engine runs 1–8 x86-64 virtual CPUs on [Windows Hypervisor Platform](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/hypervisor-platform) (WHP). The iced desktop manager and the `bluevm` CLI use the same local VM library.
+BlueVM is an experimental virtual machine manager for Windows. Its Rust engine runs 1-8 x86-64 virtual CPUs on [Windows Hypervisor Platform](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/hypervisor-platform) (WHP). The iced desktop manager and the `bluevm` CLI use the same local VM library.
 
 ## Install Debian Xfce or Ubuntu Desktop
 
@@ -66,9 +66,22 @@ BlueVM publishes the new VM only after the copy finishes. If the client is forci
 
 Fresh VMs and independent clones use a sparse RAW system disk. Starting in v0.13, BlueVM gathers guest writes directly into reusable buffers. When the guest submits several writes together, the disk worker combines adjacent ranges and wakes the VM once per batch. Each batch holds up to 32 requests or 1 MiB. Larger requests run individually.
 
-Writes still use Windows file caching. Guest flushes wait for earlier writes across all queues. On an exclusively opened RAW disk, a successful host flush also covers later flush requests until the next write attempt. A failed flush must be retried. BlueVM always flushes the system disk at shutdown. No configuration or disk conversion is required. VMs with snapshot layers keep their existing VHDX write path.
+Writes still use Windows file caching. Guest flushes wait for earlier writes across all queues. While an installer ISO is attached, [flushes are deferred](#ubuntu-installation-speed). On an exclusively opened RAW disk, a successful host flush also covers later flush requests until the next write attempt. A failed flush must be retried. BlueVM always flushes the system disk at shutdown. No configuration or disk conversion is required. VMs with snapshot layers keep their existing VHDX write path.
 
 To inspect disk activity, set `$env:RUST_LOG='bluevm=info,bluevm_vmm::block=debug'` before launching BlueVM. After shutdown, check `runner.log` for request counts, host writes, merges, worker wakeups, queue stalls and total flush time. The system disk has `ro=false`.
+
+## Ubuntu installation speed
+
+BlueVM shortens the wait while Ubuntu Desktop installs. There is nothing to configure:
+
+- **Flushes are deferred while the ISO is attached.** BlueVM confirms a guest flush immediately. It forces the data to the drive once the disk has been idle for 30 seconds, and always when the VM stops. If Windows crashes or loses power during installation, delete the VM and install again. Once the system boots from its own disk, every flush is durable again. This also applies to Debian.
+- **Files are decompressed on every CPU.** A helper in the live session reads the files just ahead of the installer's single-threaded copy. The installer still reads, checks and writes every file itself.
+- **Updates are selected faster.** The installer runs Ubuntu's own `unattended-upgrades` with repeated package lookups kept in memory. It chooses and installs the same packages.
+- **Startup and shutdown waits are shorter.** BlueVM checks the ISO's SHA-256 before each live boot, so the guest does not check the media again. A live desktop that ignores the shutdown request is stopped after 10 seconds instead of 90.
+
+The helpers are added to the initrd in memory and run only in the live session. The ISO is not modified, and nothing from BlueVM is added to the installed system. Their source is in [crates/vmm/src/live](crates/vmm/src/live).
+
+Installation also depends on the network and on the drive that holds the VM. An installation with updates downloads about 540 MB. If the default library is on a slow or nearly full drive, [set `BLUEVM_HOME`](#limits-and-troubleshooting) to a folder on a faster one before creating the VM.
 
 ## Disk snapshots
 
@@ -228,89 +241,6 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 - A first boot can take several minutes on slower hosts. If the display stays blank, check `serial.log` and `last-error.txt` in the directory reported by `info`. Set `RUST_LOG=info` before starting for more detail in `runner.log`.
 - The default library is `%LOCALAPPDATA%\BlueVM\VMs\<uuid>`. Set `BLUEVM_HOME` in both clients to use a different parent of `VMs`. Settings and deletion require a stopped VM. Windows releases the runner's file locks on process exit.
 - If verification fails, check the exact ISO edition, version and checksum. Before installation you can replace a moved ISO through **Settings** with a copy of the same verified image. Older Debian media may move to the [Debian CD archive](https://cdimage.debian.org/mirror/cdimage/archive/). If an installed disk becomes unreadable, preserve the disk before trying to recover it.
-
-## Development
-
-Use stable Rust 1.97 or later with the x64 MSVC toolchain, Visual Studio C++ Build Tools and the Windows SDK. The first build fetches the pinned [OpenVMM WHP bindings](https://github.com/microsoft/openvmm/tree/79aaf2c142d1b933bbdb91af0512593919ce897e/vm/whp) and Cargo dependencies.
-
-```powershell
-cargo build --workspace --locked
-.\target\debug\bluevm-gui.exe
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-$env:ICED_TEST_BACKEND = 'tiny-skia'
-cargo test --workspace --locked
-.\scripts\package.ps1
-```
-
-The GUI and CLI start the `bluevm-runner.exe` beside them. After changing VM code, run `cargo build --workspace --locked` and start the VM again. Running `cargo run -p bluevm-gui` alone can leave an older runner in place. The debug profile optimizes the virtual machine monitor while keeping debug assertions enabled.
-
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.13.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
-
-### Measuring RAW write performance
-
-Use a disposable Debian Xfce installation with 2 vCPUs, 4096 MiB RAM and a 32 GiB disk. Install `fio` and `python3`, and ensure `build-essential`, `cmake` and `ninja-build` are absent. Cache the packages with `sudo apt-get -y --download-only --no-install-recommends install build-essential cmake ninja-build`. Copy [the benchmark script](scripts/bench-raw.sh) into the guest, then shut it down.
-
-For each measurement, clone that stopped guest and run `sudo bash bench-raw.sh` inside the fresh clone. The script times the offline package installation through the final `sync`, then runs four direct-I/O jobs against a temporary 256 MiB file in `/var/tmp`. Use the same host drive, alternate release builds within five pairs, and compare medians. Each measurement installs packages on its clone.
-
-On one Windows host, the initial v0.13 disk changes completed the cached install faster in all five pairs. The table shows medians from release builds before the subsequent guest memory and graphics optimizations. The automated test ran in the installed Debian 13.8 Xfce filesystem before desktop startup. It installed 12 packages from 29.3 MB of cached archives, including G++ 14. One v0.12 `fio` job stalled after the installation completed. We retained the original install timing and repeated the disk measurements on a fresh clone.
-
-| Workload | v0.12 | v0.13 |
-| --- | ---: | ---: |
-| Offline toolchain installation through sync | 12.021 s | 9.216 s |
-| 4 KiB random write, queue depth 16 | 48,309 IOPS | 58,289 IOPS |
-| 128 KiB sequential write, queue depth 16 | 1,102 MiB/s | 938 MiB/s |
-| 4 KiB random write, queue depth 1, mean latency | 75.03 µs | 74.81 µs |
-| Mean fsync latency after each 4 KiB write | 7.81 ms | 7.92 ms |
-
-Sequential throughput after installation fell 15% at the median, ranging from 752–1,126 MiB/s on v0.12 and 885–1,589 MiB/s on v0.13. Running only the sequential job on the same RAW disk in three separate pairs gave medians of 689 and 1,116 MiB/s respectively. The sequential result depends on the test conditions.
-
-### Measuring Ubuntu live media performance
-
-Compare debug runners on the same host drive. Start each run with a fresh disposable RAW disk, 4 vCPUs, 8 GiB of RAM, 1280×720 Virtio GPU and networking off. Boot Ubuntu Desktop 26.04.1 and let GNOME and the installer start. In the live session, mount an empty ext4 filesystem on the test disk at `/mnt`. Use a root Bash shell to time a file copy from the live image and a separate sequential write.
-
-```bash
-set -eu
-test "$(findmnt -n -o FSTYPE --mountpoint /mnt)" = ext4
-work=$(mktemp -d /mnt/bluevm-bench.XXXXXXXX)
-sync
-time { cp -ax /usr/bin /usr/share/doc "$work/"; sync; }
-time dd if=/dev/zero of="$work/data" bs=1M count=512 conv=fdatasync
-```
-
-Record both elapsed times separately. The copy includes decompression, file metadata, writes and the final sync. The sequential test measures a large write through the final data flush. Full installation also includes package configuration and may include downloads. Discard the test VM after the measurement.
-
-### Hardware checks
-
-On a WHP host with enough free RAM for a 6 GiB guest, run the hardware tests separately. The live tests boot both installers at all eight CPU counts with **Virtio GPU** + NAT + audio On + bidirectional clipboard + a temporary shared folder and **Software framebuffer** + Off + audio Off + clipboard Off + no shares, rotating through all three resolutions. Each boot runs in a child process with a three-minute Debian or five-minute Ubuntu timeout. Tests check Linux CPU discovery, I/O APIC discovery (`IOAPIC[0]`), modern `virtio-blk` (`1af4:1042`), `virtio-net` (`1af4:1041`), `virtio-rng` (`1af4:1044`), display PCI ID (`1af4:1050` when using Virtio GPU), audio PCI ID, virtio-fs PCI ID, virtio-console PCI ID (`1af4:1043` when clipboard is enabled), both block devices, the tablet PCI ID, the expected display driver, framebuffer dimensions, visible output and systemd startup.
-
-```powershell
-$env:BLUEVM_TEST_ISO = (Resolve-Path .\debian-live-13.8.0-amd64-xfce.iso).Path
-$env:BLUEVM_TEST_UBUNTU_ISO = (Resolve-Path .\ubuntu-26.04.1-desktop-amd64.iso).Path
-cargo test --locked -p bluevm-vmm --lib -- --include-ignored --test-threads=1
-```
-
-The boot checks stop at systemd. For release validation, complete each graphical installation and log into the installed desktop. Verify Xfce on Debian and GNOME Wayland on Ubuntu at all three resolutions. Check that the tablet appears in `/proc/bus/input/devices` and verify edge alignment, scrolling, dragging, and clicks near the letterbox bars. Switch between seamless and captured input. Test keyboard focus, Right Ctrl, fullscreen, and moving the console between monitors with different scaling. Close and reopen it from the other client and check the manager preview. Measure frame delivery during continuous movement at 1080p, then check the reduced sampling rate with the console closed.
-
-Use a separate disposable VM for each image. After installation, shut down and make the ISO unavailable. Boot the same disk at 1, 2, 4 and 8 vCPUs. Verify `nproc` and the contents of a persistent file after each boot.
-
-Test an installed v0.4 Debian VM and a fresh Ubuntu VM. For each, create a snapshot, change a persistent file, update the kernel and rebuild its initrd. Boot the modified disk, then restore the original snapshot. Verify the original file and boot image. Restore the automatic snapshot and consolidate. Verify the modified system again. Check both clients and confirm that deleting a shared ancestor leaves the remaining branches usable.
-
-For each installed test guest, clone the current disk and an older snapshot without the ISO. Verify their different file contents and settings. Boot the source and clone together, check their MAC addresses and NAT connectivity, and make distinct persistent changes. Shut down and delete the disposable source and all its snapshots, then reboot the clones. Check cancellation in both clients and confirm the source still boots.
-
-Run CPU-bound workers on all eight cores for 30 minutes while verifying disk writes and transferring checksummed data over SSH. Confirm that the workers execute concurrently and check for stalls, kernel errors or mismatched data. Run ten consecutive restarts, then verify graceful shutdown. Test force-off separately on a disposable VM.
-
-With NAT enabled, check DNS, load an HTTPS page, and follow the SSH example above. Restart and reconnect. Run a second VM with a different host port, then check that reusing a busy port fails cleanly. Verify that a v0.1 VM starts offline and that switching a VM to **Off** removes the adapter.
-
-With audio enabled on each guest, confirm `lspci -nn | grep 1059`, `lsmod | grep virtio_snd`, `aplay -l` and `wpctl status` select the VirtIO Sound sink automatically. Run `speaker-test -t sine -f 440 -c 2 -l 1` and play video to verify clean stereo playback and A/V sync. Toggle **Mute** / **Unmute** in the toolbar and with **Right Ctrl + M**, close and reopen the console while audio is playing, switch the Windows default playback device mid-stream, and confirm **BlueVM — `<VM name>`** appears in the Windows Volume Mixer. Verify a v0.5 VM starts with audio **Off** and enables cleanly via **Settings** or `bluevm set <vm> --audio on`.
-
-With shared folders attached on each guest (one read-only and one read-write), confirm `lspci -nn | grep 105a` and `findmnt /mnt/shared` show `bluevm` mounted automatically. Verify the read-only folder refuses writes even as `root`, and that files created, edited, renamed, `mmap`-ed and deleted in the read-write folder appear immediately on Windows. Restart the VM and confirm `/mnt/shared` remounts cleanly. Move a configured Windows folder while stopped and confirm `bluevm list` still succeeds while `bluevm start` reports the missing folder.
-
-With **Virtio GPU** enabled on each guest (Debian Xfce and Ubuntu GNOME Wayland), confirm `lspci -nn | grep 1050` and `lsmod | grep virtio_gpu`. Verify the guest desktop boots cleanly at the initial resolution, then resize the console window, maximize, and toggle fullscreen (**Right Ctrl + F**); confirm the guest desktop resizes dynamically without black bars and the toolbar updates to the live resolution. Toggle **Auto-resize** / **Fixed size** and verify resizing stops while fixed and resumes when re-enabled. Move the pointer across window edges and check the hardware cursor shape and hotspot alignment. Confirm idle CPU drops once the desktop is still and frame delivery feels smooth up to 60 fps during animation. Verify a v0.8 VM keeps **Software framebuffer** until switched via **Settings** or `bluevm set <vm> --display gpu`.
-
-With **Shared clipboard** enabled on Ubuntu 26.04.1 LTS (out of the box) and Debian 13.8.0 Xfce (after `sudo apt install spice-vdagent`), confirm `lspci -nn | grep 1043`, `/dev/virtio-ports/com.redhat.spice.0`, and `systemctl status spice-vdagentd`. Test bidirectional multiline Unicode text (`CRLF` ↔ `LF`) and images (Windows Snipping Tool ↔ guest apps, guest screenshot ↔ Windows Paint), and confirm selecting text in a Linux terminal (`PRIMARY`) does not overwrite the Windows clipboard. Toggle **Clipboard** / **Clipboard paused** (**Right Ctrl + B**), close and reopen the console, and test `host-to-guest`, `guest-to-host`, and `off` (confirming `1af4:1043` is absent when `off`). Verify a v0.9 VM keeps clipboard **Off** until switched, two running VMs do not ping-pong clipboard updates, and clipboard reconnects cleanly after a guest restart.
-
-To review the manager at the default and minimum window sizes in both themes, run `cargo test --locked -p bluevm-gui render_views -- --ignored` with the tiny-skia backend. The first run writes snapshots under `target/ui`. Later runs compare against those local files.
 
 ## Code organization
 

@@ -70,16 +70,81 @@ pub fn live(iso: &mut File, installer: InstallerId) -> Result<Boot> {
         InstallerId::Ubuntu => (
             "CASPER",
             "INITRD",
-            "boot=casper live-media=/dev/vdb noprompt",
+            "boot=casper live-media=/dev/vdb noprompt fsck.mode=skip systemd.condition_needs_update=0",
         ),
     };
     let dir = iso_entry(iso, &root, directory)?;
+    let mut initrd = iso_entry(iso, &dir, initrd)?;
+    if installer == InstallerId::Ubuntu {
+        append_live_helpers(&mut initrd);
+    }
     Ok(Boot {
         installer,
         kernel: iso_entry(iso, &dir, "VMLINUZ")?,
-        initrd: iso_entry(iso, &dir, initrd)?,
+        initrd,
         args: args.into(),
     })
+}
+/// Files added to the Ubuntu live session: path, mode, contents.
+const LIVE_HELPERS: [(&str, u32, &str); 7] = [
+    ("bluevm", 0o040755, ""),
+    ("conf/conf.d/bluevm", 0o100644, include_str!("live/conf.sh")),
+    (
+        "scripts/init-bottom/bluevm",
+        0o100755,
+        include_str!("live/init-bottom.sh"),
+    ),
+    (
+        "bluevm/mount.squashfs",
+        0o100755,
+        include_str!("live/mount.squashfs"),
+    ),
+    (
+        "bluevm/unattended-upgrades",
+        0o100755,
+        include_str!("live/unattended-upgrades"),
+    ),
+    (
+        "bluevm/install.service",
+        0o100644,
+        include_str!("live/install.service"),
+    ),
+    (
+        "bluevm/install.py",
+        0o100644,
+        include_str!("live/install.py"),
+    ),
+];
+/// Appends a `newc` cpio archive, which the kernel unpacks over the ISO's own.
+fn append_live_helpers(initrd: &mut Vec<u8>) {
+    let trailer = ("TRAILER!!!", 0, "");
+    for (i, (name, mode, data)) in LIVE_HELPERS.into_iter().chain([trailer]).enumerate() {
+        initrd.resize(initrd.len().next_multiple_of(4), 0);
+        let header = [
+            i as u32 + 1, // inode
+            mode,
+            0, // uid
+            0, // gid
+            1, // links
+            0, // mtime
+            data.len() as u32,
+            0, // device
+            0,
+            0, // rdevice
+            0,
+            name.len() as u32 + 1,
+            0, // checksum, unused by newc
+        ];
+        initrd.extend_from_slice(b"070701");
+        for field in header {
+            initrd.extend_from_slice(format!("{field:08x}").as_bytes());
+        }
+        initrd.extend_from_slice(name.as_bytes());
+        initrd.push(0);
+        initrd.resize(initrd.len().next_multiple_of(4), 0);
+        initrd.extend_from_slice(data.as_bytes());
+    }
+    initrd.resize(initrd.len().next_multiple_of(4), 0);
 }
 struct Slice {
     file: Arc<Disk>,
@@ -573,7 +638,7 @@ mod tests {
                 InstallerId::Ubuntu,
                 "CASPER",
                 "INITRD.;1",
-                "boot=casper live-media=/dev/vdb noprompt",
+                "boot=casper live-media=/dev/vdb noprompt fsck.mode=skip systemd.condition_needs_update=0",
             ),
         ] {
             let mut f = tempfile::tempfile()?;
@@ -593,7 +658,8 @@ mod tests {
             f.write_all(b"init")?;
             let boot = live(&mut f, id)?;
             assert_eq!(boot.kernel, b"abc");
-            assert_eq!(boot.initrd, b"init");
+            assert!(boot.initrd.starts_with(b"init"));
+            assert_eq!(boot.initrd.len() > 4, id == InstallerId::Ubuntu);
             assert_eq!(boot.args, args);
             let cmd = cmdline(id, 2, DisplayMode::Framebuffer, &boot.args, true);
             assert_eq!(cmd.contains("nomodeset"), id == InstallerId::Debian);
@@ -613,6 +679,37 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn live_helpers_form_a_cpio_archive() {
+        // An odd length stands in for the compressed tail of the ISO's initrd.
+        let mut initrd = vec![7; 5];
+        append_live_helpers(&mut initrd);
+        assert_eq!(initrd[..8], [7, 7, 7, 7, 7, 0, 0, 0]);
+        let mut found = vec![];
+        let mut at = 8;
+        loop {
+            assert_eq!(&initrd[at..at + 6], b"070701");
+            let field = |n: usize| {
+                let hex = std::str::from_utf8(&initrd[at + 6 + n * 8..at + 14 + n * 8]).unwrap();
+                usize::from_str_radix(hex, 16).unwrap()
+            };
+            let (mode, size, name_len) = (field(1), field(6), field(11));
+            let name = std::str::from_utf8(&initrd[at + 110..at + 109 + name_len]).unwrap();
+            assert_eq!(initrd[at + 109 + name_len], 0);
+            let data = (at + 110 + name_len).next_multiple_of(4);
+            at = (data + size).next_multiple_of(4);
+            if name == "TRAILER!!!" {
+                break;
+            }
+            let text = std::str::from_utf8(&initrd[data..data + size]).unwrap();
+            assert!(!text.contains('\r'), "{name} must keep Unix line endings");
+            found.push((name.to_owned(), mode as u32, text.to_owned()));
+        }
+        assert_eq!(at, initrd.len());
+        let expected = LIVE_HELPERS.map(|(n, m, d)| (n.to_owned(), m, d.to_owned()));
+        assert_eq!(found, expected);
     }
 
     #[test]
