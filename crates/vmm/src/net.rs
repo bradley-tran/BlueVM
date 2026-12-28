@@ -4,6 +4,7 @@ use crate::{
     ioapic::InterruptSink,
     machine::Ram,
     pci::extract,
+    state::saved,
     virtio::{
         DRIVER_OK, DeviceSpec, FAILED, FEATURES_OK, NEEDS_RESET, NO_VECTOR, PciCore, PciStep, Ring,
         VIRTIO_F_VERSION_1, VIRTIO_RING_F_INDIRECT_DESC,
@@ -14,6 +15,7 @@ use async_channel::{Receiver, Sender, bounded};
 use bluevm_core::{Forward, Network, NetworkMode, Uuid, Vm};
 use consomme::{ChecksumState, Client, Consomme, ConsommeParams, MIN_MTU};
 use pal_async::{DefaultDriver, DefaultPool, driver::Driver};
+use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     future::poll_fn,
@@ -278,6 +280,24 @@ struct Transport {
     queues: [Ring; 2],
 }
 
+saved! {
+    struct Fields of Transport {
+        feature_select: u32,
+        driver_select: u32,
+        features: u64,
+        status: u8,
+        isr: u8,
+        selected: u16,
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SavedNet {
+    pci: PciCore,
+    fields: Fields,
+    queues: [Ring; 2],
+}
+
 impl Transport {
     fn new(nic: Nic) -> Self {
         Self {
@@ -448,6 +468,24 @@ impl Net {
             pci: PciCore::new(Self::spec()),
             state: Transport::new(nic),
         }
+    }
+
+    pub fn save(&self) -> SavedNet {
+        SavedNet {
+            pci: self.pci.clone(),
+            fields: self.state.save_fields(),
+            queues: self.state.queues,
+        }
+    }
+
+    /// The guest continues with a new NAT, which resets its open connections.
+    pub fn restore(&mut self, saved: SavedNet, ram: &Ram) -> Result<()> {
+        self.pci.restore(saved.pci)?;
+        self.state.load_fields(saved.fields);
+        for (q, ring) in self.state.queues.iter_mut().zip(saved.queues) {
+            q.restore(ring, ram)?;
+        }
+        Ok(())
     }
 
     pub fn intx_asserted(&self) -> bool {

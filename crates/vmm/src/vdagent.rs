@@ -1,7 +1,9 @@
 //! Pure SPICE VDAgent clipboard protocol framing, state machine, and text/image
 //! format converters. Contains no Win32 calls so everything is unit-testable.
+use crate::state::saved;
 use anyhow::{Result, bail, ensure};
 use bluevm_core::ClipboardMode;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     io::Cursor,
@@ -85,7 +87,7 @@ pub fn encode_message(port: u32, msg_type: u32, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Stateful streaming decoder for `VDIChunkHeader` + `VDAgentMessage`.
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct VdaDecoder {
     hdr_buf: [u8; VDI_CHUNK_HDR_LEN],
     hdr_pos: usize,
@@ -229,7 +231,7 @@ pub enum HostAction {
     ReadyChanged(bool),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Owner {
     None,
     Host,
@@ -260,7 +262,31 @@ pub struct VdaEngine {
     pending_fetch: Option<PendingFetch>,
 }
 
+saved! {
+    /// What the guest's agent knows about this side. A fetch from the guest
+    /// that is under way is abandoned.
+    pub struct SavedEngine of VdaEngine {
+        guest_open: bool,
+        ready: bool,
+        decoder: VdaDecoder,
+        guest_selection: bool,
+        guest_max_clipboard: bool,
+        guest_lineend_lf: bool,
+        guest_lineend_crlf: bool,
+        guest_no_release_on_regrab: bool,
+        owner: Owner,
+    }
+}
+
 impl VdaEngine {
+    pub fn save(&self) -> SavedEngine {
+        self.save_fields()
+    }
+
+    pub fn restore(&mut self, saved: SavedEngine) {
+        self.load_fields(saved);
+    }
+
     pub fn new(mode: ClipboardMode) -> Self {
         Self {
             mode,

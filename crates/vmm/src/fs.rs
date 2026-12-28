@@ -5,11 +5,18 @@ use crate::{
     ioapic::InterruptSink,
     machine::Ram,
     pci::extract,
+    share_fs::SavedShares,
+    state::saved,
     virtio::{DeviceSpec, NO_VECTOR, PciCore, PciStep},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use bluevm_core::SHARE_TAG;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    sync::mpsc::{SyncSender, sync_channel},
+    time::Duration,
+};
 
 pub const SLOT: u8 = 6;
 
@@ -32,6 +39,9 @@ const MAX_PENDING: usize = 2 * MAX_QUEUE as usize;
 const MAX_READ: usize = 2 << 20;
 const MAX_WRITE: usize = 2 << 20;
 
+// Reopening files on a network drive can take a while.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+
 const NOTIFY: usize = 56;
 const ISR: usize = 64;
 const DEVICE: usize = 68;
@@ -45,6 +55,8 @@ pub(crate) enum FsCmd {
         max_reply: usize,
     },
     Reset,
+    Save(SyncSender<Result<SavedShares>>),
+    Restore(Box<SavedShares>, SyncSender<Result<()>>),
 }
 
 pub(crate) struct FsDone {
@@ -82,7 +94,7 @@ fn write_out(ram: &Ram, segs: &[(u64, usize)], data: &[u8]) -> Result<usize> {
     Ok(written)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Ring {
     size: u16,
     enabled: bool,
@@ -248,6 +260,25 @@ struct Transport {
     next_seq: u64,
     pending: HashMap<u64, PendingReq>,
     backend: Box<dyn FsBackend>,
+}
+
+saved! {
+    struct Fields of Transport {
+        feature_select: u32,
+        driver_select: u32,
+        features: u64,
+        status: u8,
+        isr: u8,
+        selected: u16,
+        queues: [Ring; NUM_QUEUES],
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SavedFs {
+    pci: PciCore,
+    fields: Fields,
+    shares: SavedShares,
 }
 
 impl Transport {
@@ -521,6 +552,40 @@ impl Fs {
         }
     }
 
+    /// Whether every request that the guest announced has completed.
+    pub fn idle(&self) -> bool {
+        self.state.pending.is_empty() || !self.state.enabled()
+    }
+
+    pub fn save(&mut self) -> Result<SavedFs> {
+        ensure!(self.idle(), "shared folders are busy");
+        let (tx, rx) = sync_channel(1);
+        self.state.backend.send(FsCmd::Save(tx));
+        let shares = rx
+            .recv_timeout(REPLY_TIMEOUT)
+            .context("shared folders did not respond")??;
+        Ok(SavedFs {
+            pci: self.pci.clone(),
+            fields: self.state.save_fields(),
+            shares,
+        })
+    }
+
+    pub fn restore(&mut self, mut saved: SavedFs, ram: &Ram) -> Result<()> {
+        for q in saved.fields.queues.iter_mut().filter(|q| q.enabled) {
+            q.enable(ram)?;
+        }
+        self.pci.restore(saved.pci)?;
+        self.state.load_fields(saved.fields);
+        self.state.avail_cursor = self.state.queues.map(|q| q.last);
+        let (tx, rx) = sync_channel(1);
+        self.state
+            .backend
+            .send(FsCmd::Restore(Box::new(saved.shares), tx));
+        rx.recv_timeout(REPLY_TIMEOUT)
+            .context("shared folders did not respond")?
+    }
+
     pub fn intx_asserted(&self) -> bool {
         self.pci.intx_asserted(self.state.isr)
     }
@@ -588,8 +653,7 @@ impl Fs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{pci::Pci, share::ShareSession};
-    use anyhow::Context;
+    use crate::{pci::Pci, serial::Serial, share::ShareSession};
     use bluevm_core::{AudioMode, Network, Resolution, SharedFolder, Uuid, Vm};
     use fuse::protocol::*;
     use std::{
@@ -770,6 +834,7 @@ mod tests {
             storage: None,
             network: Network::offline(),
             shares,
+            suspended: None,
         }
     }
 
@@ -835,7 +900,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            Serial::new(None, Default::default()),
             1,
             Arc::new(|| {}),
         )?;
@@ -852,7 +917,7 @@ mod tests {
             None,
             Some(fs),
             None,
-            None,
+            Serial::new(None, Default::default()),
             1,
             Arc::new(|| {}),
         )?;
@@ -1395,6 +1460,199 @@ mod tests {
         .context("expected error for file")?;
         let msg = format!("{err:#}");
         assert!(msg.contains("Plain"), "{msg}");
+        Ok(())
+    }
+
+    /// Sends FUSE requests and returns the error with the rest of the reply.
+    struct Guest {
+        dev: Fs,
+        ram: Ram,
+        unique: u64,
+    }
+
+    impl Guest {
+        fn call(&mut self, opcode: u32, node: u64, payload: &[u8]) -> (i32, Vec<u8>) {
+            self.unique += 1;
+            let req = fuse_req(opcode, self.unique, node, payload);
+            let (mut resp, _) = roundtrip(&mut self.dev, &self.ram, REQUESTQ, &req, 4096, false);
+            (fuse_error(&resp), resp.split_off(16))
+        }
+
+        fn ok(&mut self, opcode: u32, node: u64, payload: &[u8]) -> Vec<u8> {
+            let (error, body) = self.call(opcode, node, payload);
+            assert_eq!(error, 0, "opcode {opcode}");
+            body
+        }
+
+        fn lookup(&mut self, parent: u64, name: &str) -> u64 {
+            number(&self.ok(FUSE_LOOKUP, parent, format!("{name}\0").as_bytes()))
+        }
+
+        fn open(&mut self, opcode: u32, node: u64, flags: i32) -> u64 {
+            number(&self.ok(opcode, node, &(flags as u64).to_le_bytes()))
+        }
+
+        fn read(&mut self, node: u64, fh: u64) -> (i32, Vec<u8>) {
+            self.call(FUSE_READ, node, &read_in(fh, 0, 64))
+        }
+
+        fn write(&mut self, node: u64, fh: u64, offset: u64, data: &[u8]) -> i32 {
+            let mut req = read_in(fh, offset, data.len() as u32);
+            req.extend_from_slice(data);
+            self.call(FUSE_WRITE, node, &req).0
+        }
+
+        /// Names from `offset`, and where the next call continues.
+        fn list(&mut self, node: u64, fh: u64, mut offset: u64, size: u32) -> (Vec<String>, u64) {
+            let body = self.ok(FUSE_READDIR, node, &read_in(fh, offset, size));
+            let (mut names, mut rest) = (Vec::new(), body.as_slice());
+            while !rest.is_empty() {
+                offset = number(&rest[8..]);
+                let len = u32::from_le_bytes(rest[16..20].try_into().unwrap()) as usize;
+                names.push(String::from_utf8(rest[24..24 + len].to_vec()).unwrap());
+                rest = &rest[(24 + len).next_multiple_of(8)..];
+            }
+            (names, offset)
+        }
+    }
+
+    fn number(bytes: &[u8]) -> u64 {
+        u64::from_le_bytes(bytes[..8].try_into().unwrap())
+    }
+
+    /// Arguments of READ, READDIR and WRITE.
+    fn read_in(fh: u64, offset: u64, size: u32) -> Vec<u8> {
+        let mut req = [fh.to_le_bytes(), offset.to_le_bytes()].concat();
+        req.extend_from_slice(&size.to_le_bytes());
+        req.resize(40, 0);
+        req
+    }
+
+    #[test]
+    fn open_files_survive_a_restore() -> Result<()> {
+        let (rw, ro) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let path = |name: &str| rw.path().join(name);
+        for name in ["keep", "append", "gone", "moved", "replaced"] {
+            fs::write(path(name), name)?;
+        }
+        fs::write(ro.path().join("file"), "read-only")?;
+        fs::create_dir(path("many"))?;
+        for i in 0..40 {
+            fs::write(path("many").join(format!("file-{i:02}")), [])?;
+        }
+        let share = |name: &str, dir: &tempfile::TempDir, read_only| SharedFolder {
+            name: name.into(),
+            path: dir.path().into(),
+            read_only,
+        };
+        let vm = make_vm(vec![share("rw", &rw, false), share("ro", &ro, true)]);
+        let device = |vm: &Vm| -> Result<Fs> {
+            ShareSession::new(vm)?
+                .device(Arc::new(|| {}))?
+                .context("no device")
+        };
+        let mut dev = device(&vm)?;
+        let ram = Ram::new(8 << 20)?;
+        configure_device(&mut dev, &ram, OFFERED);
+        let init = fuse_init_msg(1);
+        roundtrip(&mut dev, &ram, REQUESTQ, &init, 256, false);
+        let mut guest = Guest {
+            dev,
+            ram,
+            unique: 1,
+        };
+
+        let root = guest.lookup(1, "rw");
+        let mut open = std::collections::HashMap::new();
+        for (name, flags) in [
+            ("keep", lx::O_RDWR),
+            ("append", lx::O_WRONLY | lx::O_APPEND),
+            ("gone", lx::O_RDWR),
+            ("moved", lx::O_RDWR),
+            ("replaced", lx::O_RDWR),
+        ] {
+            let node = guest.lookup(root, name);
+            open.insert(name, (node, guest.open(FUSE_OPEN, node, flags)));
+        }
+        let flags = lx::O_RDWR | lx::O_CREAT | lx::O_EXCL | lx::O_TRUNC;
+        let mut create = [flags as u32, lx::S_IFREG | 0o644, 0, 0]
+            .map(u32::to_le_bytes)
+            .concat();
+        create.extend_from_slice(b"created\0");
+        let reply = guest.ok(FUSE_CREATE, root, &create);
+        let created = (number(&reply), number(&reply[128..]));
+        assert_eq!(guest.write(created.0, created.1, 0, b"new"), 0);
+        let read_only = guest.lookup(1, "ro");
+        let read_only = guest.lookup(read_only, "file");
+        let read_only = (read_only, guest.open(FUSE_OPEN, read_only, lx::O_RDONLY));
+        let many = guest.lookup(root, "many");
+        let many = (many, guest.open(FUSE_OPENDIR, many, lx::O_RDONLY));
+        let (mut names, offset) = guest.list(many.0, many.1, 0, 512);
+        assert!(names.len() > 5 && names.len() < 30, "{names:?}");
+
+        let saved = serde_json::to_vec(&guest.dev.save()?)?;
+        // Nothing keeps the files open while the VM is suspended.
+        guest.dev = Fs::new(Box::new(MockBackend(Default::default())));
+        fs::remove_file(path("gone"))?;
+        fs::rename(path("moved"), path("elsewhere"))?;
+        fs::remove_file(path("replaced"))?;
+        fs::write(path("replaced"), "host")?;
+
+        let mut other = vm.clone();
+        other.shares[0].read_only = true;
+        let error = device(&other)?
+            .restore(serde_json::from_slice(&saved)?, &guest.ram)
+            .unwrap_err();
+        assert!(error.to_string().contains("have changed"), "{error}");
+        guest.dev = device(&vm)?;
+        guest
+            .dev
+            .restore(serde_json::from_slice(&saved)?, &guest.ram)?;
+
+        let (node, fh) = open["keep"];
+        assert_eq!(guest.read(node, fh), (0, b"keep".to_vec()));
+        assert_eq!(guest.write(node, fh, 4, b"ing"), 0);
+        assert_eq!(fs::read(path("keep"))?, b"keeping");
+        let (node, fh) = open["append"];
+        assert_eq!(guest.write(node, fh, 6, b"ed"), 0);
+        assert_eq!(fs::read(path("append"))?, b"appended");
+        // Creating flags must not empty the file when it is opened again.
+        assert_eq!(guest.read(created.0, created.1), (0, b"new".to_vec()));
+        for name in ["gone", "moved", "replaced"] {
+            let (node, fh) = open[name];
+            assert_eq!(guest.read(node, fh).0, -lx::EIO, "{name}");
+            assert_eq!(guest.write(node, fh, 0, b"guest"), -lx::EIO, "{name}");
+        }
+        assert_eq!(fs::read(path("replaced"))?, b"host");
+        assert_eq!(fs::read(path("elsewhere"))?, b"moved");
+        assert!(!path("gone").exists());
+        let (node, fh) = read_only;
+        assert_eq!(guest.read(node, fh), (0, b"read-only".to_vec()));
+        let writable = (lx::O_RDWR as u64).to_le_bytes();
+        assert_eq!(guest.call(FUSE_OPEN, node, &writable).0, -lx::EROFS);
+
+        // The guest reads the rest of the directory.
+        let mut next = offset;
+        loop {
+            let (more, end) = guest.list(many.0, many.1, next, 512);
+            if more.is_empty() {
+                break;
+            }
+            names.extend(more);
+            next = end;
+        }
+        names.sort();
+        let expected = (0..40).map(|i| format!("file-{i:02}"));
+        let expected: Vec<_> = [".".to_owned(), "..".to_owned()]
+            .into_iter()
+            .chain(expected)
+            .collect();
+        assert_eq!(names, expected);
+
+        // Known files keep their node and new handles do not reuse old ones.
+        assert_eq!(guest.lookup(root, "keep"), open["keep"].0);
+        let fresh = guest.open(FUSE_OPEN, open["keep"].0, lx::O_RDONLY);
+        assert!(open.values().all(|&(_, fh)| fh != fresh));
         Ok(())
     }
 }

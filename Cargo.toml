@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 license = "GPL-3.0-only"
 rust-version = "1.97"
@@ -14,8 +14,12 @@ bluevm-vmm = { path = "crates/vmm" }
 anyhow = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
+crc32c = "0.6"
 ext4-view = { version = "1", features = ["std"] }
-iced = { version = "0.14", default-features = false, features = ["wgpu", "tokio", "image-without-codecs", "advanced"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu-bare", "tokio", "image-without-codecs", "advanced"] }
+# Selects the backends for iced. OpenGL would add a hidden window that never
+# answers Windows, which then holds up every sign-out.
+wgpu = { version = "27", default-features = false, features = ["dx12", "vulkan", "wgsl", "parking_lot"] }
 rfd = "0.17"
 png = "0.18"
 serde = { version = "1", features = ["derive"] }

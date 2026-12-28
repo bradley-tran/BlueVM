@@ -73,8 +73,18 @@ fn setup_blk(
 
 #[test]
 fn multiqueue_msix_write_flush_read() -> Result<()> {
+    write_flush_read(false)
+}
+
+#[test]
+fn requests_continue_after_a_restore() -> Result<()> {
+    write_flush_read(true)
+}
+
+fn write_flush_read(suspend: bool) -> Result<()> {
     let file = tempfile::tempfile()?;
     file.set_len(8192)?;
+    let copy = file.try_clone()?;
     let ram = Ram::new(8 << 20)?;
     let sink = TestSink::new();
     let mut dev = Block::new_sync(1, Disk::raw(file)?, false, 4);
@@ -121,6 +131,22 @@ fn multiqueue_msix_write_flush_read() -> Result<()> {
             data: 0x4052
         }]
     );
+
+    if suspend {
+        assert!(dev.idle());
+        dev.sync()?;
+        let saved = serde_json::to_vec(&dev.save())?;
+        dev.close()?;
+        let other = tempfile::tempfile()?;
+        other.set_len(4096)?;
+        let mut other = Block::new_sync(1, Disk::raw(other)?, false, 4);
+        let error = other
+            .restore(serde_json::from_slice(&saved)?, &ram)
+            .unwrap_err();
+        assert!(error.to_string().contains("disk mismatch"), "{error}");
+        dev = Block::new_sync(1, Disk::raw(copy)?, false, 4);
+        dev.restore(serde_json::from_slice(&saved)?, &ram)?;
+    }
 
     // Read on queue 0 -> expects MSI-X vector 1 (APIC ID 1, vector 0x51).
     let q0 = 0x10000;

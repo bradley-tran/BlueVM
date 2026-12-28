@@ -109,10 +109,10 @@ fn tool(s: &str, glyph: char, msg: Msg) -> iced::widget::Button<'_, Msg> {
     .on_press(msg)
 }
 fn status<'a>(state: State) -> Ui<'a> {
-    let color = if state == State::Running {
-        Color::from_rgb8(24, 164, 99)
-    } else {
-        Color::from_rgb8(137, 148, 163)
+    let color = match state {
+        State::Running => Color::from_rgb8(24, 164, 99),
+        State::Suspended => Color::from_rgb8(217, 144, 24),
+        State::Stopped | State::Busy => Color::from_rgb8(137, 148, 163),
     };
     row![
         container(space().width(8).height(8)).style(move |_| container::Style {
@@ -124,6 +124,7 @@ fn status<'a>(state: State) -> Ui<'a> {
             State::Running => "Running",
             State::Stopped => "Stopped",
             State::Busy => "Busy",
+            State::Suspended => "Suspended",
         })
     ]
     .spacing(7)
@@ -363,7 +364,7 @@ impl App {
         let content = match self.page {
             Page::Clone(_) if self.clone_job.is_some() => self.clone_progress(),
             Page::Create | Page::Edit | Page::Clone(_) => self.form_view(),
-            Page::Delete | Page::Force => self.confirm(),
+            Page::Delete | Page::Force | Page::Discard => self.confirm(),
             Page::Snapshots | Page::Restore(_) | Page::DeleteSnapshot(_) | Page::Compact => {
                 self.snapshots_view()
             }
@@ -401,6 +402,8 @@ impl App {
             head = head
                 .push(tool("Settings", '\u{e713}', Msg::Navigate(Page::Edit)).style(outline))
                 .push(tool("Start VM", '\u{e768}', Msg::Start));
+        } else if item.state == State::Suspended {
+            head = head.push(tool("Resume", '\u{e768}', Msg::Start));
         }
         let mut body = Column::new().spacing(12).width(Fill);
         if let Some(e) = &item.error {
@@ -442,6 +445,7 @@ impl App {
             );
             body = body.push(
                 row![
+                    tool("Suspend", '\u{e769}', Msg::Control(Action::Suspend)).style(outline),
                     tool("Shut down", '\u{e7e8}', Msg::Control(Action::Shutdown)).style(outline),
                     tool("Restart", '\u{e777}', Msg::Control(Action::Restart)).style(outline),
                     space().width(Fill),
@@ -450,6 +454,30 @@ impl App {
                 .spacing(10)
                 .align_y(Center),
             );
+        }
+        if item.state == State::Suspended
+            && let Some(saved) = &vm.suspended
+        {
+            let details = column![
+                text("Resume to continue where you left off. To change settings or use snapshots, resume and shut down the VM first.").size(14),
+                hint(format!(
+                    "Saved {}    ·    {} MiB on disk",
+                    saved.created_utc,
+                    saved.bytes >> 20
+                )),
+            ]
+            .spacing(7)
+            .width(Fill);
+            body = body.push(section(
+                '\u{e769}',
+                "Suspended",
+                row![
+                    details,
+                    action("Discard saved state", Msg::Navigate(Page::Discard)).style(outline)
+                ]
+                .spacing(16)
+                .align_y(Center),
+            ));
         }
         if !vm.installed {
             let disk = format!("the {} GiB virtual disk (/dev/vda)", vm.disk_gib);
@@ -608,9 +636,14 @@ impl App {
                 if !share.path.is_dir() {
                     shared = shared.push(
                         text(format!(
-                            "Folder “{}” was not found at {}. Fix or remove it before starting.",
+                            "Folder “{}” was not found at {}. {}",
                             share.name,
-                            share.path.display()
+                            share.path.display(),
+                            if item.state == State::Suspended {
+                                "Put it back before resuming."
+                            } else {
+                                "Fix or remove it before starting."
+                            }
                         ))
                         .size(13)
                         .style(text::warning),
@@ -619,7 +652,7 @@ impl App {
             }
         }
         body = body.push(section('\u{e8b7}', "Shared folders", shared));
-        if item.state == State::Stopped {
+        if matches!(item.state, State::Stopped | State::Suspended) {
             body = body.push(
                 row![
                     hint("Windows Hypervisor Platform"),
@@ -743,10 +776,12 @@ impl App {
         }
         body = body.push(container(disk).padding(16).style(panel));
         if !ready {
-            body = body.push(hint(if item.state == State::Running {
-                "Shut down the VM to create, clone, restore or delete snapshots."
-            } else {
-                "Wait for the current operation to finish."
+            body = body.push(hint(match item.state {
+                State::Running => "Shut down the VM to create, clone, restore or delete snapshots.",
+                State::Suspended => {
+                    "Resume and shut down the VM to create, clone, restore or delete snapshots."
+                }
+                _ => "Wait for the current operation to finish.",
             }));
         } else if !full {
             if vm.storage.is_none() {
@@ -1312,10 +1347,9 @@ impl App {
         .into()
     }
     fn confirm(&self) -> Ui<'_> {
-        let delete = self.page == Page::Delete;
         let name = self.selected().map(|v| v.vm.name.as_str()).unwrap_or("");
-        let (title, message, commit) = if delete {
-            (
+        let (title, message, commit) = match self.page {
+            Page::Delete => (
                 "Delete virtual machine?",
                 format!(
                     "This permanently deletes {name}, its virtual disk and {} snapshots. \
@@ -1323,15 +1357,22 @@ impl App {
                     self.selected().map_or(0, |v| v.vm.snapshots().len())
                 ),
                 "Delete permanently",
-            )
-        } else {
-            (
+            ),
+            Page::Discard => (
+                "Discard saved state?",
+                format!(
+                    "This discards the saved memory of {name}. {}",
+                    bluevm_core::DISCARD_WARNING
+                ),
+                "Discard saved state",
+            ),
+            _ => (
                 "Force power off?",
                 format!(
                     "Forcing {name} off may cause data loss. Shut down from the guest when possible."
                 ),
                 "Force off",
-            )
+            ),
         };
         let actions = row![
             action("Cancel", Msg::Navigate(Page::Home)).style(outline),

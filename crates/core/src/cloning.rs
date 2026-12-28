@@ -37,7 +37,7 @@ impl Library {
         options: CloneOptions,
         mut progress: impl FnMut(CloneProgress) -> ControlFlow<()>,
     ) -> Result<Vm> {
-        let lease = self.acquire(source)?;
+        let lease = self.edit(source)?;
         let original = &lease.vm;
         ensure!(
             original.installed,
@@ -75,6 +75,7 @@ impl Library {
                 forwards: Vec::new(),
             },
             shares: Vec::new(),
+            suspended: None,
         };
         vm.validate()?;
         self.check_new_name(&vm.name)?;

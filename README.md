@@ -68,12 +68,37 @@ Use a name or UUID. Run `bluevm --help` for options. Add `--json` for machine-re
 .\bluevm.exe start Debian
 .\bluevm.exe console Debian
 .\bluevm.exe restart Debian
+.\bluevm.exe suspend Debian
 .\bluevm.exe stop Debian
 ```
 
-Closing either window or exiting the CLI leaves the VM running in the current Windows session. **Open console** or `console` reconnects. Shutdown and restart simulate the ACPI power button. Confirm shutdown inside the guest if prompted. GNOME powers off without asking. For a restart, the runner starts a fresh boot after shutdown. Closing Windows ends the runner, so shut down the guest before signing out.
+Closing either window or exiting the CLI leaves the VM running in the current Windows session. **Open console** or `console` reconnects. Shutdown and restart simulate the ACPI power button. Confirm shutdown inside the guest if prompted. GNOME powers off without asking. For a restart, the runner starts a fresh boot after shutdown. When you sign out of Windows, shut down or restart the PC, BlueVM [suspends running VMs](#suspend-and-resume).
 
 Use `stop Debian --force` only when necessary. It cuts power and can lose guest data. `delete Debian` permanently removes a stopped VM and its disk after name confirmation. `--yes` skips the prompt.
+
+## Suspend and resume
+
+Suspend saves the memory of a running VM to disk and stops it. Resume continues exactly where the guest left off, even after Windows has restarted. This works at any time, including during an installation. Choose **Suspend** and later **Resume** in the manager, or use the CLI:
+
+```powershell
+.\bluevm.exe suspend Debian
+.\bluevm.exe start Debian
+.\bluevm.exe discard Debian
+```
+
+`suspend` returns when everything is saved. `start` resumes a suspended VM. `discard` deletes the saved memory after confirmation, and `--yes` skips the prompt. The guest then loses everything it had not written to its disk, as after a power cut.
+
+**BlueVM also suspends running VMs when you sign out, shut down or restart Windows.** Windows shows **Suspending `<VM name>`** until the VM is saved. If you choose to continue anyway, or Windows forces the shutdown, the guest loses power. Suspended VMs do not resume by themselves after you sign in again.
+
+- **Disk space:** the saved memory is stored beside the virtual disk and needs up to the size of the VM's RAM. Memory that the guest never used takes no space. If there is not enough space, the VM continues to run, and the manager and `last-error.txt` give the reason.
+- **Privacy:** the file `saved.state` holds the guest's memory without encryption, which can include passwords and keys. BlueVM deletes it when the VM resumes.
+- **Settings, snapshots and clones** need a VM that is shut down, not suspended. Resume it and shut it down first, or discard its saved state.
+- **Network:** open connections end. The guest keeps its address, and TCP forwards work again after the resume.
+- **Shared folders:** files that the guest had open are opened again. If Windows has deleted, renamed or replaced such a file in the meantime, the guest gets an I/O error for it.
+- **Clock:** BlueVM sets the guest's clock after a resume if the guest runs the QEMU guest agent. Fedora Workstation includes it. On Debian and Ubuntu, run `sudo apt install qemu-guest-agent` once. Without the agent, the clock is behind until the guest synchronizes it.
+- **Same PC:** a saved state only resumes on the same processor, with the disk exactly as it was. BlueVM refuses anything else and keeps the saved state.
+
+**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it.
 
 ## Clone a VM
 
@@ -140,7 +165,7 @@ BlueVM freezes `disk.raw` as the base and stores changes in copy-on-write layers
 
 At eight active layers, choose **Consolidate** or run `bluevm snapshot compact Debian` before saving another snapshot. This combines the active changes into one layer and keeps all snapshots. Allow up to the virtual disk capacity plus metadata in free space for the new layer. Keep the VM stopped until it finishes.
 
-**Back up the entire stopped VM directory** reported by `info`. Keep `vm.json`, `disk.raw` and every `layer-*.vhdx` file together. The layers depend on their parents and BlueVM metadata. Never mount, rename or edit them separately. A local snapshot cannot protect against loss of the host drive.
+**Back up the entire stopped VM directory** reported by `info`. Keep `vm.json`, `disk.raw` and every `layer-*.vhdx` file together. A suspended VM also has a `saved.state`. The layers depend on their parents and BlueVM metadata. Never mount, rename or edit them separately. A local snapshot cannot protect against loss of the host drive.
 
 If an operation is interrupted, reopen the library and check `snapshot list`. BlueVM uses the last published configuration. If a layer is missing or invalid, preserve the directory and recover a matching complete backup. BlueVM refuses to boot an incomplete active chain. An interrupted operation can leave an extra file. BlueVM refuses VM deletion if it finds unexpected files.
 
@@ -216,7 +241,7 @@ Choose **Settings → Clipboard** in the manager or pass `--clipboard <bidirecti
 - **Debian 13.8.0 Xfce** requires installing the standard package once inside the guest: `sudo apt update && sudo apt install spice-vdagent`. `systemd`/`udev` starts `spice-vdagentd` automatically when `/dev/virtio-ports/com.redhat.spice.0` is present.
 - Text line endings normalize automatically between Windows (`CRLF`) and Linux (`LF`). Images convert between Linux `PNG`/`BMP` and Windows registered `PNG`, `CF_DIB`, and `CF_DIBV5`, with a 16 MiB payload limit. Only the standard `CLIPBOARD` selection is synced; X11 `PRIMARY` / `SECONDARY` mouse-highlight selections are ignored.
 - Clipboard sync automatically pauses whenever the console window is closed and resumes when reopened. Use **Clipboard** / **Clipboard paused** in the console toolbar or press **Right Ctrl + B** to pause or resume sync live; the pause state persists across console close/reopen and guest reboots within a VM session.
-- Choosing **Off** omits the `virtio-serial` PCI device completely.
+- Choosing **Off** removes the clipboard port from the guest. The `virtio-serial` device stays, because it also connects the [guest agent](#suspend-and-resume).
 
 ## Shared folders
 
@@ -269,7 +294,7 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 ## Limits and troubleshooting
 
 - BlueVM directly boots Linux with a `virtio-gpu` 2D display (or optional fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices.
-- Keep `/boot` on ext4. Debian and Ubuntu need it on the root partition. Disk encryption, LVM, guests other than Linux, firmware boot, 3D GPU acceleration, microphone/audio capture, per-endpoint host audio selection, live shared-folder hotplug, rich-text/HTML or file drag-and-drop clipboard transfers, USB, live snapshots and saved memory are outside v0.14.
+- Keep `/boot` on ext4. Debian and Ubuntu need it on the root partition. Disk encryption, LVM, guests other than Linux, firmware boot, 3D GPU acceleration, microphone/audio capture, per-endpoint host audio selection, live shared-folder hotplug, rich-text/HTML or file drag-and-drop clipboard transfers, USB and live snapshots are outside v0.15.
 - All 1–8 vCPU guests require WHP Local APIC (`xAPIC`) emulation. BlueVM provides a 24-pin Intel `82093AA` I/O APIC (`0xfec0_0000`), ACPI `DSDT` `_PRT` INTx routing (GSIs 16–23), and per-device MSI-X vectors across all vCPUs. All Virtio devices use the modern Virtio 1.0 PCI transport, including multi-queue `virtio-blk` (`1af4:1042`, one queue and vector per vCPU on `/dev/vda`), `virtio-net` (`1af4:1041`, split RX/TX vectors), and `virtio-rng` (`1af4:1044`, host entropy via Windows `BCryptGenRandom`). CPU hotplug and affinity controls are unavailable.
 - Networking supports IPv4 NAT and local TCP forwards. IPv6 forwarding, UDP port forwards, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.

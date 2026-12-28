@@ -8,7 +8,7 @@ use std::{
     },
 };
 use whp::{
-    ExitReason, Partition, PartitionConfig, PartitionProperty, Register64 as R,
+    ExitReason, Partition, PartitionConfig, PartitionProperty, ProcessorFeatures, Register64 as R,
     RegisterSegment as S, RegisterTable, abi::*,
 };
 use windows_sys::Win32::System::Memory::{
@@ -49,11 +49,11 @@ pub fn doctor() -> Result<()> {
         )?,
         "Enable CPU virtualization in firmware and Windows Hypervisor Platform in optionalfeatures.exe, then reboot"
     );
-    let _ = partition(1)?;
+    let _ = partition(1, None)?;
     Ok(())
 }
 
-fn partition(cpus: u32) -> Result<Partition> {
+fn partition(cpus: u32, features: Option<ProcessorFeatures>) -> Result<Partition> {
     ensure!(
         (1..=bluevm_core::MAX_CPUS).contains(&cpus),
         "invalid CPU count"
@@ -70,6 +70,11 @@ fn partition(cpus: u32) -> Result<Partition> {
     config.set_property(PartitionProperty::ExtendedVmExits(
         WHV_EXTENDED_VM_EXITS::X64CpuidExit,
     ))?;
+    if let Some(features) = features {
+        config
+            .set_property(PartitionProperty::ProcessorFeatures(features))
+            .context("limit the processor features to those that the guest knows")?;
+    }
     let leaves = crate::topology::leaves(whp::capabilities::processor_vendor()?);
     config.set_property(PartitionProperty::CpuidExitList(leaves))?;
     let p = config.create().context("set up WHP partition")?;
@@ -264,9 +269,17 @@ impl Drop for Machine {
 }
 impl Machine {
     pub fn new(mib: u32, cpus: u32, mode: Resolution) -> Result<Self> {
+        Self::with_features(mib, cpus, mode, None)
+    }
+    pub fn with_features(
+        mib: u32,
+        cpus: u32,
+        mode: Resolution,
+        features: Option<ProcessorFeatures>,
+    ) -> Result<Self> {
         ensure!((8..=16384).contains(&mib), "invalid RAM size");
         let ram = Ram::with_display((mib as usize) << 20, mode)?;
-        let partition = partition(cpus).with_context(|| {
+        let partition = partition(cpus, features).with_context(|| {
             format!("WHP could not configure {cpus} vCPU(s). Check virtualization support or try fewer vCPUs")
         })?;
         ram.map(&partition)?;
@@ -275,6 +288,14 @@ impl Machine {
             ram,
             cpus,
         })
+    }
+    /// All memory of the VM, including the framebuffer. vCPU threads borrow the
+    /// machine, so none can run while this exclusive borrow lasts.
+    pub fn image(&mut self) -> &mut [u8] {
+        let len = self.ram.len + self.ram.display.mapped_len + FCH_LEN;
+        // SAFETY: the allocation is initialized and exactly this long. Nothing
+        // else accesses it while `self` is borrowed exclusively.
+        unsafe { std::slice::from_raw_parts_mut(self.ram.base.as_ptr(), len) }
     }
     pub fn enter(&self, entry: u64, params: u64) -> Result<()> {
         let vp = self.partition.vp(0);

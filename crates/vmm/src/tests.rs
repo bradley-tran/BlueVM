@@ -6,6 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod suspend;
+
 #[test]
 #[ignore = "requires WHP and CPU virtualization"]
 fn whp_serial() -> Result<()> {
@@ -47,7 +49,7 @@ fn whp_secondary_exit() -> Result<()> {
                 None,
                 None,
                 None,
-                None,
+                serial::Serial::new(None, Default::default()),
                 cpus,
                 wake,
             )?;
@@ -61,7 +63,7 @@ fn whp_secondary_exit() -> Result<()> {
                 &DisplayState::default(),
                 &mut |_, _, _| {},
                 &mut |_| {},
-                || {},
+                &mut || {},
             );
             assert_eq!(serial.metadata()?.len(), 1);
             if fault {
@@ -252,7 +254,7 @@ fn whp_ioapic_and_msix() -> Result<()> {
             None,
             None,
             None,
-            None,
+            serial::Serial::new(None, Default::default()),
             cpus,
             wake,
         )?;
@@ -266,7 +268,7 @@ fn whp_ioapic_and_msix() -> Result<()> {
             &DisplayState::default(),
             &mut |_, _, _| {},
             &mut |_| {},
-            || {},
+            &mut || {},
         )?;
         assert_eq!(exit, Exit::Off);
         board.pci.close()?;
@@ -295,6 +297,7 @@ fn live_boot() -> Result<()> {
         bluevm_core::DisplayMode::Framebuffer,
         bluevm_core::AudioMode::Off,
         bluevm_core::ClipboardMode::Off,
+        false,
     )
 }
 
@@ -308,6 +311,7 @@ fn live_boot_nat() -> Result<()> {
         bluevm_core::DisplayMode::Gpu,
         bluevm_core::AudioMode::On,
         bluevm_core::ClipboardMode::Bidirectional,
+        false,
     )
 }
 
@@ -321,6 +325,7 @@ fn ubuntu_live_boot() -> Result<()> {
         bluevm_core::DisplayMode::Framebuffer,
         bluevm_core::AudioMode::Off,
         bluevm_core::ClipboardMode::Off,
+        false,
     )
 }
 
@@ -334,6 +339,7 @@ fn ubuntu_live_boot_nat() -> Result<()> {
         bluevm_core::DisplayMode::Gpu,
         bluevm_core::AudioMode::On,
         bluevm_core::ClipboardMode::Bidirectional,
+        false,
     )
 }
 
@@ -347,6 +353,7 @@ fn fedora_live_boot() -> Result<()> {
         bluevm_core::DisplayMode::Framebuffer,
         bluevm_core::AudioMode::Off,
         bluevm_core::ClipboardMode::Off,
+        false,
     )
 }
 
@@ -360,6 +367,7 @@ fn fedora_live_boot_nat() -> Result<()> {
         bluevm_core::DisplayMode::Gpu,
         bluevm_core::AudioMode::On,
         bluevm_core::ClipboardMode::Bidirectional,
+        false,
     )
 }
 
@@ -373,6 +381,105 @@ fn custom_live_boot() -> Result<()> {
         bluevm_core::DisplayMode::Gpu,
         bluevm_core::AudioMode::On,
         bluevm_core::ClipboardMode::Bidirectional,
+        false,
+    )
+}
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_ISO"]
+fn live_boot_suspend() -> Result<()> {
+    boot_matrix(
+        "tests::live_boot_suspend",
+        InstallerId::Debian,
+        bluevm_core::Network::offline(),
+        bluevm_core::DisplayMode::Framebuffer,
+        bluevm_core::AudioMode::Off,
+        bluevm_core::ClipboardMode::Off,
+        true,
+    )
+}
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_ISO"]
+fn live_boot_nat_suspend() -> Result<()> {
+    boot_matrix(
+        "tests::live_boot_nat_suspend",
+        InstallerId::Debian,
+        bluevm_core::Network::default(),
+        bluevm_core::DisplayMode::Gpu,
+        bluevm_core::AudioMode::On,
+        bluevm_core::ClipboardMode::Bidirectional,
+        true,
+    )
+}
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_UBUNTU_ISO"]
+fn ubuntu_live_boot_suspend() -> Result<()> {
+    boot_matrix(
+        "tests::ubuntu_live_boot_suspend",
+        InstallerId::Ubuntu,
+        bluevm_core::Network::offline(),
+        bluevm_core::DisplayMode::Framebuffer,
+        bluevm_core::AudioMode::Off,
+        bluevm_core::ClipboardMode::Off,
+        true,
+    )
+}
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_UBUNTU_ISO"]
+fn ubuntu_live_boot_nat_suspend() -> Result<()> {
+    boot_matrix(
+        "tests::ubuntu_live_boot_nat_suspend",
+        InstallerId::Ubuntu,
+        bluevm_core::Network::default(),
+        bluevm_core::DisplayMode::Gpu,
+        bluevm_core::AudioMode::On,
+        bluevm_core::ClipboardMode::Bidirectional,
+        true,
+    )
+}
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_FEDORA_ISO"]
+fn fedora_live_boot_suspend() -> Result<()> {
+    boot_matrix(
+        "tests::fedora_live_boot_suspend",
+        InstallerId::Fedora,
+        bluevm_core::Network::offline(),
+        bluevm_core::DisplayMode::Framebuffer,
+        bluevm_core::AudioMode::Off,
+        bluevm_core::ClipboardMode::Off,
+        true,
+    )
+}
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_FEDORA_ISO"]
+fn fedora_live_boot_nat_suspend() -> Result<()> {
+    boot_matrix(
+        "tests::fedora_live_boot_nat_suspend",
+        InstallerId::Fedora,
+        bluevm_core::Network::default(),
+        bluevm_core::DisplayMode::Gpu,
+        bluevm_core::AudioMode::On,
+        bluevm_core::ClipboardMode::Bidirectional,
+        true,
+    )
+}
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_CUSTOM_ISO"]
+fn custom_live_boot_suspend() -> Result<()> {
+    boot_matrix(
+        "tests::custom_live_boot_suspend",
+        InstallerId::Other,
+        bluevm_core::Network::default(),
+        bluevm_core::DisplayMode::Gpu,
+        bluevm_core::AudioMode::On,
+        bluevm_core::ClipboardMode::Bidirectional,
+        true,
     )
 }
 
@@ -383,10 +490,16 @@ fn boot_matrix(
     display: bluevm_core::DisplayMode,
     audio: bluevm_core::AudioMode,
     clipboard: bluevm_core::ClipboardMode,
+    suspend: bool,
 ) -> Result<()> {
+    let counts: &[u32] = if suspend {
+        &[1, 2, 4, 8]
+    } else {
+        &[1, 2, 3, 4, 5, 6, 7, 8]
+    };
     supervised(
         test,
-        1..=bluevm_core::MAX_CPUS,
+        counts.iter().copied(),
         if installer == InstallerId::Ubuntu {
             300
         } else {
@@ -401,6 +514,7 @@ fn boot_matrix(
                 clipboard,
                 bluevm_core::Library::at(dir.to_owned())?,
                 cpus,
+                suspend,
             )
         },
     )
@@ -417,6 +531,7 @@ fn supervised(
         let cpus = std::env::var("BLUEVM_BOOT_CPUS")?.parse()?;
         let root = Path::new(&dir);
         eprintln!("Running {test} with {cpus} vCPU(s)");
+        bluevm_core::log_to(std::io::stderr);
         run_case(root, cpus)?;
         // A test binary also exits successfully if the filter matched nothing.
         std::fs::write(root.join("passed"), [])?;
@@ -456,6 +571,23 @@ fn system_started(log: &str) -> bool {
         > log.matches("systemd[1]: Running in initrd").count()
 }
 
+fn kernel_problem(log: &str) -> bool {
+    [
+        "Kernel panic",
+        "soft lockup",
+        "hard LOCKUP",
+        "self-detected stall",
+        "detected stalls",
+        "blocked for more than",
+        "I/O error",
+        "as unstable",
+        "Clocksource",
+    ]
+    .iter()
+    .any(|bad| log.contains(bad))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_boot(
     installer: InstallerId,
     config: bluevm_core::Network,
@@ -464,11 +596,11 @@ fn check_boot(
     clipboard_mode: bluevm_core::ClipboardMode,
     lib: bluevm_core::Library,
     cpus: u32,
+    suspend: bool,
 ) -> Result<()> {
     let expect_nic = config.mode == bluevm_core::NetworkMode::Nat;
     let expect_gpu = display_mode == bluevm_core::DisplayMode::Gpu;
     let expect_audio = audio_mode == bluevm_core::AudioMode::On;
-    let expect_clipboard = clipboard_mode.is_enabled();
     let expect_shares = expect_nic;
     let share_dir = if expect_shares {
         let dir = tempfile::tempdir()?;
@@ -514,45 +646,103 @@ fn check_boot(
     )?;
     assert_eq!(vm.installer_id, installer);
     assert_eq!(vm.memory_mib, installer.default_memory_mib());
-    let mut lease = lib.acquire(vm.id)?;
     let (tx, rx) = std::sync::mpsc::channel();
     let mut has_pixels = false;
     let mut was_started = false;
     let mut check = Instant::now();
-    let log = lease.dir.join(LOG);
-    let network = NetworkSession::new(&lease.vm)?;
-    let audio = AudioSession::new(&lease.vm, Arc::new(AtomicBool::new(false)));
-    let shares = ShareSession::new(&lease.vm)?;
-    let clipboard = ClipboardSession::new(&lease.vm, Arc::new(AtomicBool::new(false)));
-    let result = run(
-        &mut lease,
-        &network,
-        &audio,
-        &shares,
-        &clipboard,
-        &rx,
-        &DisplayState::default(),
-        |w, h, data| {
-            if !expect_gpu {
-                assert_eq!((w as usize, h as usize), (width, height));
-            }
-            assert_eq!(data.len(), w as usize * h as usize * 4);
-            if check.elapsed() < Duration::from_millis(500) {
-                return;
-            }
-            check = Instant::now();
-            has_pixels |= data.as_chunks::<4>().0.iter().any(|p| p[..3] != [0; 3]);
-            let output = std::fs::read_to_string(&log).unwrap_or_default();
-            // The initramfs can announce itself just after this check, so look twice.
-            let started = system_started(&output);
-            if started && was_started || output.contains("Kernel panic") {
-                tx.send(Input::Force).unwrap();
-            }
-            was_started = started;
-        },
-        |_| {},
-        || {},
-    )?;
+    let log = lib.dir(vm.id).join(LOG);
+    // Suspend early in the kernel, in the initramfs, and in the final system.
+    let mut moments: std::collections::VecDeque<fn(&str) -> bool> = if suspend {
+        [
+            (|log| log.contains("smp: Brought up")) as fn(&str) -> bool,
+            |log| log.contains("Run /init"),
+            system_started,
+        ]
+        .into()
+    } else {
+        Default::default()
+    };
+    let suspends = moments.len();
+    let mut resumed = 0;
+    let mut resumed_at = Instant::now();
+    let result = loop {
+        // Like a new runner process, start over with everything on the host.
+        let mut lease = lib.acquire(vm.id)?;
+        let network = NetworkSession::new(&lease.vm)?;
+        let audio = AudioSession::new(&lease.vm, Arc::new(AtomicBool::new(false)));
+        let shares = ShareSession::new(&lease.vm)?;
+        let clipboard = ClipboardSession::new(&lease.vm, Arc::new(AtomicBool::new(false)));
+        let mut suspending = false;
+        // The first attempt cannot write its file, so the guest has to go on.
+        let blocker = lib.dir(vm.id).join("saved.tmp");
+        let mut blocked = suspend && resumed == 0;
+        if blocked {
+            std::fs::create_dir(&blocker)?;
+        }
+        let entries = std::cell::Cell::new(0);
+        let exit = run(
+            &mut lease,
+            &network,
+            &audio,
+            &shares,
+            &clipboard,
+            &rx,
+            &DisplayState::default(),
+            |w, h, data| {
+                if !expect_gpu {
+                    assert_eq!((w as usize, h as usize), (width, height));
+                }
+                assert_eq!(data.len(), w as usize * h as usize * 4);
+                if check.elapsed() < Duration::from_millis(100) {
+                    return;
+                }
+                check = Instant::now();
+                if suspending {
+                    if blocked && entries.get() == 2 {
+                        let error = std::fs::read_to_string(lib.dir(vm.id).join(ERROR));
+                        assert!(error.unwrap().contains("so it continues to run"));
+                        std::fs::remove_dir(&blocker).unwrap();
+                        blocked = false;
+                        tx.send(Input::Suspend).unwrap();
+                    }
+                    return;
+                }
+                has_pixels |= data.as_chunks::<4>().0.iter().any(|p| p[..3] != [0; 3]);
+                let output = std::fs::read_to_string(&log).unwrap_or_default();
+                if output.contains("Kernel panic") {
+                    tx.send(Input::Force).unwrap();
+                    return;
+                }
+                if let Some(moment) = moments.front() {
+                    if moment(&output) {
+                        moments.pop_front();
+                        suspending = true;
+                        tx.send(Input::Suspend).unwrap();
+                    }
+                    return;
+                }
+                // The initramfs can announce itself just after this check, so
+                // look twice. Give a resumed system time to show a problem.
+                let started = system_started(&output)
+                    && (resumed == 0 || resumed_at.elapsed() > Duration::from_secs(30));
+                if started && was_started {
+                    tx.send(Input::Force).unwrap();
+                }
+                was_started = started;
+            },
+            |_| {},
+            || entries.set(entries.get() + 1),
+        )?;
+        if exit != Exit::Suspended {
+            break exit;
+        }
+        assert!(!blocked);
+        let saved = lease.vm.suspended.as_ref().unwrap();
+        eprintln!("Suspended to {} MiB", saved.bytes >> 20);
+        resumed += 1;
+        resumed_at = Instant::now();
+    };
+    assert_eq!(resumed, suspends);
     assert_eq!(result, Exit::Off);
     let output = std::fs::read_to_string(log)?;
     let online = format!(
@@ -599,7 +789,7 @@ fn check_boot(
             && output.contains("[1af4:1052]")
             && output.contains("[1af4:1059]") == expect_audio
             && output.contains("[1af4:105a]") == expect_shares
-            && output.contains("[1af4:1043]") == expect_clipboard
+            && output.contains("[1af4:1043]")
             && output.contains("Run /init")
             && output.contains("[vda]")
             && output.contains("[vdb]")
@@ -607,7 +797,7 @@ fn check_boot(
             && output.contains("[1af4:1041]") == expect_nic
             && output.contains("Detected virtualization vm-other")
             && system_started(&output)
-            && !output.contains("Kernel panic"),
+            && !kernel_problem(&output),
         "{installer:?} live boot failed. Guest serial output follows\n{output}"
     );
     Ok(())

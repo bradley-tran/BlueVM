@@ -1,4 +1,5 @@
 //! Windows Hypervisor Platform backend.
+mod agent;
 mod audio;
 mod block;
 mod boot;
@@ -17,13 +18,16 @@ mod serial;
 mod share;
 mod share_fs;
 mod sound;
+mod state;
+mod suspend;
 mod tablet;
 mod topology;
+mod vcpu;
 mod vdagent;
 mod virtio;
 use anyhow::{Context, Result, ensure};
 pub use audio::AudioSession;
-use bluevm_core::{DisplayMode, ERROR, LOG, Lease};
+use bluevm_core::{Disk, DisplayMode, ERROR, LOG, Lease};
 pub use clipboard::ClipboardSession;
 use devices::Board;
 use ioapic::WhpInterruptSink;
@@ -35,10 +39,11 @@ use std::{
     fs::File,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::Receiver,
     },
 };
+use suspend::Origin;
 
 /// Shared between the console and the boot CPU. Only the boot CPU reads guest memory.
 pub struct DisplayState {
@@ -46,6 +51,9 @@ pub struct DisplayState {
     pub tablet_ready: AtomicBool,
     pub gpu_ready: AtomicBool,
     pub clipboard_ready: AtomicBool,
+    /// Percentage of the state already written, plus one. Zero if the VM is
+    /// not being suspended.
+    pub suspending: AtomicU32,
 }
 impl Default for DisplayState {
     fn default() -> Self {
@@ -54,6 +62,7 @@ impl Default for DisplayState {
             tablet_ready: false.into(),
             gpu_ready: false.into(),
             clipboard_ready: false.into(),
+            suspending: 0.into(),
         }
     }
 }
@@ -90,27 +99,63 @@ pub enum Input {
         height: u32,
     },
     Shutdown,
+    Suspend,
     Force,
 }
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum Exit {
     Off,
     Reboot,
+    Suspended,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn run(
-    lease: &mut Lease,
-    network: &NetworkSession,
-    audio: &AudioSession,
-    shares: &ShareSession,
-    clipboard: &ClipboardSession,
-    rx: &Receiver<Input>,
-    display: &DisplayState,
-    mut present: impl FnMut(u32, u32, &mut Vec<u8>),
-    mut present_cursor: impl FnMut(CursorUpdate),
-    ready: impl FnOnce(),
-) -> Result<Exit> {
+/// Host resources that outlive a guest reboot.
+struct Sessions<'a> {
+    network: &'a NetworkSession,
+    audio: &'a AudioSession,
+    shares: &'a ShareSession,
+    clipboard: &'a ClipboardSession,
+}
+
+impl Sessions<'_> {
+    fn board(
+        &self,
+        lease: &Lease,
+        machine: &Machine,
+        disk: Disk,
+        iso: Option<File>,
+    ) -> Result<Board> {
+        let weak_partition = Arc::downgrade(&machine.partition);
+        let boot_thread = std::thread::current();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(p) = weak_partition.upgrade() {
+                let _ = p.vp(0).cancel_run();
+            }
+            boot_thread.unpark();
+        });
+        let sink = Arc::new(WhpInterruptSink(machine.partition.clone()));
+        let gpu =
+            (lease.vm.display == DisplayMode::Gpu).then(|| gpu::Gpu::new(lease.vm.resolution));
+        let pci = pci::Pci::new(
+            disk,
+            iso,
+            self.network.adapter(wake.clone())?,
+            self.audio.device()?,
+            self.shares.device(wake.clone())?,
+            gpu,
+            self.clipboard.device(wake.clone())?,
+            machine.cpus,
+            wake,
+        )?;
+        let serial = File::options()
+            .create(true)
+            .append(true)
+            .open(lease.dir.join(LOG))?;
+        Ok(Board::new(pci, serial, sink))
+    }
+}
+
+fn boot(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, Origin)> {
     let disk = Arc::new(lease.disk()?);
     let (boot, iso) = match boot::installed(&disk, lease.vm.installer_id)? {
         boot::Installed::System(b) => {
@@ -142,45 +187,135 @@ pub fn run(
         }
     };
     let disk = Arc::into_inner(disk).context("boot reader still holds the disk")?;
+    let origin = Origin {
+        host: vcpu::Host::current()?,
+        iso: iso.is_some(),
+    };
     let machine = Machine::new(lease.vm.memory_mib, lease.vm.cpus, lease.vm.resolution)?;
-    let weak_partition = Arc::downgrade(&machine.partition);
-    let boot_thread = std::thread::current();
-    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        if let Some(p) = weak_partition.upgrade() {
-            let _ = p.vp(0).cancel_run();
-        }
-        boot_thread.unpark();
-    });
-    let sink = Arc::new(WhpInterruptSink(machine.partition.clone()));
-    let gpu = (lease.vm.display == DisplayMode::Gpu).then(|| gpu::Gpu::new(lease.vm.resolution));
-    let pci = pci::Pci::new(
-        disk,
-        iso,
-        network.adapter(wake.clone())?,
-        audio.device()?,
-        shares.device(wake.clone())?,
-        gpu,
-        clipboard.device(wake.clone())?,
-        machine.cpus,
-        wake,
-    )?;
-    let serial = File::options()
-        .create(true)
-        .append(true)
-        .open(lease.dir.join(LOG))?;
-    let board = Board::new(pci, serial, sink);
-    boot::load(&machine, &boot, lease.vm.display, shares.is_active())?;
-    drop(boot);
-    tracing::info!(id=%lease.vm.id,installed=lease.vm.installed,cpus=machine.cpus,display=?lease.vm.display,shares=shares.is_active(),clipboard=?lease.vm.clipboard,"starting VM");
-    let (result, board) = cpu::run(
+    let board = sessions.board(lease, &machine, disk, iso)?;
+    boot::load(
         &machine,
-        board,
-        rx,
-        display,
-        &mut present,
-        &mut present_cursor,
-        ready,
+        &boot,
+        lease.vm.display,
+        sessions.shares.is_active(),
     )?;
+    Ok((machine, board, origin))
+}
+
+fn resume(
+    lease: &mut Lease,
+    sessions: &Sessions,
+    reader: state::Reader<suspend::Saved>,
+) -> Result<(Machine, Board, Origin)> {
+    let iso = reader
+        .state()
+        .iso()
+        .then(|| lease.vm.open_iso(&lease.vm.iso))
+        .transpose()?;
+    let host = reader.state().host();
+    let mut machine = Machine::with_features(
+        lease.vm.memory_mib,
+        lease.vm.cpus,
+        lease.vm.resolution,
+        host.pinned(&vcpu::Host::current()?),
+    )?;
+    machine.partition.suspend_time()?;
+    let (saved, blobs) = reader.load(machine.image())?;
+    // Opening a disk can already change its file, so this comes last.
+    let disk = lease.disk()?;
+    let result = (|| {
+        let mut board = sessions.board(lease, &machine, disk, iso)?;
+        let origin = suspend::restore(&machine, &mut board, lease, saved, blobs)?;
+        Ok((board, origin))
+    })();
+    match result {
+        Ok((board, origin)) => Ok((machine, board, origin)),
+        Err(error) => {
+            // The guest did not run, so its state still fits this disk.
+            if lease.vm.suspended.is_some() {
+                lease.renew_suspended()?;
+            }
+            Err(error)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run(
+    lease: &mut Lease,
+    network: &NetworkSession,
+    audio: &AudioSession,
+    shares: &ShareSession,
+    clipboard: &ClipboardSession,
+    rx: &Receiver<Input>,
+    display: &DisplayState,
+    mut present: impl FnMut(u32, u32, &mut Vec<u8>),
+    mut present_cursor: impl FnMut(CursorUpdate),
+    mut ready: impl FnMut(),
+) -> Result<Exit> {
+    let sessions = Sessions {
+        network,
+        audio,
+        shares,
+        clipboard,
+    };
+    const REFUSED: &str = "cannot resume the VM, which stays suspended";
+    let saved = suspend::open(lease).context(REFUSED)?;
+    let resumed = saved.is_some();
+    let (mut machine, mut board, origin) = match saved {
+        Some(reader) => resume(lease, &sessions, reader).context(REFUSED)?,
+        None => boot(lease, &sessions)?,
+    };
+    tracing::info!(id=%lease.vm.id,resumed,installed=lease.vm.installed,cpus=machine.cpus,display=?lease.vm.display,shares=shares.is_active(),clipboard=?lease.vm.clipboard,"starting VM");
+    // Let the console open with the picture and size that the guest left.
+    if resumed && let Some(gpu) = board.pci.gpu.as_mut().filter(|g| g.activated()) {
+        let mut frame = Vec::new();
+        if let Some((w, h)) = gpu.take_frame(&mut frame) {
+            display.gpu_ready.store(true, Ordering::Release);
+            present(w, h, &mut frame);
+        }
+    }
+    let result = loop {
+        let (exit, stopped) = cpu::run(
+            &machine,
+            board,
+            rx,
+            display,
+            &mut present,
+            &mut present_cursor,
+            &mut ready,
+        )?;
+        board = stopped;
+        if exit != Exit::Suspended {
+            break exit;
+        }
+        let started = std::time::Instant::now();
+        display.suspending.store(1, Ordering::Release);
+        let saved = suspend::save(&mut machine, &mut board, lease, &origin, &|done, total| {
+            let percent = (done * 100 / total.max(1)) as u32;
+            display.suspending.store(1 + percent, Ordering::Release);
+        });
+        match saved {
+            Ok(bytes) => {
+                board.pci.close().context("close system disk")?;
+                lease.set_suspended(bytes)?;
+                // An earlier attempt may have failed.
+                let _ = std::fs::remove_file(lease.dir.join(ERROR));
+                display.suspending.store(0, Ordering::Release);
+                tracing::info!(bytes, elapsed=?started.elapsed(), "suspended VM");
+                return Ok(Exit::Suspended);
+            }
+            Err(error) => {
+                tracing::error!(?error, "could not suspend VM");
+                let _ = std::fs::write(
+                    lease.dir.join(ERROR),
+                    format!("Could not suspend the VM, so it continues to run. {error:#}"),
+                );
+                display.suspending.store(0, Ordering::Release);
+                board.pci.serial.correct_clock();
+            }
+        }
+    };
     display.tablet_ready.store(false, Ordering::Release);
     display.gpu_ready.store(false, Ordering::Release);
     display.clipboard_ready.store(false, Ordering::Release);

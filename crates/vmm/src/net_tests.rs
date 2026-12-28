@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     ioapic::{Msi, TestSink},
+    state::reload,
     virtio::MSIX_CAP_OFF,
 };
 use std::{
@@ -159,6 +160,15 @@ fn descriptor(r: &Ram, base: u64, address: u64, len: u32, flags: u16) -> Result<
 
 #[test]
 fn modern_net_msix_arp_round_trip_and_reset() -> Result<()> {
+    arp_round_trip(false)
+}
+
+#[test]
+fn new_nat_answers_after_a_restore() -> Result<()> {
+    arp_round_trip(true)
+}
+
+fn arp_round_trip(suspend: bool) -> Result<()> {
     let ram = Ram::new(8 << 20)?;
     let sink = TestSink::new();
     let session = NetworkSession::bind(Uuid::new_v4(), &Network::default())?;
@@ -216,6 +226,13 @@ fn modern_net_msix_arp_round_trip_and_reset() -> Result<()> {
         }
     }
     dev.io(&ram, 20, 1, Some(15), &sink);
+
+    if suspend {
+        let saved = dev.save();
+        drop(dev);
+        dev = session.adapter(noop_wake())?.unwrap();
+        dev.restore(reload(saved), &ram)?;
+    }
 
     // Send ARP request on TX queue 1 -> expects MSI-X vector 2.
     let mut arp = vec![0xff; 6];

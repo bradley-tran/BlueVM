@@ -1,5 +1,16 @@
 # Revision history of BlueVM
 
+## 0.15.0 -- 2026-12-24
+
+- Suspend a running VM and resume it later, even after Windows has restarted. Use **Suspend** and **Resume** in the manager, or `bluevm suspend` and `bluevm start`. The guest needs no support for this, so it also works during an installation. See [Suspend and resume](README.md#suspend-and-resume).
+- Suspend running VMs automatically when you sign out, shut down or restart Windows. Until now they lost power.
+- Stop the manager and the console from holding up a sign-out. They now draw with Vulkan or Direct3D 12 only, because OpenGL kept a hidden window that never answered Windows.
+- Set the guest's clock after a resume through the QEMU guest agent. Fedora Workstation includes the agent. Debian and Ubuntu need the `qemu-guest-agent` package.
+- Give up a saved state with **Discard saved state** or `bluevm discard`. `list`, `info` and `--json` report the new state `suspended`.
+- Refuse to resume if the virtual disk has changed, the file is damaged, or the processor is a different one. If a VM cannot be suspended, it continues to run.
+- Every VM now has the `virtio-serial` device (`1af4:1043`), because it connects the guest agent. With the clipboard **Off**, the device has no clipboard port.
+- **Resume and shut down suspended VMs before you change to another version of BlueVM.** v0.14 and older ignore a saved state and boot the VM normally. Existing VMs need no changes.
+
 ## 0.14.0 -- 2026-12-24
 
 - Add Fedora Workstation 45 as a verified installer alongside Debian and Ubuntu. Its default layout works, with `/boot` on a separate ext4 partition and the root on Btrfs.

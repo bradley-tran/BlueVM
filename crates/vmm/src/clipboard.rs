@@ -66,9 +66,10 @@ impl ClipboardSession {
         }
     }
 
-    pub(crate) fn device(&self, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Option<Serial>> {
+    /// The guest agent needs this device even without a clipboard.
+    pub(crate) fn device(&self, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Serial> {
         if !self.mode.is_enabled() {
-            return Ok(None);
+            return Ok(Serial::new(None, self.paused.clone()));
         }
         let (cmd_tx, cmd_rx) = bounded(CHANNEL_CAPACITY);
         let (done_tx, done_rx) = bounded(CHANNEL_CAPACITY);
@@ -82,15 +83,15 @@ impl ClipboardSession {
         let hwnd = init_rx
             .recv()
             .context("clipboard worker exited during initialization")??;
-        Ok(Some(Serial::new(
-            Box::new(Win32ClipboardBackend {
+        Ok(Serial::new(
+            Some(Box::new(Win32ClipboardBackend {
                 cmd_tx: Some(cmd_tx),
                 done_rx,
                 hwnd,
                 worker: Some(worker),
-            }),
+            })),
             self.paused.clone(),
-        )))
+        ))
     }
 }
 
@@ -271,6 +272,14 @@ impl WorkerState {
     fn handle_commands(&mut self) {
         while let Ok(cmd) = self.cmd_rx.try_recv() {
             let (bytes, actions) = match cmd {
+                ClipboardCmd::Save(reply) => {
+                    let _ = reply.send(self.engine.save());
+                    continue;
+                }
+                ClipboardCmd::Restore(saved) => {
+                    self.engine.restore(*saved);
+                    continue;
+                }
                 ClipboardCmd::GuestConnected => self.engine.on_guest_connected(),
                 ClipboardCmd::GuestDisconnected => self.engine.on_guest_disconnected(),
                 ClipboardCmd::GuestBytes(data) => self.engine.on_guest_bytes(&data),

@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod console;
+mod session;
 use anyhow::{Context, Result, ensure};
 use bluevm_core::{
     AudioMode, ClipboardMode, DisplayMode, ERROR, Library, Resolution, Uuid,
@@ -93,12 +94,35 @@ struct Shared {
     cursor: Mutex<CursorState>,
     show: AtomicBool,
     ready: AtomicBool,
+    /// Set from the request until the VM has stopped or has to continue.
+    suspending: AtomicBool,
     done: AtomicBool,
     restart: AtomicBool,
     tx: mpsc::Sender<Input>,
 }
 impl Shared {
+    /// Also valid before the guest runs, which then suspends as it starts.
+    fn suspend(&self) -> Result<()> {
+        if !self.suspending.swap(true, Ordering::SeqCst) {
+            self.ready.store(false, Ordering::SeqCst);
+            self.tx.send(Input::Suspend)?;
+        }
+        Ok(())
+    }
+
+    /// The guest runs, but it is only ready if it does not stop again at once.
+    fn set_ready(&self) {
+        self.ready.store(true, Ordering::SeqCst);
+        if self.suspending.load(Ordering::SeqCst) {
+            self.ready.store(false, Ordering::SeqCst);
+        }
+    }
+
     fn handle(&self, action: Action) -> Result<Vec<u8>> {
+        ensure!(
+            !self.suspending.load(Ordering::Acquire),
+            "the VM is being suspended"
+        );
         ensure!(self.ready.load(Ordering::Acquire), "still booting");
         match action {
             Action::Status => return Ok(std::process::id().to_le_bytes().to_vec()),
@@ -113,6 +137,7 @@ impl Shared {
                     .store(matches!(action, Action::Restart), Ordering::Release);
                 self.tx.send(Input::Shutdown)?;
             }
+            Action::Suspend => self.suspend()?,
             Action::Preview => {
                 let frame = self.frame.lock().unwrap().clone();
                 return Ok(frame.map(|f| preview(&f)).unwrap_or_default());
@@ -148,10 +173,16 @@ fn run() -> Result<()> {
         cursor: Mutex::new(CursorState::default()),
         show: false.into(),
         ready: false.into(),
+        suspending: false.into(),
         done: false.into(),
         restart: false.into(),
         tx,
     });
+    // The VM is still useful if it cannot be suspended at sign-out.
+    let exit = || std::process::exit(0);
+    if let Err(error) = session::listen(name.clone(), state.clone(), exit) {
+        tracing::error!(%error, "cannot suspend the VM when Windows signs out");
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -183,6 +214,7 @@ fn run() -> Result<()> {
                 bluevm_vmm::ClipboardSession::new(&lease.vm, worker.clipboard_paused.clone());
             let (recycle, pool) = mpsc::sync_channel(3);
             loop {
+                let mut started = false;
                 let exit = bluevm_vmm::run(
                     &mut lease,
                     &network,
@@ -223,19 +255,33 @@ fn run() -> Result<()> {
                         }
                     },
                     || {
-                        worker.boot.fetch_add(1, Ordering::Release);
-                        worker.ready.store(true, Ordering::Release);
+                        if std::mem::replace(&mut started, true) {
+                            // The VM could not be suspended, so it continues.
+                            worker.suspending.store(false, Ordering::SeqCst);
+                        } else {
+                            worker.boot.fetch_add(1, Ordering::Release);
+                        }
+                        worker.set_ready();
                     },
                 )?;
                 worker.ready.store(false, Ordering::Release);
                 let restart = worker.restart.swap(false, Ordering::AcqRel);
-                if exit == Exit::Off && !restart {
+                if exit == Exit::Suspended || (exit == Exit::Off && !restart) {
                     break;
                 }
                 *worker.frame.lock().unwrap() = None;
                 *worker.cursor.lock().unwrap() = CursorState::default();
-                if rx.try_iter().any(|event| matches!(event, Input::Force)) {
+                let (mut off, mut suspend) = (false, false);
+                for event in rx.try_iter() {
+                    off |= matches!(event, Input::Force);
+                    suspend |= matches!(event, Input::Suspend);
+                }
+                if off {
                     break;
+                }
+                if suspend {
+                    // The guest rebooted first. Suspend it as it starts again.
+                    worker.tx.send(Input::Suspend)?;
                 }
                 tracing::info!("rebooting");
             }
@@ -285,6 +331,53 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Shared {
+        /// A running VM with a GPU, audio and a clipboard.
+        pub(crate) fn sample(tx: mpsc::Sender<Input>) -> Self {
+            Self {
+                display_mode: DisplayMode::Gpu,
+                resolution: Resolution::HdPlus,
+                audio: AudioMode::On,
+                muted: Arc::new(AtomicBool::new(false)),
+                clipboard: ClipboardMode::Bidirectional,
+                clipboard_paused: Arc::new(AtomicBool::new(false)),
+                display: DisplayState::default(),
+                boot: 0.into(),
+                frame: Mutex::new(None),
+                cursor: Mutex::new(CursorState::default()),
+                show: false.into(),
+                ready: true.into(),
+                suspending: false.into(),
+                done: false.into(),
+                restart: false.into(),
+                tx,
+            }
+        }
+    }
+
+    #[test]
+    fn suspend_requests() {
+        let (tx, rx) = mpsc::channel();
+        let shared = Shared::sample(tx);
+        shared.handle(Action::Suspend).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Input::Suspend)));
+        // Clients see a busy VM, and signing out does not suspend it twice.
+        for action in [Action::Status, Action::Suspend, Action::Force] {
+            let error = shared.handle(action).unwrap_err().to_string();
+            assert!(error.contains("being suspended"), "{error}");
+        }
+        shared.suspend().unwrap();
+        assert!(rx.try_recv().is_err());
+        // The guest starts, but it is about to stop.
+        shared.set_ready();
+        assert!(shared.handle(Action::Status).is_err());
+        // It has to continue.
+        shared.suspending.store(false, Ordering::SeqCst);
+        shared.set_ready();
+        assert!(shared.handle(Action::Status).is_ok());
+    }
+
     #[test]
     fn preview_preserves_protocol_and_arbitrary_aspect() {
         for (w, h) in [

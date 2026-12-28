@@ -40,12 +40,13 @@ impl ShareSession {
         if self.shares.is_empty() {
             return Ok(None);
         }
-        let session = Session::new(AggregateFs::new(&self.shares)?);
+        let fs = AggregateFs::new(&self.shares)?;
+        let session = Session::new(fs.clone());
         let (cmd_tx, cmd_rx) = bounded(CHANNEL_CAPACITY);
         let (done_tx, done_rx) = bounded(CHANNEL_CAPACITY);
         let worker = thread::Builder::new()
             .name("bluevm-fs".into())
-            .spawn(move || worker_loop(session, cmd_rx, done_tx, wake))?;
+            .spawn(move || worker_loop(fs, session, cmd_rx, done_tx, wake))?;
         Ok(Some(Fs::new(Box::new(WorkerBackend {
             cmd_tx: Some(cmd_tx),
             done_rx,
@@ -118,6 +119,7 @@ impl ReplySender for VecReplySender {
 }
 
 fn worker_loop(
+    fs: AggregateFs,
     session: Session,
     cmd_rx: Receiver<FsCmd>,
     done_tx: Sender<FsDone>,
@@ -126,6 +128,16 @@ fn worker_loop(
     while let Ok(cmd) = cmd_rx.recv_blocking() {
         match cmd {
             FsCmd::Reset => session.destroy(),
+            // The device waits for these, so no request can overlap them.
+            FsCmd::Save(reply) => {
+                let _ = reply.send(fs.save(session.save_state()));
+            }
+            FsCmd::Restore(saved, reply) => {
+                let result = fs
+                    .restore(*saved)
+                    .and_then(|state| Ok(session.restore_state(state)?));
+                let _ = reply.send(result);
+            }
             FsCmd::Request {
                 generation,
                 seq,

@@ -1,20 +1,28 @@
 //! PCI bus managing fixed modern Virtio 1.0 slots 1..=9 with MSI-X BAR1 MMIO
 //! and wire-OR INTx fallback routed to I/O APIC GSIs 16..=23.
 use super::{
-    block::{Block, FlushPolicy},
-    fs::Fs,
-    gpu::Gpu,
+    block::{Block, FlushPolicy, SavedBlock},
+    fs::{Fs, SavedFs},
+    gpu::{Gpu, SavedGpu},
     ioapic::{InterruptSink, IoApic},
     machine::Ram,
-    net::Net,
-    rng::Rng,
-    serial::Serial,
-    sound::Sound,
-    tablet::Tablet,
+    net::{Net, SavedNet},
+    rng::{Rng, SavedRng},
+    serial::{SavedSerial, Serial},
+    sound::{SavedSound, Sound},
+    tablet::{SavedTablet, Tablet},
 };
-use anyhow::Result;
+use anyhow::{Result, bail, ensure};
 use bluevm_core::Disk;
-use std::{fs::File, sync::Arc};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::File,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+const DRAIN_LIMIT: Duration = Duration::from_secs(30);
 
 pub struct Pci {
     address: u32,
@@ -25,8 +33,35 @@ pub struct Pci {
     sound: Option<Sound>,
     fs: Option<Fs>,
     pub gpu: Option<Gpu>,
-    pub serial: Option<Serial>,
+    pub serial: Serial,
     pub rng: Rng,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SavedPci {
+    address: u32,
+    disk: SavedBlock,
+    iso: Option<SavedBlock>,
+    net: Option<SavedNet>,
+    tablet: SavedTablet,
+    sound: Option<SavedSound>,
+    fs: Option<SavedFs>,
+    gpu: Option<SavedGpu>,
+    serial: SavedSerial,
+    rng: SavedRng,
+}
+
+/// Restore an optional device, which must exist on both sides or on neither.
+fn restore<D, S>(
+    device: &mut Option<D>,
+    saved: Option<S>,
+    restore: impl FnOnce(&mut D, S) -> Result<()>,
+) -> Result<()> {
+    match (device, saved) {
+        (Some(device), Some(saved)) => restore(device, saved),
+        (None, None) => Ok(()),
+        _ => bail!("the VM's settings have changed since it was suspended"),
+    }
 }
 
 impl Pci {
@@ -38,7 +73,7 @@ impl Pci {
         sound: Option<Sound>,
         fs: Option<Fs>,
         gpu: Option<Gpu>,
-        serial: Option<Serial>,
+        serial: Serial,
         cpus: u32,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self> {
@@ -68,6 +103,64 @@ impl Pci {
         })
     }
 
+    /// Complete all outstanding requests and flush the disk.
+    pub fn quiesce(&mut self, ram: &Ram, sink: &dyn InterruptSink) -> Result<()> {
+        if let Some(sound) = self.sound.as_mut() {
+            sound.quiesce(ram, sink);
+        }
+        let deadline = Instant::now() + DRAIN_LIMIT;
+        loop {
+            self.poll(ram, sink);
+            let busy = if !self.disk.idle() {
+                "disk"
+            } else if self.iso.as_ref().is_some_and(|d| !d.idle()) {
+                "installer ISO"
+            } else if self.fs.as_ref().is_some_and(|f| !f.idle()) {
+                "shared folders"
+            } else {
+                break;
+            };
+            ensure!(
+                Instant::now() < deadline,
+                "the {busy} did not finish outstanding requests in time"
+            );
+            thread::park_timeout(Duration::from_millis(1));
+        }
+        self.disk.sync()
+    }
+
+    pub fn save(&mut self) -> Result<SavedPci> {
+        Ok(SavedPci {
+            address: self.address,
+            disk: self.disk.save(),
+            iso: self.iso.as_ref().map(Block::save),
+            net: self.net.as_ref().map(Net::save),
+            tablet: self.tablet.save(),
+            sound: self.sound.as_ref().map(Sound::save),
+            fs: self.fs.as_mut().map(Fs::save).transpose()?,
+            gpu: self.gpu.as_ref().map(Gpu::save),
+            serial: self.serial.save(),
+            rng: self.rng.save(),
+        })
+    }
+
+    pub fn blobs(&self) -> Vec<&[u8]> {
+        self.gpu.as_ref().map_or_else(Vec::new, Gpu::blobs)
+    }
+
+    pub fn restore(&mut self, saved: SavedPci, blobs: Vec<Vec<u8>>, ram: &Ram) -> Result<()> {
+        self.address = saved.address;
+        self.disk.restore(saved.disk, ram)?;
+        restore(&mut self.iso, saved.iso, |d, s| d.restore(s, ram))?;
+        restore(&mut self.net, saved.net, |d, s| d.restore(s, ram))?;
+        self.tablet.restore(saved.tablet, ram)?;
+        restore(&mut self.sound, saved.sound, |d, s| d.restore(s, ram))?;
+        restore(&mut self.fs, saved.fs, |d, s| d.restore(s, ram))?;
+        restore(&mut self.gpu, saved.gpu, |d, s| d.restore(s, blobs, ram))?;
+        self.serial.restore(saved.serial, ram)?;
+        self.rng.restore(saved.rng, ram)
+    }
+
     pub fn close(self) -> Result<()> {
         if let Some(iso) = self.iso {
             let _ = iso.close();
@@ -84,7 +177,7 @@ impl Pci {
             self.sound.as_ref().is_some_and(Sound::intx_asserted), // GSI 20 (slot 5)
             self.fs.as_ref().is_some_and(Fs::intx_asserted),       // GSI 21 (slot 6)
             self.gpu.as_ref().is_some_and(Gpu::intx_asserted),     // GSI 22 (slot 7)
-            self.serial.as_ref().is_some_and(Serial::intx_asserted), // GSI 23 (slot 8)
+            self.serial.intx_asserted(),                           // GSI 23 (slot 8)
         ];
         for (i, asserted) in lines.into_iter().enumerate() {
             ioapic.set_irq(16 + i as u8, asserted, sink);
@@ -106,15 +199,11 @@ impl Pci {
         if let Some(fs) = self.fs.as_mut() {
             fs.poll(ram, sink);
         }
-        if let Some(serial) = self.serial.as_mut() {
-            serial.poll(ram, sink);
-        }
+        self.serial.poll(ram, sink);
     }
 
     pub fn sync_clipboard(&mut self, visible: bool) {
-        if let Some(s) = self.serial.as_mut() {
-            s.sync_active(visible);
-        }
+        self.serial.sync_active(visible);
     }
 
     pub fn mmio(
@@ -163,10 +252,8 @@ impl Pci {
             gpu.mmio(off, data, write, sink);
             return true;
         }
-        if let Some(serial) = self.serial.as_mut()
-            && let Some(off) = serial.bar1_offset(gpa, len)
-        {
-            serial.mmio(off, data, write, sink);
+        if let Some(off) = self.serial.bar1_offset(gpa, len) {
+            self.serial.mmio(off, data, write, sink);
             return true;
         }
         if let Some(off) = self.rng.bar1_offset(gpa, len) {
@@ -226,10 +313,7 @@ impl Pci {
                         .gpu
                         .as_mut()
                         .map_or(u32::MAX, |g| g.pci(ram, offset, width, write, sink)),
-                    8 => self
-                        .serial
-                        .as_mut()
-                        .map_or(u32::MAX, |s| s.pci(ram, offset, width, write, sink)),
+                    8 => self.serial.pci(ram, offset, width, write, sink),
                     9 => self.rng.pci(ram, offset, width, write, sink),
                     _ => u32::MAX,
                 }
@@ -267,10 +351,8 @@ impl Pci {
         {
             return Ok(gpu.io(ram, off, width, write, sink));
         }
-        if let Some(serial) = self.serial.as_mut()
-            && let Some(off) = serial.offset(port)
-        {
-            return Ok(serial.io(ram, off, width, write, sink));
+        if let Some(off) = self.serial.offset(port) {
+            return Ok(self.serial.io(ram, off, width, write, sink));
         }
         if let Some(off) = self.rng.offset(port) {
             return Ok(self.rng.io(ram, off, width, write, sink));

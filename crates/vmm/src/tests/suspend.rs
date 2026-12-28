@@ -1,0 +1,507 @@
+//! A tiny guest that covers what a saved vCPU has to preserve, and a live guest
+//! that is suspended while it writes.
+use super::*;
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::AtomicU32,
+        mpsc::{Sender, channel},
+    },
+};
+
+const BSP: u64 = 0x10000;
+const AP1: u64 = 0x20000;
+const AP2: u64 = 0x21000;
+const VARS: u64 = 0x30000;
+const READY: u64 = VARS;
+const SPINS: u64 = VARS + 4;
+const TIMER: u64 = VARS + 8;
+const IPI: u64 = VARS + 12;
+const GO: u64 = VARS + 16;
+const STARTED: u64 = VARS + 20;
+const SSE: u64 = VARS + 24;
+const CPUS: u64 = VARS + 28;
+const TSC_BEFORE: u64 = VARS + 32;
+const TSC_AFTER: u64 = VARS + 40;
+const TIMER_COUNT: u64 = VARS + 48;
+const PATTERN: u64 = VARS + 64;
+
+std::arch::global_asm!(
+    r#"
+    .section .rdata,"dr"
+    .balign 16
+    .globl bluevm_test_bsp
+    .globl bluevm_test_ap1
+    .globl bluevm_test_ap2
+    .globl bluevm_test_end
+    .set VARS, 0x30000
+
+    .code32
+bluevm_test_bsp:
+    cli
+    mov ax, 0x18
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov esp, 0x9000
+    lidt [0x900]
+    mov dword ptr [0xfee000f0], 0x1ff
+    mov eax, cr0
+    and eax, 0xfffffffb
+    or eax, 2
+    mov cr0, eax
+    mov eax, cr4
+    or eax, 0x600
+    mov cr4, eax
+    movups xmm7, [VARS + 64]
+    cmp dword ptr [VARS + 28], 1
+    je 2f
+    // Wait for CPU 1, then leave an interrupt pending on it.
+1:  pause
+    cmp dword ptr [VARS + 4], 0
+    je 1b
+    mov dword ptr [0xfee00310], 0x01000000
+    mov dword ptr [0xfee00300], 0x4041
+2:  mov dword ptr [0xfee003e0], 0xb
+    mov dword ptr [0xfee00320], 0x40
+    rdtsc
+    mov [VARS + 32], eax
+    mov [VARS + 36], edx
+    mov eax, [VARS + 48]
+    mov [0xfee00380], eax
+    mov dword ptr [VARS], 1
+3:  cli
+    cmp dword ptr [VARS + 8], 0
+    jne 4f
+    sti
+    hlt
+    jmp 3b
+4:  rdtsc
+    mov [VARS + 40], eax
+    mov [VARS + 44], edx
+    movups xmm0, [VARS + 64]
+    pcmpeqd xmm0, xmm7
+    pmovmskb eax, xmm0
+    mov [VARS + 24], eax
+    cmp dword ptr [VARS + 28], 1
+    je 9f
+5:  pause
+    cmp dword ptr [VARS + 12], 0
+    je 5b
+    cmp dword ptr [VARS + 28], 2
+    je 9f
+    // CPU 2 has never run. Start it now.
+    mov dword ptr [0xfee00310], 0x02000000
+    mov dword ptr [0xfee00300], 0x4500
+    mov dword ptr [0xfee00310], 0x02000000
+    mov dword ptr [0xfee00300], 0x4621
+6:  pause
+    cmp dword ptr [VARS + 20], 0
+    je 6b
+9:  mov dx, 0x604
+    mov ax, 0x2000
+    out dx, ax
+    jmp 9b
+
+    // 0x10180: LAPIC timer
+    .org bluevm_test_bsp + 0x180
+    mov dword ptr [VARS + 8], 1
+    mov dword ptr [0xfee000b0], 0
+    iretd
+    // 0x101c0: interrupt from CPU 0
+    .org bluevm_test_bsp + 0x1c0
+    mov dword ptr [VARS + 12], 1
+    mov dword ptr [0xfee000b0], 0
+    iretd
+
+    .code16
+bluevm_test_ap1:
+    cli
+    xor ax, ax
+    mov ds, ax
+    lgdt [0x520]
+    lidt [0x900]
+    mov eax, cr0
+    or al, 1
+    mov cr0, eax
+    .byte 0x66, 0xea, 0x30, 0x00, 0x02, 0x00, 0x10, 0x00
+    .org bluevm_test_ap1 + 0x30
+    .code32
+    mov ax, 0x18
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov esp, 0xa000
+    mov dword ptr [0xfee000f0], 0x1ff
+1:  inc dword ptr [VARS + 4]
+    cmp dword ptr [VARS + 16], 0
+    je 1b
+    sti
+2:  hlt
+    jmp 2b
+
+    .code16
+bluevm_test_ap2:
+    mov ax, 0x3000
+    mov ds, ax
+    mov byte ptr [20], 1
+1:  cli
+    hlt
+    jmp 1b
+bluevm_test_end:
+    .code64
+    .text
+    "#
+);
+
+unsafe extern "C" {
+    static bluevm_test_bsp: u8;
+    static bluevm_test_ap1: u8;
+    static bluevm_test_ap2: u8;
+    static bluevm_test_end: u8;
+}
+
+fn code(start: *const u8, end: *const u8) -> &'static [u8] {
+    // SAFETY: the symbols delimit one block of read-only data above.
+    unsafe { std::slice::from_raw_parts(start, end.offset_from(start) as usize) }
+}
+
+fn word(m: &Machine, addr: u64) -> u32 {
+    u32::from_le_bytes(m.ram.read(addr).unwrap())
+}
+
+fn board(m: &Machine) -> Result<Board> {
+    let pci = pci::Pci::new(
+        bluevm_core::Disk::raw(tempfile::tempfile()?)?,
+        None,
+        None,
+        None,
+        None,
+        None,
+        serial::Serial::new(None, Default::default()),
+        m.cpus,
+        Arc::new(|| {}),
+    )?;
+    let sink = Arc::new(ioapic::WhpInterruptSink(m.partition.clone()));
+    Ok(Board::new(pci, tempfile::tempfile()?, sink))
+}
+
+/// Also drops the board's reference to the partition.
+fn close(board: Board) -> Result<()> {
+    board.pci.close()
+}
+
+fn run_until(m: &Machine, board: Board, suspend: bool) -> Result<(Exit, Board)> {
+    let (tx, rx) = channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            if suspend {
+                while word(m, READY) == 0 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // Let CPU 0 reach HLT.
+                std::thread::sleep(Duration::from_millis(100));
+                tx.send(Input::Suspend).unwrap();
+            } else {
+                // CPU 1 spins a little longer before it takes its interrupt.
+                std::thread::sleep(Duration::from_millis(100));
+                m.ram.put(GO, &1u32.to_le_bytes()).unwrap();
+            }
+        });
+        cpu::run(
+            m,
+            board,
+            &rx,
+            &DisplayState::default(),
+            &mut |_, _, _| {},
+            &mut |_| {},
+            &mut || {},
+        )
+    })
+}
+
+#[test]
+#[ignore = "requires WHP and CPU virtualization"]
+fn whp_save_restore() -> Result<()> {
+    supervised(
+        "tests::suspend::whp_save_restore",
+        [1, 2, 3, 8],
+        30,
+        |_, cpus| {
+            use whp::abi::*;
+            let host = vcpu::Host::current()?;
+            eprintln!("{host:?}");
+            let m = Machine::new(8, cpus, Default::default())?;
+            let (bsp, ap1, ap2, end) = (
+                &raw const bluevm_test_bsp,
+                &raw const bluevm_test_ap1,
+                &raw const bluevm_test_ap2,
+                &raw const bluevm_test_end,
+            );
+            m.ram.put(BSP, code(bsp, ap1))?;
+            m.ram.put(AP1, code(ap1, ap2))?;
+            m.ram.put(AP2, code(ap2, end))?;
+            m.ram.put(0x520, &31u16.to_le_bytes())?;
+            m.ram.put(0x522, &0x500u32.to_le_bytes())?;
+            for (vector, handler) in [(0x40u64, 0x0001_0180u32), (0x41, 0x0001_01c0)] {
+                let mut gate = [0u8; 8];
+                gate[..2].copy_from_slice(&(handler as u16).to_le_bytes());
+                gate[2] = 0x10;
+                gate[5] = 0x8e;
+                gate[6..].copy_from_slice(&((handler >> 16) as u16).to_le_bytes());
+                m.ram.put(0x600 + vector * 8, &gate)?;
+            }
+            m.ram.put(0x900, &(0x42u16 * 8 - 1).to_le_bytes())?;
+            m.ram.put(0x902, &0x600u32.to_le_bytes())?;
+            m.ram.put(CPUS, &cpus.to_le_bytes())?;
+            m.ram.put(PATTERN, b"BlueVM saved XMM")?;
+            // One and a half seconds.
+            let apic_hz = whp::capabilities::interrupt_clock_frequency()?;
+            m.ram
+                .put(TIMER_COUNT, &((apic_hz * 3 / 2) as u32).to_le_bytes())?;
+            m.enter(BSP, 0)?;
+            if cpus > 1 {
+                m.partition.interrupt(
+                    WHvX64InterruptTypeSipi,
+                    WHvX64InterruptDestinationModePhysical,
+                    WHvX64InterruptTriggerModeEdge,
+                    1,
+                    0x20,
+                )?;
+            }
+            let (exit, old) = run_until(&m, board(&m)?, true)?;
+            assert_eq!(exit, Exit::Suspended);
+            m.partition.suspend_time()?;
+            let saved = vcpu::save(&m.partition, cpus)?;
+            let json = serde_json::to_string(&saved)?;
+            eprintln!("{} bytes of vCPU state", json.len());
+            let mut memory = vec![0; m.ram.len];
+            m.ram.get(0, &mut memory)?;
+            assert_eq!(word(&m, TIMER), 0, "suspended too late");
+            assert_eq!(word(&m, IPI), 0);
+            let spins = word(&m, SPINS);
+            // Longer than the guest's timer. Frozen time must not count.
+            std::thread::sleep(Duration::from_secs(3));
+
+            let check = |m: &Machine, name: &str| -> Result<()> {
+                let tsc = |addr| m.ram.read(addr).map(u64::from_le_bytes);
+                let waited = (tsc(TSC_AFTER)? - tsc(TSC_BEFORE)?) as f64
+                    / whp::capabilities::processor_clock_frequency()? as f64;
+                eprintln!("{name}: timer after {waited:.3} s of guest time");
+                assert!((1.45..2.5).contains(&waited), "{name}: {waited}");
+                assert_eq!(word(m, SSE), 0xffff, "{name}: SSE state");
+                if cpus > 1 {
+                    assert_eq!(word(m, IPI), 1, "{name}: pending interrupt");
+                    assert!(word(m, SPINS) > spins, "{name}: spinning CPU");
+                }
+                assert_eq!(word(m, STARTED), u32::from(cpus > 2), "{name}: late CPU");
+                Ok(())
+            };
+
+            // The original continues, as after a failed save.
+            m.partition.resume_time()?;
+            let (exit, old) = run_until(&m, old, false)?;
+            assert_eq!(exit, Exit::Off);
+            close(old)?;
+            check(&m, "continued")?;
+            // WHP allows one partition per process.
+            drop(m);
+
+            // A new partition continues from the saved state.
+            let new = Machine::new(8, cpus, Default::default())?;
+            new.partition.suspend_time()?;
+            new.ram.put(0, &memory)?;
+            vcpu::restore(
+                &new.partition,
+                cpus,
+                &serde_json::from_str::<Vec<_>>(&json)?,
+            )?;
+            let again = vcpu::save(&new.partition, cpus)?;
+            for (a, b) in saved.iter().zip(&again) {
+                for line in a.diff(b) {
+                    eprintln!("restored difference: {line}");
+                }
+            }
+            new.partition.resume_time()?;
+            let (exit, board) = run_until(&new, board(&new)?, false)?;
+            assert_eq!(exit, Exit::Off);
+            close(board)?;
+            check(&new, "restored")
+        },
+    )
+}
+
+const SUSPENDS: u32 = 20;
+
+/// Runs as root in the live guest and writes files until it is told to stop.
+const WORKLOAD: &str = r#"
+cd /mnt/shared/work
+mkdir running || exit
+trap 'touch /mnt/shared/work/finished' EXIT
+exec > output 2>&1
+set -ex
+mkfs.ext4 -qF /dev/vda
+mount /dev/vda /media
+for ((i = 1; ; i++)); do
+    n=$((i % 6))
+    head -c 48M /dev/urandom > /media/$n
+    (cd /media && sha256sum $n > $n.sum)
+    head -c 4M /media/$n > share-$n
+    cmp -n 4M /media/$n share-$n
+    echo $i > round
+    [ ! -e stop ] || break
+done
+sync
+echo 3 > /proc/sys/vm/drop_caches
+(cd /media && sha256sum -c *.sum)
+for file in share-*; do cmp -n 4M /media/${file#share-} $file; done
+umount /media
+e2fsck -fn /dev/vda
+echo passed
+"#;
+
+/// Type a command on a US keyboard.
+fn type_line(tx: &Sender<Input>, line: &str) {
+    let rows = [
+        (0x10, "qwertyuiop"),
+        (0x1e, "asdfghjkl"),
+        (0x2c, "zxcvbnm,./"),
+        (0x39, " "),
+        (0x1c, "\n"),
+    ];
+    for c in line.chars().chain(['\n']) {
+        let scan = rows
+            .iter()
+            .find_map(|(first, keys)| Some(first + keys.find(c)? as u8))
+            .unwrap();
+        press(tx, &[scan]);
+    }
+}
+
+fn press(tx: &Sender<Input>, keys: &[u8]) {
+    for scan in keys.iter().copied().chain(keys.iter().map(|k| k | 0x80)) {
+        let _ = tx.send(Input::Key(scan));
+    }
+    std::thread::sleep(Duration::from_millis(20));
+}
+
+fn wait(what: &str, seconds: u64, mut done: impl FnMut() -> bool) -> Result<()> {
+    let start = Instant::now();
+    while !done() {
+        ensure!(
+            start.elapsed() < Duration::from_secs(seconds),
+            "timed out: {what}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+/// Start the workload and suspend the VM again and again while it runs.
+fn drive(tx: &Sender<Input>, work: &Path, suspended: &AtomicU32) -> Result<()> {
+    let mut attempt = Instant::now();
+    wait("the guest did not start the workload", 150, || {
+        if attempt.elapsed() > Duration::from_secs(12) {
+            press(tx, &[0x1d, 0x38, 0x3c]); // Ctrl + Alt + F2
+            std::thread::sleep(Duration::from_secs(3));
+            type_line(tx, "sudo bash /mnt/shared/work/go");
+            attempt = Instant::now();
+        }
+        work.join("running").exists()
+    })?;
+    let round = || -> u32 {
+        let text = std::fs::read_to_string(work.join("round")).unwrap_or_default();
+        text.trim().parse().unwrap_or(0)
+    };
+    for n in 0..SUSPENDS {
+        let before = round();
+        wait("the workload stopped", 60, || {
+            round() > before || work.join("finished").exists()
+        })?;
+        // Interrupt each round at another point.
+        std::thread::sleep(Duration::from_millis(u64::from(n * 379 % 1000)));
+        tx.send(Input::Suspend)?;
+        wait("the VM did not suspend", 60, || {
+            suspended.load(Ordering::Acquire) > n
+        })?;
+    }
+    std::fs::write(work.join("stop"), [])?;
+    wait("the final checks did not finish", 90, || {
+        work.join("finished").exists()
+    })
+}
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_ISO"]
+fn live_workload_suspend() -> Result<()> {
+    let test = "tests::suspend::live_workload_suspend";
+    supervised(test, [4], 600, |dir, cpus| {
+        let work = tempfile::tempdir_in(dir)?;
+        std::fs::write(work.path().join("go"), WORKLOAD)?;
+        let lib = bluevm_core::Library::at(dir.join("library"))?;
+        let iso = std::env::var_os("BLUEVM_TEST_ISO").context("BLUEVM_TEST_ISO")?;
+        let vm = lib.create(
+            "Work".into(),
+            iso.into(),
+            false,
+            bluevm_core::Resources {
+                cpus,
+                memory_mib: None,
+                display: bluevm_core::DisplayMode::Gpu,
+                resolution: Default::default(),
+                audio: bluevm_core::AudioMode::On,
+                clipboard: bluevm_core::ClipboardMode::Bidirectional,
+            },
+            16,
+            bluevm_core::Network::default(),
+            vec![bluevm_core::SharedFolder {
+                name: "work".into(),
+                path: work.path().into(),
+                read_only: false,
+            }],
+        )?;
+        let (tx, rx) = channel();
+        let suspended = AtomicU32::new(0);
+        let (exit, driven) = std::thread::scope(|scope| -> Result<_> {
+            let driver = scope.spawn(|| {
+                let result = drive(&tx, work.path(), &suspended);
+                let _ = tx.send(Input::Force);
+                result
+            });
+            let exit = loop {
+                let mut lease = lib.acquire(vm.id)?;
+                let network = NetworkSession::new(&lease.vm)?;
+                let audio = AudioSession::new(&lease.vm, Default::default());
+                let shares = ShareSession::new(&lease.vm)?;
+                let clipboard = ClipboardSession::new(&lease.vm, Default::default());
+                let exit = run(
+                    &mut lease,
+                    &network,
+                    &audio,
+                    &shares,
+                    &clipboard,
+                    &rx,
+                    &DisplayState::default(),
+                    |_, _, _| {},
+                    |_| {},
+                    || {},
+                )?;
+                if exit != Exit::Suspended {
+                    break exit;
+                }
+                suspended.fetch_add(1, Ordering::Release);
+            };
+            Ok((exit, driver.join().unwrap()))
+        })?;
+        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+        let output = read(work.path().join("output"));
+        let log = read(lib.dir(vm.id).join(LOG));
+        driven.with_context(|| format!("Guest output follows\n{output}\n{log}"))?;
+        assert_eq!(exit, Exit::Off);
+        ensure!(
+            output.lines().any(|line| line == "passed") && !kernel_problem(&log),
+            "the workload failed. Guest output follows\n{output}\n{log}"
+        );
+        Ok(())
+    })
+}

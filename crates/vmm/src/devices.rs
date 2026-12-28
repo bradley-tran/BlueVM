@@ -3,9 +3,11 @@ use crate::{
     Exit, Input,
     ioapic::{self, InterruptSink, IoApic},
     machine::Ram,
-    pci::Pci,
+    pci::{Pci, SavedPci},
+    state::saved,
 };
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     fs::File,
@@ -14,7 +16,28 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Default)]
+/// Time since the VM started, without the time it was suspended. Unlike an
+/// `Instant` it can continue after the host has restarted.
+struct Clock {
+    base: Duration,
+    since: Option<Instant>,
+}
+impl Clock {
+    fn paused(base: Duration) -> Self {
+        Self { base, since: None }
+    }
+    fn now(&self) -> Duration {
+        self.base + self.since.map_or(Duration::ZERO, |s| s.elapsed())
+    }
+    fn pause(&mut self) {
+        *self = Self::paused(self.now());
+    }
+    fn resume(&mut self) {
+        self.since.get_or_insert_with(Instant::now);
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Pic {
     base: u8,
     mask: u8,
@@ -73,7 +96,7 @@ impl Pic {
         self.base + n
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Pics([Pic; 2]);
 impl Pics {
     fn raise(&mut self, n: u8) {
@@ -100,9 +123,9 @@ impl Pics {
         }
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Pit {
-    start: Option<Instant>,
+    start: Option<Duration>,
     reload: u16,
     periodic: bool,
     write_high: bool,
@@ -118,17 +141,17 @@ impl Pit {
             u64::from(self.reload)
         }
     }
-    fn ticks(&self) -> u64 {
+    fn ticks(&self, now: Duration) -> u64 {
         self.start
-            .map(|s| (s.elapsed().as_nanos() * 1193182 / 1000000000) as u64)
+            .map(|s| (now.saturating_sub(s).as_nanos() * 1193182 / 1000000000) as u64)
             .unwrap_or(0)
     }
-    fn value(&self) -> u16 {
-        (self.count() - self.ticks() % self.count()) as u16
+    fn value(&self, now: Duration) -> u16 {
+        (self.count() - self.ticks(now) % self.count()) as u16
     }
-    fn control(&mut self, v: u8) {
+    fn control(&mut self, v: u8, now: Duration) {
         if v & 0x30 == 0 {
-            self.latch = Some(self.value());
+            self.latch = Some(self.value(now));
             self.read_high = false
         } else {
             self.mode = (v >> 4) & 3;
@@ -138,7 +161,7 @@ impl Pit {
             self.start = None
         }
     }
-    fn write(&mut self, v: u8) {
+    fn write(&mut self, v: u8, now: Duration) {
         if self.write_high {
             self.reload = (self.reload & 255) | (u16::from(v) << 8)
         } else {
@@ -148,11 +171,11 @@ impl Pit {
             self.write_high = !self.write_high
         }
         if !self.write_high || self.mode == 2 {
-            self.start = Some(Instant::now())
+            self.start = Some(now)
         }
     }
-    fn read(&mut self) -> u8 {
-        let val = self.latch.unwrap_or_else(|| self.value());
+    fn read(&mut self, now: Duration) -> u8 {
+        let val = self.latch.unwrap_or_else(|| self.value(now));
         let byte = if self.read_high {
             (val >> 8) as u8
         } else {
@@ -166,12 +189,12 @@ impl Pit {
         }
         byte
     }
-    fn expired(&mut self) -> bool {
-        if self.start.is_none() || self.ticks() < self.count() {
+    fn expired(&mut self, now: Duration) -> bool {
+        if self.start.is_none() || self.ticks(now) < self.count() {
             return false;
         }
         if self.periodic {
-            let periods = self.ticks() / self.count();
+            let periods = self.ticks(now) / self.count();
             self.start = self.start.and_then(|s| {
                 s.checked_add(Duration::from_nanos(
                     periods * self.count() * 1_000_000_000 / 1_193_182,
@@ -183,7 +206,7 @@ impl Pit {
         true
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Ps2 {
     pending: u8,
     mode: u8,
@@ -280,10 +303,33 @@ pub struct Board {
     pit: [Pit; 3],
     speaker: u8,
     ps: Ps2,
-    start: Instant,
+    clock: Clock,
     pm_status: u16,
     pm_enable: u16,
     pub exit: Option<Exit>,
+}
+saved! {
+    struct Fields of Board {
+        uart: [u8; 8],
+        divisor: [u8; 2],
+        thre: bool,
+        cmos: u8,
+        #[serde(with = "crate::state::array")]
+        rtc: [u8; 128],
+        pics: Pics,
+        ioapic: IoApic,
+        pit: [Pit; 3],
+        speaker: u8,
+        ps: Ps2,
+        pm_status: u16,
+        pm_enable: u16,
+    }
+}
+#[derive(Serialize, Deserialize)]
+pub struct SavedBoard {
+    clock: Duration,
+    fields: Fields,
+    pci: SavedPci,
 }
 impl Board {
     pub fn new(pci: Pci, serial: File, sink: Arc<dyn InterruptSink>) -> Self {
@@ -309,11 +355,45 @@ impl Board {
                 mode: 0x47,
                 ..Default::default()
             },
-            start: Instant::now(),
+            clock: Clock {
+                base: Duration::ZERO,
+                since: Some(Instant::now()),
+            },
             pm_status: 0,
             pm_enable: 0,
             exit: None,
         }
+    }
+
+    /// Let guest time pass. A restored board starts paused.
+    pub fn resume_time(&mut self) {
+        self.clock.resume();
+    }
+
+    pub fn pause_time(&mut self) {
+        self.clock.pause();
+    }
+
+    /// Finish everything the guest has asked for. All vCPUs must be stopped.
+    pub fn quiesce(&mut self, ram: &Ram) -> Result<()> {
+        self.pci.quiesce(ram, &*self.sink)?;
+        self.pci.sync_intx(&mut self.ioapic, &*self.sink);
+        Ok(())
+    }
+
+    /// Everything but `Pci::blobs`. Quiesce the board first.
+    pub fn save(&mut self) -> Result<SavedBoard> {
+        Ok(SavedBoard {
+            clock: self.clock.now(),
+            fields: self.save_fields(),
+            pci: self.pci.save()?,
+        })
+    }
+
+    pub fn restore(&mut self, saved: SavedBoard, blobs: Vec<Vec<u8>>, ram: &Ram) -> Result<()> {
+        self.clock = Clock::paused(saved.clock);
+        self.load_fields(saved.fields);
+        self.pci.restore(saved.pci, blobs, ram)
     }
 
     fn raise_ps2(&mut self, retrigger: bool) {
@@ -343,6 +423,10 @@ impl Board {
                 self.pm_status |= 1 << 8;
                 self.sync_sci();
             }
+            // A power change that the guest already started wins.
+            Input::Suspend => {
+                self.exit.get_or_insert(Exit::Suspended);
+            }
             Input::Force => self.exit = Some(Exit::Off),
             Input::Key(scan) => self.ps.send(false, &[scan]),
             Input::Mouse(x, y, buttons) => self.ps.motion(x, y, buttons),
@@ -365,7 +449,7 @@ impl Board {
     pub fn poll(&mut self, ram: &Ram) -> Option<u8> {
         self.pci.poll(ram, &*self.sink);
         self.pci.sync_intx(&mut self.ioapic, &*self.sink);
-        if self.pit[0].expired() {
+        if self.pit[0].expired(self.clock.now()) {
             self.ioapic.pulse(2, &*self.sink);
             self.pics.raise(0);
         }
@@ -426,31 +510,33 @@ impl Board {
                 pic.read(port & 1 != 0)
             }
             0x40..=0x42 => {
+                let now = self.clock.now();
                 let t = &mut self.pit[(port - 0x40) as usize];
                 if w {
-                    t.write(v);
+                    t.write(v, now);
                     0
                 } else {
-                    t.read()
+                    t.read(now)
                 }
             }
             0x43 => {
                 if w && v < 192 {
-                    self.pit[(v >> 6) as usize].control(v)
+                    self.pit[(v >> 6) as usize].control(v, self.clock.now())
                 }
                 0
             }
             0x61 => {
+                let now = self.clock.now();
                 if w {
                     self.speaker = v & 3
                 }
                 self.speaker
-                    | if self.pit[2].ticks() >= self.pit[2].count() {
+                    | if self.pit[2].ticks(now) >= self.pit[2].count() {
                         32
                     } else {
                         0
                     }
-                    | (((self.start.elapsed().as_micros() / 15) as u8 & 1) << 4)
+                    | (((now.as_micros() / 15) as u8 & 1) << 4)
             }
             0x70 => {
                 if w {
@@ -552,7 +638,7 @@ impl Board {
             }
             0x608 => {
                 return Ok(
-                    ((self.start.elapsed().as_nanos() * 3579545 / 1_000_000_000) as u32) & 0xffffff,
+                    ((self.clock.now().as_nanos() * 3579545 / 1_000_000_000) as u32) & 0xffffff,
                 );
             }
             0x92 => 2,
@@ -598,5 +684,78 @@ mod tests {
             ps.q.into_iter().collect::<Vec<_>>(),
             [(true, 57), (true, 253), (true, 249)]
         );
+    }
+
+    #[test]
+    fn clock_can_be_older_than_the_host() {
+        let year = Duration::from_secs(365 * 24 * 3600);
+        let mut clock = Clock::paused(year);
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(clock.now(), year);
+        clock.resume();
+        std::thread::sleep(Duration::from_millis(5));
+        clock.pause();
+        let now = clock.now();
+        assert!(now > year && now < year + Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(clock.now(), now);
+    }
+
+    #[test]
+    fn board_survives_a_restore() -> Result<()> {
+        let ram = Ram::new(8 << 20)?;
+        let new = |cpus| -> Result<Board> {
+            let pci = Pci::new(
+                bluevm_core::Disk::raw(tempfile::tempfile()?)?,
+                None,
+                None,
+                None,
+                None,
+                None,
+                crate::serial::Serial::new(None, Default::default()),
+                cpus,
+                Arc::new(|| {}),
+            )?;
+            let sink = Arc::new(crate::ioapic::TestSink::new());
+            Ok(Board::new(pci, tempfile::tempfile()?, sink))
+        };
+        let mut board = new(1)?;
+        // PIC masks, a CMOS register and a periodic PIT channel 0.
+        for (port, value) in [
+            (0x21, 0xfa),
+            (0xa1, 0xef),
+            (0x70, 0x30),
+            (0x71, 0x42),
+            (0x43, 0x34),
+            (0x40, 0x9c),
+            (0x40, 0x2e),
+        ] {
+            board.io(&ram, port, 1, Some(value))?;
+        }
+        board.input(Input::Key(0x1e));
+        board.pause_time();
+        board.quiesce(&ram)?;
+        let time = board.io(&ram, 0x608, 4, None)?;
+        let saved = serde_json::to_vec(&board.save()?)?;
+
+        let mut board = new(1)?;
+        board.restore(serde_json::from_slice(&saved)?, Vec::new(), &ram)?;
+        // No time has passed for the guest until the VM continues.
+        assert_eq!(board.io(&ram, 0x608, 4, None)?, time);
+        assert_eq!(board.io(&ram, 0x21, 1, None)?, 0xfa);
+        assert_eq!(board.io(&ram, 0xa1, 1, None)?, 0xef);
+        assert_eq!(board.io(&ram, 0x71, 1, None)?, 0x42);
+        assert_eq!(board.io(&ram, 0x60, 1, None)?, 0x1e);
+        board.resume_time();
+        std::thread::sleep(Duration::from_millis(5));
+        assert_ne!(board.io(&ram, 0x608, 4, None)?, time);
+
+        // The number of disk queues follows the number of CPUs.
+        assert!(
+            new(2)?
+                .restore(serde_json::from_slice(&saved)?, Vec::new(), &ram)
+                .is_err()
+        );
+        Ok(())
     }
 }

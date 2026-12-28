@@ -1,4 +1,5 @@
 //! Intel 82093AA-compatible 24-pin I/O APIC and MSI interrupt delivery sink.
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use whp::{Partition, abi::*};
 
@@ -93,7 +94,7 @@ impl InterruptSink for WhpInterruptSink {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Entry {
     redir: u64,
     line_level: bool,
@@ -149,6 +150,7 @@ impl Entry {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub struct IoApic {
     id: u8,
     index: u8,

@@ -1,8 +1,8 @@
 use anyhow::{Result, ensure};
 use bluevm_core::{
-    AudioMode, ClipboardMode, DEFAULT_CPUS, DisplayMode, ERROR, Forward, GUEST_SHARE_ROOT,
-    INSTALLERS, Library, MAX_CPUS, Network, NetworkMode, Resolution, Resources, SharedFolder,
-    UNVERIFIED_WARNING, Vm,
+    AudioMode, ClipboardMode, DEFAULT_CPUS, DISCARD_WARNING, DisplayMode, ERROR, Forward,
+    GUEST_SHARE_ROOT, INSTALLERS, Library, MAX_CPUS, Network, NetworkMode, Resolution, Resources,
+    SharedFolder, UNVERIFIED_WARNING, Vm,
     control::{self, Action},
     cpu_warning,
 };
@@ -123,8 +123,19 @@ enum Command {
     Info {
         name: String,
     },
+    /// Start a VM, or resume it if it is suspended.
     Start {
         name: String,
+    },
+    /// Save a running VM's memory to disk and stop it. `start` resumes it.
+    Suspend {
+        name: String,
+    },
+    /// Give up a suspended VM's saved memory, so that it boots normally.
+    Discard {
+        name: String,
+        #[arg(long, short)]
+        yes: bool,
     },
     /// Show the running VM's graphical console.
     Console {
@@ -226,9 +237,23 @@ async fn show(lib: &Library, vm: &Vm, json: bool) {
             println!("Share      {share}");
         }
     }
+    if let Some(saved) = &vm.suspended {
+        println!(
+            "Suspended  {}   ({} MiB saved)",
+            saved.created_utc,
+            saved.bytes >> 20
+        );
+    }
     if let Some(e) = item["last_error"].as_str() {
         println!("Last error  {e}")
     }
+}
+fn confirm(name: &str, canceled: &'static str) -> Result<()> {
+    io::stderr().flush()?;
+    let mut input = String::new();
+    io::stdin().read_line(&mut input)?;
+    ensure!(input.trim() == name, canceled);
+    Ok(())
 }
 async fn execute(args: Args) -> Result<()> {
     let json = args.json;
@@ -374,6 +399,8 @@ async fn execute(args: Args) -> Result<()> {
         cmd => {
             let name = match &cmd {
                 Command::Start { name }
+                | Command::Suspend { name }
+                | Command::Discard { name, .. }
                 | Command::Console { name }
                 | Command::Stop { name, .. }
                 | Command::Restart { name }
@@ -386,7 +413,31 @@ async fn execute(args: Args) -> Result<()> {
                 Command::Start { .. } => {
                     warn_resources(&vm, json);
                     control::start(&lib, id).await?;
-                    "Started"
+                    if vm.suspended.is_some() {
+                        "Resumed"
+                    } else {
+                        "Started"
+                    }
+                }
+                Command::Suspend { .. } => {
+                    if !json {
+                        eprintln!("Suspending {}…", vm.name);
+                    }
+                    control::suspend(&lib, id).await?;
+                    "Suspended"
+                }
+                Command::Discard { yes, .. } => {
+                    ensure!(vm.suspended.is_some(), "{} is not suspended", vm.name);
+                    if !yes {
+                        ensure!(!json, "supply --yes to discard with --json");
+                        eprint!(
+                            "Discard the saved state of {}? {DISCARD_WARNING} Type the name to confirm: ",
+                            vm.name
+                        );
+                        confirm(&vm.name, "the saved state was kept")?;
+                    }
+                    lib.discard_state(id)?;
+                    "Discarded the saved state of"
                 }
                 Command::Console { .. } => {
                     control::request(id, Action::Show).await?;
@@ -421,10 +472,7 @@ async fn execute(args: Args) -> Result<()> {
                             vm.disk_gib,
                             vm.snapshots().len()
                         );
-                        io::stderr().flush()?;
-                        let mut input = String::new();
-                        io::stdin().read_line(&mut input)?;
-                        ensure!(input.trim() == vm.name, "deletion canceled");
+                        confirm(&vm.name, "deletion canceled")?;
                     }
                     lib.delete(id)?;
                     "Deleted"
@@ -485,6 +533,21 @@ mod tests {
             }) if discard_current == expected)
             );
         }
+    }
+
+    #[test]
+    fn suspend_arguments() {
+        let parse = |args: &[&str]| {
+            Args::try_parse_from(["bluevm"].into_iter().chain(args.iter().copied()))
+        };
+        let args = parse(&["suspend", "Debian", "--json"]).unwrap();
+        assert!(args.json && matches!(args.command, Command::Suspend { name } if name == "Debian"));
+        for (extra, expected) in [(&[][..], false), (&["--yes"], true), (&["-y"], true)] {
+            let args = parse(&[&["discard", "Debian"], extra].concat()).unwrap();
+            assert!(matches!(args.command, Command::Discard { yes, .. } if yes == expected));
+        }
+        assert!(parse(&["suspend"]).is_err());
+        assert!(parse(&["suspend", "Debian", "--yes"]).is_err());
     }
 
     #[test]

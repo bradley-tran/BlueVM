@@ -6,6 +6,7 @@ use crate::{
     pci::extract,
 };
 use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 
 pub const VIRTIO_RING_F_INDIRECT_DESC: u64 = 1 << 28;
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
@@ -49,7 +50,7 @@ pub struct DeviceSpec {
     pub num_vectors: usize,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct MsixEntry {
     addr: u64,
     data: u32,
@@ -75,7 +76,9 @@ pub enum PciStep {
     },
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PciCore {
+    #[serde(with = "crate::state::array")]
     pub config: [u8; 256],
     probing_bar0: bool,
     probing_bar1: bool,
@@ -172,6 +175,20 @@ impl PciCore {
             config_vector: NO_VECTOR,
             queue_vectors: vec![NO_VECTOR; spec.num_queues],
         }
+    }
+
+    /// Take over saved registers of the same device with the same layout.
+    pub fn restore(&mut self, saved: Self) -> Result<()> {
+        let layout = |p: &Self| {
+            (
+                [p.config[2], p.config[3], p.config[46], p.config[47]],
+                (p.pci_cfg_off, p.bar_end),
+                (p.msix_table.len(), p.queue_vectors.len()),
+            )
+        };
+        ensure!(layout(self) == layout(&saved), "saved PCI device mismatch");
+        *self = saved;
+        Ok(())
     }
 
     pub fn command(&self) -> u16 {
@@ -475,7 +492,7 @@ impl PciCore {
 }
 
 /// Modern split virtqueue ring shared by `virtio-blk`, `virtio-net`, and `virtio-rng`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Ring {
     pub max_size: u16,
     pub size: u16,
@@ -519,6 +536,15 @@ impl Ring {
             ram.check_range(base, len)?;
         }
         self.enabled = true;
+        Ok(())
+    }
+
+    pub fn restore(&mut self, mut saved: Self, ram: &Ram) -> Result<()> {
+        ensure!(saved.max_size == self.max_size, "saved queue mismatch");
+        if saved.enabled {
+            saved.enable(ram)?;
+        }
+        *self = saved;
         Ok(())
     }
 

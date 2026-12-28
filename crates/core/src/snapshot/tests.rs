@@ -27,6 +27,7 @@ fn setup() -> Result<(tempfile::TempDir, Library, Uuid)> {
         installed: true,
         network: Network::offline(),
         shares: Vec::new(),
+        suspended: None,
         storage: None,
     })?;
     Ok((temp, lib, id))
