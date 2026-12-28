@@ -1,6 +1,7 @@
 //! Changes that a VM can take while it runs.
 use crate::{
-    Forward, Library, NetworkMode, SharedFolder, Uuid, Vm, open_disc, share::resolve_host_dir,
+    Forward, Joined, Library, NetworkMode, SharedFolder, Uuid, Vm, open_disc,
+    share::resolve_host_dir,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,10 @@ pub enum Edit {
     Network {
         mode: NetworkMode,
         forwards: Option<Vec<Forward>>,
+        #[serde(default)]
+        joined: Join,
     },
+    ResumeAfterSignIn(bool),
     AddForward(Forward),
     RemoveForward(Forward),
     AddShare(SharedFolder),
@@ -36,6 +40,29 @@ pub enum Edit {
         force: bool,
     },
 }
+
+/// What happens to the network that a VM is in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Join {
+    #[default]
+    Keep,
+    Leave,
+    /// The name of another one.
+    Network(String),
+}
+
+impl Join {
+    pub(crate) fn after(self, before: Option<Joined>) -> Option<Joined> {
+        match self {
+            Self::Keep => before,
+            Self::Leave => None,
+            Self::Network(name) => Some(Joined::new(name)),
+        }
+    }
+}
+
+pub const NETWORK_NEEDS_STOP: &str =
+    "shut down the VM before you change its adapter or the network that it is in";
 
 /// The guest did not let go of a disc in time.
 pub const DISC_IN_USE: &str =
@@ -57,7 +84,10 @@ impl Edit {
     fn suits_suspended(&self) -> bool {
         matches!(
             self,
-            Self::Rename(_) | Self::DeleteSnapshot(_) | Self::Disc { .. }
+            Self::Rename(_)
+                | Self::DeleteSnapshot(_)
+                | Self::Disc { .. }
+                | Self::ResumeAfterSignIn(_)
         )
     }
 
@@ -97,8 +127,13 @@ impl Vm {
                 vm.network.forwards = forwards;
                 vm.shares = shares;
             }
-            Edit::Network { mode, forwards } => {
+            Edit::Network {
+                mode,
+                forwards,
+                joined,
+            } => {
                 vm.network.mode = mode;
+                vm.network.joined = joined.after(vm.network.joined);
                 if let Some(forwards) = forwards {
                     vm.network.forwards = forwards;
                 }
@@ -126,6 +161,7 @@ impl Vm {
                 vm.shares.remove(find(&name)?);
             }
             Edit::Rename(name) => vm.name = name,
+            Edit::ResumeAfterSignIn(on) => vm.resume_after_sign_in = on,
             Edit::Disc { path, .. } => {
                 ensure!(
                     self.installed,

@@ -565,7 +565,7 @@ pub(super) fn drive_live(
         });
         let exit = loop {
             let lease = lib.acquire(id)?;
-            let network = NetworkSession::new(&lease.vm)?;
+            let network = NetworkSession::new(lib, &lease.vm)?;
             let audio = AudioSession::new(&lease.vm, Default::default());
             let shares = ShareSession::new(&lease.vm)?;
             let clipboard = ClipboardSession::new(&lease.vm, Default::default());

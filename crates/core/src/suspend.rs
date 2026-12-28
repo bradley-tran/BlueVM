@@ -5,7 +5,7 @@
 //! was saved with. A snapshot can keep a state for longer. Each time it is
 //! restored, its state counts as a new one that belongs to a new disk layer.
 use crate::{
-    DISK, ERROR, InventoryError, Lease, Library, NetworkMode, Resources, Uuid, Vm, disk,
+    DISK, ERROR, InventoryError, Joined, Lease, Library, NetworkMode, Resources, Uuid, Vm, disk,
     snapshot::timestamp,
 };
 use anyhow::{Context, Result, ensure};
@@ -84,6 +84,9 @@ pub struct Memory {
     pub bytes: u64,
     pub resources: Resources,
     pub network: NetworkMode,
+    /// The guest still has the address from this time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joined: Option<Joined>,
 }
 
 fn filename(memory: Uuid) -> String {
@@ -153,6 +156,7 @@ impl Vm {
     /// gets a file of its own, which `Lease::fork` creates.
     pub(crate) fn share_state(&mut self) -> Option<Memory> {
         let (resources, network) = (self.resources(), self.network.mode);
+        let joined = self.network.joined.clone();
         let saved = self.suspended.as_mut()?;
         let shared = saved.shared.get_or_insert_with(|| Shared {
             memory: Uuid::new_v4(),
@@ -163,6 +167,7 @@ impl Vm {
             bytes: saved.bytes,
             resources,
             network,
+            joined,
         })
     }
 }
@@ -378,6 +383,7 @@ mod tests {
         let network_off = Edit::Network {
             mode: NetworkMode::Off,
             forwards: None,
+            joined: Default::default(),
         };
         let resources = Resources {
             cpus: 1,

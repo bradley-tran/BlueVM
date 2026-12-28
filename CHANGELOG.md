@@ -1,5 +1,15 @@
 # Revision history of BlueVM
 
+## 0.25.0 -- 2026-12-26
+
+- **VMs can reach each other over a network.** Enter the same name under **VM network** in **Settings**, or use `bluevm network Web nat --join lab`. The guests find each other by name, for example `web.internal`, and each keeps a fixed address. See [Networks between VMs](README.md#networks-between-vms).
+- **Private keeps a VM away from the internet, your LAN and Windows.** It only reaches the VMs of its network. Port forwards from Windows still work.
+- See the name and address of a VM and of the others in its network in **Settings** and with `bluevm info`.
+- **Resume VMs after you sign in to Windows**, if BlueVM suspended them because you signed out or restarted the PC. This is off until you choose **Resume after sign-in** in **Settings** or run `bluevm set <vm> --resume-after-sign-in on`. The VMs run without a window. See [Resume after sign-in](README.md#resume-after-sign-in).
+- Clones and imports stay in the network of the original and get a free address.
+- v0.24 shows a note instead of a VM that is in a network, or has a snapshot from when it was. It works with all other VMs.
+- VMs that you suspended with v0.16 or newer resume in v0.25. Existing VMs need no changes and are in no network.
+
 ## 0.24.1 -- 2026-12-26
 
 - **Security fix: a guest could reach programs on Windows that only listen on `127.0.0.1`.** This affects v0.2 to v0.24.0. Once a program on Windows had connected through a TCP forward, the guest saw it under the address `10.0.2.254`. Through this address, the guest could connect to any TCP or UDP port of `127.0.0.1`, for example a database or a development server. Without **NAT**, a VM was not affected.

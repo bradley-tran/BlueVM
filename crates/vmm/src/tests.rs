@@ -787,7 +787,7 @@ fn check_boot(
     let result = loop {
         // Like a new runner process, start over with everything on the host.
         let lease = lib.acquire(vm.id)?;
-        let network = NetworkSession::new(&lease.vm)?;
+        let network = NetworkSession::new(&lib, &lease.vm)?;
         let audio = AudioSession::new(&lease.vm, Arc::new(AtomicBool::new(false)));
         let shares = ShareSession::new(&lease.vm)?;
         let discs = DiscSession::new(false);

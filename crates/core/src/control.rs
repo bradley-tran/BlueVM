@@ -1,5 +1,7 @@
 //! Local runner protocol. Each connection carries a single request.
-use crate::{ERROR, Edit, InventoryError, Library, Snapshot, Uuid, check_start};
+use crate::{
+    ERROR, Edit, InventoryError, Join, Library, NETWORK_NEEDS_STOP, Snapshot, Uuid, check_start,
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     io,
@@ -136,8 +138,9 @@ impl Action {
 fn name(id: Uuid) -> String {
     format!(r"\\.\pipe\BlueVM-v1-{id}")
 }
-fn listen(id: Uuid, first: bool) -> Result<NamedPipeServer> {
-    // Only the local object owner can connect to the control endpoint.
+/// The first instance of a pipe fails if another process has one of that name.
+pub(crate) fn listen(name: &str, first: bool) -> Result<NamedPipeServer> {
+    // Only the local object owner can connect.
     let acl: Vec<u16> = "D:P(A;;GA;;;OW)\0".encode_utf16().collect();
     let mut sd = std::ptr::null_mut();
     // SAFETY: the descriptor is allocated by Windows, referenced only during
@@ -160,7 +163,7 @@ fn listen(id: Uuid, first: bool) -> Result<NamedPipeServer> {
         let pipe = ServerOptions::new()
             .first_pipe_instance(first)
             .reject_remote_clients(true)
-            .create_with_security_attributes_raw(name(id), std::ptr::from_mut(&mut sa).cast());
+            .create_with_security_attributes_raw(name, std::ptr::from_mut(&mut sa).cast());
         LocalFree(sd);
         Ok(pipe?)
     }
@@ -210,11 +213,11 @@ pub async fn serve(
     handler: impl Fn(Request) -> Result<Vec<u8>> + Sync + Send + 'static,
 ) -> Result<()> {
     let handler = Arc::new(handler);
-    let mut next = listen(id, true)?;
+    let mut next = listen(&name(id), true)?;
     loop {
         next.connect().await?;
         let client = next;
-        next = listen(id, false)?;
+        next = listen(&name(id), false)?;
         tokio::spawn(answer(client, handler.clone()));
     }
 }
@@ -285,6 +288,10 @@ pub async fn edit(lib: &Library, id: Uuid, edit: Edit) -> Result<Applied> {
         Ok(_) => return Ok(Applied::Stopped),
         Err(e) if is_busy(&e) => (),
         Err(e) => return Err(e),
+    }
+    if let Edit::Network { joined, .. } = &edit {
+        // A runner of an older version would ignore this part.
+        ensure!(*joined == Join::Keep, NETWORK_NEEDS_STOP);
     }
     let later = send(id, EDIT, &serde_json::to_vec(&edit)?).await?;
     Ok(match later.is_empty() {
@@ -608,6 +615,7 @@ mod tests {
         let huge = Edit::Network {
             mode,
             forwards: Some(forwards),
+            joined: Default::default(),
         };
         let error = edit(&lib, id, huge).await.unwrap_err().to_string();
         assert_eq!(error, "the change is too large");
@@ -724,11 +732,11 @@ mod tests {
         let (_root, lib, id) = library()?;
         let _lease = lib.acquire(id)?;
         let task = tokio::spawn(async move {
-            let mut next = listen(id, true)?;
+            let mut next = listen(&name(id), true)?;
             loop {
                 next.connect().await?;
                 let mut client = next;
-                next = listen(id, false)?;
+                next = listen(&name(id), false)?;
                 // As in v0.17, which drops the pipe on an unknown byte.
                 if client.read_u8().await? == 0 {
                     client.write_all(&[0, 0, 0, 0, 0]).await?;

@@ -146,6 +146,7 @@ Use a name or UUID. Run `bluevm --help` for options. Add `--json` for machine-re
 .\bluevm.exe restart Debian
 .\bluevm.exe suspend Debian
 .\bluevm.exe forward add Debian 2222:22
+.\bluevm.exe network Debian nat --join lab
 .\bluevm.exe reclaim Debian
 .\bluevm.exe rename Debian Work
 .\bluevm.exe stop Work
@@ -154,7 +155,7 @@ Use a name or UUID. Run `bluevm --help` for options. Add `--json` for machine-re
 .\bluevm.exe disc insert Work .\rescue.iso
 ```
 
-Closing either window or exiting the CLI leaves the VM running in the current Windows session. **Open console** or `console` reconnects. Shutdown and restart simulate the ACPI power button. Confirm shutdown inside the guest if prompted. GNOME powers off without asking. For a restart, the runner starts a fresh boot after shutdown. When you sign out of Windows, shut down or restart the PC, BlueVM [suspends running VMs](#suspend-and-resume).
+Closing either window or exiting the CLI leaves the VM running in the current Windows session. **Open console** or `console` reconnects. Shutdown and restart simulate the ACPI power button. Confirm shutdown inside the guest if prompted. GNOME powers off without asking. For a restart, the runner starts a fresh boot after shutdown. When you sign out of Windows, shut down or restart the PC, BlueVM [suspends running VMs](#suspend-and-resume), and [resumes them after you sign in](#resume-after-sign-in) if you turn that on.
 
 Use `stop Debian --force` only when necessary. It cuts power and can lose guest data. `delete Debian` permanently removes a stopped VM and its disk after name confirmation. `--yes` skips the prompt.
 
@@ -172,18 +173,33 @@ Suspend saves the memory of a running VM to disk and stops it. Resume continues 
 
 `suspend` returns when everything is saved. `start` resumes a suspended VM. `discard` deletes the saved memory after confirmation, and `--yes` skips the prompt. The guest then loses everything it had not written to its disk, as after a power cut.
 
-**BlueVM also suspends running VMs when you sign out, shut down or restart Windows.** Windows shows **Suspending `<VM name>`** until the VM is saved. If you choose to continue anyway, or Windows forces the shutdown, the guest loses power. Suspended VMs do not resume by themselves after you sign in again.
+**BlueVM also suspends running VMs when you sign out, shut down or restart Windows.** Windows shows **Suspending `<VM name>`** until the VM is saved. If you choose to continue anyway, or Windows forces the shutdown, the guest loses power.
 
 - **Disk space:** the saved memory is stored beside the virtual disk and needs up to the size of the VM's RAM. Memory that the guest never used takes no space. If there is not enough space, the VM continues to run, and the manager and `last-error.txt` give the reason.
 - **Privacy:** the file `saved.state` holds the guest's memory, which can include passwords and keys. BlueVM encrypts it with a new key each time, and only your Windows account on this PC can open it. BlueVM deletes the file when the VM resumes. The memory of a running VM is not encrypted, and Windows can move parts of it to its page file.
 - **Settings and clones** need a VM that is shut down, not suspended. Resume it and shut it down first, or discard its saved state. [Snapshots](#snapshots) also work while it is suspended.
-- **Network:** open connections end. The guest keeps its address, and port forwards work again after the resume.
+- **Network:** open connections to the internet and through port forwards end. The guest keeps its address, and port forwards work again after the resume. Connections to other VMs of its [network](#networks-between-vms) continue if the suspend was short.
 - **Shared folders:** files that the guest had open are opened again. If Windows has deleted, renamed or replaced such a file in the meantime, the guest gets an I/O error for it.
 - **Clock:** BlueVM sets the guest's clock after a resume if the guest runs the QEMU guest agent. Fedora Workstation includes it. On Debian, Ubuntu and Pop!_OS, run `sudo apt install qemu-guest-agent` once. Without the agent, the clock is behind until the guest synchronizes it.
 - **DVD drive:** if you have changed the disc in the meantime, the guest notices that after the resume. If its ISO is gone, the drive is empty.
 - **Same PC:** a saved state only resumes on the same processor, with the disk exactly as it was. BlueVM refuses anything else and keeps the saved state.
 
-**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it. v0.16 and newer refuse a state from v0.15 and keep it, so you can still resume it with v0.15. v0.24 resumes VMs that were suspended with v0.16 or newer. Do not resume a VM with an older version than the one that suspended it.
+**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it. v0.16 and newer refuse a state from v0.15 and keep it, so you can still resume it with v0.15. v0.25 resumes VMs that were suspended with v0.16 or newer. Do not resume a VM with an older version than the one that suspended it.
+
+### Resume after sign-in
+
+Suspended VMs stay suspended after you sign in to Windows again. To change that for a VM, choose **Resume after sign-in** in its **Settings**, or use the CLI. This also works while the VM runs:
+
+```powershell
+.\bluevm.exe set Debian --resume-after-sign-in on
+```
+
+- **It applies to VMs that BlueVM suspended because you signed out, shut down or restarted Windows.** A VM that you suspended or shut down yourself stays as it is.
+- **The VM runs without a window.** Choose **Open console** to see it.
+- Several VMs load one after the other. If one cannot resume, for example because a shared folder is missing, it stays suspended, and the manager shows the reason.
+- BlueVM has no program that starts with Windows. It leaves a command for the next sign-in under `RunOnce` in the registry of your account, and Windows removes it when it runs. An administrator can turn `RunOnce` off. The VMs then stay suspended.
+- Do not move the folder with the BlueVM programs between signing out and signing in.
+- VMs do not start before you sign in. Clones and imports begin with the setting off.
 
 ## Windows 11 guests
 
@@ -247,9 +263,9 @@ Boot the installed system once so BlueVM recognizes it, then shut down the guest
 .\bluevm.exe clone Debian Debian-Copy --clipboard off --json
 ```
 
-Use a name or UUID for the source and snapshot. The clone inherits the source's **current settings**, even when copying an older snapshot. Override them with `--cpus`, `--memory`, `--display`, `--resolution`, `--audio`, `--clipboard` and `--network` using the same values as `create`. The installer profile and disk capacity stay the same. You can clone and boot without the ISO.
+Use a name or UUID for the source and snapshot. The clone inherits the source's **current settings**, even when copying an older snapshot. Override them with `--cpus`, `--memory`, `--display`, `--resolution`, `--audio`, `--clipboard`, `--network` and `--join` using the same values as `create`. The installer profile and disk capacity stay the same. You can clone and boot without the ISO.
 
-The clone gets its own VM ID, virtual MAC address and independent sparse RAW disk with no snapshot history. You can delete either VM without affecting the other. BlueVM clears shared folders and port forwards. Add them separately after cloning.
+The clone gets its own VM ID, virtual MAC address and independent sparse RAW disk with no snapshot history. You can delete either VM without affecting the other. BlueVM clears shared folders and port forwards. Add them separately after cloning. The clone stays in the [network](#networks-between-vms) of its source and gets a free address there. Choose another network with `--join`, or take the clone out afterwards with `network Debian-Dev nat --leave`.
 
 **Identities are copied.** Both disks contain the same hostname, machine ID, accounts, credentials and SSH host keys. If the clone needs a separate identity, start with networking and clipboard off and change the guest settings before connecting it.
 
@@ -272,12 +288,12 @@ BlueVM publishes the new VM only after the copy finishes. If the client is forci
 | --- | --- |
 | The disk with all snapshots | Saved memory. Snapshots with memory become snapshots of the disk only, and start as after a power cut. |
 | UEFI settings and the TPM | [Shared folders](#shared-folders) and the disc in the [DVD drive](#dvd-drive), because they are paths on your PC |
-| Hardware settings and port forwards | |
+| Hardware settings, port forwards and the name of the [VM network](#networks-between-vms) | |
 
 - **The password encrypts the file.** Everything in it is unreadable without the password, also the name of the VM. **Nobody can recover a lost password.** For scripts, `--password-stdin` reads it from the first line of the standard input.
 - **Without a password**, everybody who has the file can read the VM's disk. Choose **Export without a password** or `--no-password`. This is not possible if the VM or one of its snapshots has a TPM.
 - **Check a backup** with **Check file** or `--check`. This reads the whole file and finds any damage, but creates nothing. An import checks the same.
-- **The VM keeps its hardware ID and network address** if the library does not have it yet. Windows then sees the same PC. If the VM still exists, the import gets new ones, and both can run at the same time. As with a [clone](#clone-a-vm), the guests then have the same host name, accounts and keys.
+- **The VM keeps its hardware ID and network address** if the library does not have it yet. Windows then sees the same PC. If the VM still exists, the import gets new ones, and both can run at the same time. As with a [clone](#clone-a-vm), the guests then have the same host name, accounts and keys. In a [VM network](#networks-between-vms), the import gets another address if its own is taken.
 - **BitLocker** and other encryption that uses the TPM keep working without the recovery key. Keep that key anyway.
 - **To export only the present disk**, without snapshots, clone the VM and export the clone.
 - **The file holds what the disk file holds**, which can include files that the guest has deleted. Run [**Reclaim space**](#give-space-back-to-windows) first to leave them out.
@@ -538,9 +554,17 @@ In **New VM** or **Settings**, open **Shared folders**, choose **Add shared fold
 
 ## Networking
 
-New VMs use **NAT** from the first live boot. **VMs created with v0.1 stay offline** until you enable NAT. Shut down the VM before you switch between **NAT** and **Off**. **Off** removes the adapter and disables all saved forwards. You can also select `--network nat` or `--network off` during CLI creation.
+New VMs use **NAT** from the first live boot. **VMs created with v0.1 stay offline** until you enable NAT. You can also select the mode with `--network` during CLI creation.
 
-Each VM has its own virtual Ethernet network. DHCP assigns `10.0.2.2/24` with gateway `10.0.2.1`. [OpenVMM Consomme](https://openvmm.dev/guide/reference/backends/consomme.html) uses Windows sockets for outbound IPv4 traffic and provides DNS. No additional network driver or virtual switch is required. Guests can reach LAN services accessible through the host. Choose **Off** for workloads that should have no network access.
+| Mode | The guest reaches | Port forwards |
+| --- | --- | --- |
+| **NAT** | The internet, your LAN and the VMs of its network, if it is in one | Yes |
+| **Private** | Only the VMs of its [network](#networks-between-vms) | Yes |
+| **Off** | Nothing. The VM has no network adapter. | Saved, but disabled |
+
+Shut down the VM before you change the mode or its network.
+
+A VM that is in no network is alone behind its NAT. DHCP assigns `10.0.2.2/24` with gateway `10.0.2.1`. [OpenVMM Consomme](https://openvmm.dev/guide/reference/backends/consomme.html) uses Windows sockets for outbound IPv4 traffic and provides DNS. No additional network driver or virtual switch is required. Guests can reach LAN services accessible through the host. Choose **Private** or **Off** for workloads that should not.
 
 ### Connect from Windows over SSH
 
@@ -576,15 +600,39 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 - **UDP packets can carry up to 1,472 bytes.** BlueVM drops larger ones.
 - **With UDP, the Windows program has to send first.** The guest can then answer it until five minutes after its last packet.
 
+### Networks between VMs
+
+VMs that are in the same network reach each other. Enter a name under **VM network** in **New VM** or **Settings**, or use `--join`. There is nothing to create first: all VMs with the same name are together, and upper and lower case do not matter.
+
+```powershell
+.\bluevm.exe network Web nat --join lab
+.\bluevm.exe network Db private --join lab
+.\bluevm.exe info Web
+.\bluevm.exe network Web nat --leave
+```
+
+In this example, *Web* has internet access and *Db* does not. They reach each other on all ports, with TCP, UDP and ping. `create` and `clone` accept `--join` too.
+
+- **Names:** the guests find each other by the name of the VM and `.internal`, here `web.internal` and `db.internal`. In our tests, plain `web` also worked in Debian, Ubuntu, Fedora and Windows 11. Special characters become dashes, so *Web Server 2* is `web-server-2.internal`. If this name is taken or nothing remains of it, the VM is called `vm-` and the last number of its address. Renaming a VM changes its name for the others at once.
+- **Addresses:** each VM has a fixed address between `10.0.2.10` and `10.0.2.99` while it is in the network. **Settings** and `bluevm info` show the name and address of the VM and of all others that it reaches.
+- **Windows guests block ping and file sharing at first**, because Windows treats a new network as public. To allow both, open PowerShell as administrator in the guest and run `Enable-NetFirewallRule -Group "@FirewallAPI.dll,-28502"`. Changing the network to **Private network** in the guest's settings works too, but in the mode **Private**, Windows forgets that with each restart.
+- **Private keeps the guest away from everything else.** It reaches neither the internet nor your LAN nor Windows. Names other than `.internal` fail at once, without a question to a DNS server. Programs on Windows still reach the guest through [port forwards](#port-forwards). Another VM of the network that has NAT can pass on data if you set up a program for it there, such as a proxy. [Shared folders](#shared-folders) and the clipboard are separate settings, so turn them off too if the guest should be isolated.
+- **Snapshots:** a snapshot with memory brings back the network and address from its time. No other VM gets this address while the snapshot exists.
+- **Clones have the same host name in the guest**, and the same keys and accounts. `.internal` names stay different, but some services, such as file sharing between Windows guests, need different host names too.
+- **A VM cannot act for another address.** BlueVM drops packets with a foreign MAC or IP address, so a VM cannot be the router or firewall of others, or run containers with addresses of their own in the network.
+- A VM can be in one network, and a network holds up to 90 VMs. It carries IPv4 only, and does not go beyond this PC, your Windows account and your library.
+- **Speed:** in our test, two Debian guests exchanged 2.6 Gbit/s over one connection.
+- **v0.24 shows a note instead of a VM that is or was in a network**, if a snapshot still remembers it. It works with all others.
+
 ## Limits and troubleshooting
 
 - BlueVM boots Linux, directly or with [UEFI firmware](#uefi-firmware), and [Windows 11](#windows-11-guests), with a `virtio-gpu` 2D display (or optional fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices.
-- Guests other than Linux and Windows, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), microphone/audio capture, per-endpoint host audio selection, rich-text/HTML or file drag-and-drop clipboard transfers and USB are outside v0.24.
+- Guests other than Linux and Windows, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), microphone/audio capture, per-endpoint host audio selection, rich-text/HTML or file drag-and-drop clipboard transfers and USB are outside v0.25.
 - All 1–8 vCPU guests require WHP Local APIC (`xAPIC`) emulation. BlueVM provides a 24-pin Intel `82093AA` I/O APIC (`0xfec0_0000`), ACPI `DSDT` `_PRT` INTx routing (GSIs 16–23), and per-device MSI-X vectors across all vCPUs. All Virtio devices use the modern Virtio 1.0 PCI transport, including multi-queue `virtio-blk` (`1af4:1042`, one queue and vector per vCPU on `/dev/vda`), `virtio-net` (`1af4:1041`, split RX/TX vectors), and `virtio-rng` (`1af4:1044`, host entropy via Windows `BCryptGenRandom`). CPU hotplug and affinity controls are unavailable.
-- Networking supports IPv4 NAT and local TCP and UDP forwards. IPv6 forwarding, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
+- Networking supports IPv4 NAT, local TCP and UDP forwards, and [networks between the VMs](#networks-between-vms) of one PC. IPv6 and bridging to the LAN are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. [Export](#back-up-and-move-a-vm) important VMs regularly.
 - A first boot can take several minutes on slower hosts. If the display stays blank, check `serial.log` and `last-error.txt` in the directory reported by `info`. Set `RUST_LOG=info` before starting for more detail in `runner.log`.
-- The default library is `%LOCALAPPDATA%\BlueVM\VMs\<uuid>`. Set `BLUEVM_HOME` in both clients to use a different parent of `VMs`. Deletion and all settings except the name, port forwards, shared folders and the disc require a stopped VM. Windows releases the runner's file locks on process exit.
+- The default library is `%LOCALAPPDATA%\BlueVM\VMs\<uuid>`. Set `BLUEVM_HOME` in both clients to use a different parent of `VMs`. Deletion and all settings except the name, port forwards, shared folders, the disc and **Resume after sign-in** require a stopped VM. Windows releases the runner's file locks on process exit.
 - If verification fails, check the exact ISO edition, version and checksum. Before installation you can replace a moved ISO through **Settings** with a copy of the same image. Older Debian media may move to the [Debian CD archive](https://cdimage.debian.org/mirror/cdimage/archive/). If an installed disk becomes unreadable, preserve the disk before trying to recover it.
 
 ## Code organization

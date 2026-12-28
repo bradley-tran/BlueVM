@@ -1,7 +1,7 @@
 //! A clone is a new VM without snapshots. Only the final directory rename makes it visible.
 use crate::{
-    AudioMode, ClipboardMode, DISK, Disk, DisplayMode, InventoryError, Lease, Library, Network,
-    NetworkMode, Resolution, Uuid, Vm, Windows, lock,
+    AudioMode, ClipboardMode, DISK, Disk, DisplayMode, InventoryError, Join, Lease, Library,
+    Network, NetworkMode, Resolution, Uuid, Vm, Windows, lock,
 };
 use anyhow::{Context, Result, ensure};
 use std::{fs, ops::ControlFlow, path::Path};
@@ -29,6 +29,7 @@ pub struct CloneOptions {
     pub audio: Option<AudioMode>,
     pub clipboard: Option<ClipboardMode>,
     pub network: Option<NetworkMode>,
+    pub join: Join,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -89,11 +90,13 @@ impl Library {
             network: Network {
                 mode: options.network.unwrap_or(original.network.mode),
                 forwards: Vec::new(),
+                joined: options.join.after(original.network.joined.clone()),
             },
             shares: Vec::new(),
             disc: None,
             suspended: None,
             expand,
+            resume_after_sign_in: false,
         };
         vm.version = vm.needed_version();
         vm.validate()?;
@@ -114,38 +117,38 @@ impl Library {
             Ok(())
         };
         report(0)?;
-        self.publish(&vm, "cloning", |stage| {
+        self.publish(vm, "cloning", |vm, stage| {
             let dest = Disk::create_sparse(stage, vm.disk_gib)?;
             disk.flatten(&dest, &mut report)?;
             dest.close().context("flush cloned disk")?;
             if let (Some(source), Some(copy)) = (uefi, &vm.uefi) {
                 source.copy(&lease.dir, copy, stage)?;
             }
-            Lease {
-                vm: vm.clone(),
-                dir: stage.to_owned(),
-                _guard: lock(&stage.join("run.lock"))?,
-            }
-            .save()?;
             report(disk.capacity())
-        })?;
-        Ok(vm)
+        })
     }
     /// Add a VM whose directory `fill` prepares. Nobody sees it before it is
     /// complete, and nothing stays behind after an error. `fill` may only create
-    /// files that belong to the VM.
+    /// files that belong to the VM. Returns the VM as it was saved.
     pub(crate) fn publish(
         &self,
-        vm: &Vm,
+        mut vm: Vm,
         job: &str,
-        fill: impl FnOnce(&Path) -> Result<()>,
-    ) -> Result<()> {
+        fill: impl FnOnce(&Vm, &Path) -> Result<()>,
+    ) -> Result<Vm> {
         let stage = self.0.join(format!(".{job}-{}", Uuid::new_v4()));
         fs::create_dir(&stage).context("create staging directory")?;
-        let result = fill(&stage).and_then(|()| {
+        let result = fill(&vm, &stage).and_then(|()| {
             // Do not hold the library lock across disk I/O or callbacks.
-            let _guard = lock(&self.0.join("inventory.lock"))?;
-            self.check_new_name(vm)?;
+            let _guard = self.lock()?;
+            self.check_new_name(&vm)?;
+            self.assign_address(&mut vm, None)?;
+            Lease {
+                vm: vm.clone(),
+                dir: stage.clone(),
+                _guard: lock(&stage.join("run.lock"))?,
+            }
+            .save()?;
             fs::rename(&stage, self.dir(vm.id)).context("add the VM to the library")
         });
         if let Err(e) = result {
@@ -161,6 +164,6 @@ impl Library {
                 .with_context(|| format!("{e:#}. Could not clean up {}", stage.display()))?;
             return Err(e);
         }
-        Ok(())
+        Ok(vm)
     }
 }
