@@ -1,0 +1,17 @@
+[package]
+name = "bluevm-vmm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bluevm-core.workspace = true
+ext4-view.workspace = true
+tracing.workspace = true
+whp.workspace = true
+windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,355 @@
+//! Shared, per-user BlueVM inventory. A file lock, never a saved PID, owns a VM.
+pub mod control;
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, Write},
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    path::{Path, PathBuf},
+};
+pub use uuid::Uuid;
+use windows_sys::Win32::System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_SPARSE};
+pub const ISO_NAME: &str = "debian-live-13.8.0-amd64-xfce.iso";
+const HASH: &str = "99e40aa5a1602454f28042a1199852e90c283182f29ba3736cb4f3f0fe174dae";
+pub const DISK: &str = "disk.raw";
+pub const LOG: &str = "serial.log";
+pub const ERROR: &str = "last-error.txt";
+
+#[derive(Debug, thiserror::Error)]
+pub enum InventoryError {
+    #[error("VM is busy or running")]
+    Busy,
+    #[error("no VM named {0}")]
+    Missing(String),
+    #[error("a VM named {0} already exists")]
+    Duplicate(String),
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Vm {
+    pub version: u32,
+    pub id: Uuid,
+    pub name: String,
+    pub memory_mib: u32,
+    pub disk_gib: u32,
+    pub iso: PathBuf,
+    pub installed: bool,
+}
+impl Vm {
+    fn validate(&self) -> Result<()> {
+        ensure!(self.version == 1, "unsupported VM configuration version");
+        ensure!(
+            !self.name.trim().is_empty()
+                && self.name.trim() == self.name
+                && self.name.len() <= 64
+                && !self.name.chars().any(char::is_control)
+                && !self.name.starts_with('-')
+                && self.name.parse::<Uuid>().is_err(),
+            "use a short name without leading dashes or surrounding whitespace"
+        );
+        ensure!(
+            (2048..=16384).contains(&self.memory_mib),
+            "memory must be 2048–16384 MiB"
+        );
+        ensure!(
+            (16..=1024).contains(&self.disk_gib),
+            "disk must be 16–1024 GiB"
+        );
+        Ok(())
+    }
+}
+
+pub fn verified_iso(path: &Path) -> Result<File> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(path)
+        .with_context(|| format!("open installer {}", path.display()))?;
+    ensure!(
+        file.metadata()?.len() == 3847454720,
+        "expected {ISO_NAME} (incorrect size)"
+    );
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0; 1024 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    ensure!(
+        format!("{:x}", hasher.finalize()) == HASH,
+        "installer SHA-256 mismatch. Use the official {ISO_NAME}"
+    );
+    file.rewind()?;
+    Ok(file)
+}
+
+#[derive(Clone, Debug)]
+pub struct Library(PathBuf);
+
+fn lock(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    file.try_lock().map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => anyhow::Error::from(InventoryError::Busy),
+        std::fs::TryLockError::Error(e) => e.into(),
+    })?;
+    Ok(file)
+}
+pub struct Lease {
+    pub vm: Vm,
+    pub dir: PathBuf,
+    _guard: File,
+}
+impl Lease {
+    pub fn disk(&self) -> Result<File> {
+        let path = self.dir.join(DISK);
+        ensure!(
+            fs::symlink_metadata(&path)?.is_file(),
+            "disk must be a regular file"
+        );
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(path)
+            .context("open exclusive virtual disk")?;
+        ensure!(
+            file.metadata()?.len() == u64::from(self.vm.disk_gib) << 30,
+            "disk size mismatch"
+        );
+        Ok(file)
+    }
+    pub fn save(&self) -> Result<()> {
+        self.vm.validate()?;
+        let temp = self.dir.join("vm.tmp");
+        let mut f = File::create(&temp)?;
+        serde_json::to_writer_pretty(&mut f, &self.vm)?;
+        f.flush()?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(temp, self.dir.join("vm.json"))?;
+        Ok(())
+    }
+}
+impl Library {
+    pub fn open() -> Result<Self> {
+        let root = match std::env::var_os("BLUEVM_HOME") {
+            Some(path) => PathBuf::from(path),
+            None => {
+                PathBuf::from(std::env::var_os("LOCALAPPDATA").context("missing LOCALAPPDATA")?)
+                    .join("BlueVM")
+            }
+        };
+        Self::at(root.join("VMs"))
+    }
+    pub fn at(root: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&root)?;
+        Ok(Self(root))
+    }
+    pub fn dir(&self, id: Uuid) -> PathBuf {
+        self.0.join(id.to_string())
+    }
+    pub fn get(&self, id: Uuid) -> Result<Vm> {
+        let dir = self.dir(id);
+        ensure!(fs::symlink_metadata(&dir)?.is_dir(), "invalid VM directory");
+        let vm: Vm =
+            serde_json::from_reader(File::open(dir.join("vm.json"))?).context("invalid vm.json")?;
+        ensure!(id == vm.id, "mismatched VM identity");
+        vm.validate()?;
+        Ok(vm)
+    }
+    pub fn list(&self) -> Result<Vec<Vm>> {
+        let mut v = vec![];
+        for e in fs::read_dir(&self.0)? {
+            let e = e?;
+            if e.file_type()?.is_dir()
+                && let Ok(id) = e.file_name().to_string_lossy().parse()
+                && e.path().join("vm.json").exists()
+            {
+                v.push(self.get(id).with_context(|| format!("read VM {id}"))?);
+            }
+        }
+        v.sort_by_key(|x| x.name.to_lowercase());
+        Ok(v)
+    }
+    pub fn find(&self, name: &str) -> Result<Vm> {
+        if let Ok(id) = name.parse() {
+            return self.get(id);
+        }
+        self.list()?
+            .into_iter()
+            .find(|v| v.name.to_lowercase() == name.to_lowercase())
+            .ok_or_else(|| InventoryError::Missing(name.to_owned()).into())
+    }
+    pub fn acquire(&self, id: Uuid) -> Result<Lease> {
+        let dir = self.dir(id);
+        let guard = lock(&dir.join("run.lock"))?;
+        Ok(Lease {
+            vm: self.get(id)?,
+            dir,
+            _guard: guard,
+        })
+    }
+    pub fn busy(&self, id: Uuid) -> bool {
+        lock(&self.dir(id).join("run.lock")).is_err()
+    }
+    pub fn create(&self, name: String, iso: PathBuf, memory_mib: u32, disk_gib: u32) -> Result<Vm> {
+        let vm = Vm {
+            version: 1,
+            id: Uuid::new_v4(),
+            name,
+            memory_mib,
+            disk_gib,
+            iso: iso.canonicalize().context("locate Debian ISO")?,
+            installed: false,
+        };
+        vm.validate()?;
+        verified_iso(&vm.iso)?;
+        self.insert(vm)
+    }
+    fn insert(&self, vm: Vm) -> Result<Vm> {
+        let _guard = lock(&self.0.join("inventory.lock"))?;
+        if self
+            .list()?
+            .iter()
+            .any(|v| v.name.to_lowercase() == vm.name.to_lowercase())
+        {
+            return Err(InventoryError::Duplicate(vm.name).into());
+        }
+        let dir = self.dir(vm.id);
+        fs::create_dir(&dir)?;
+        let result = (|| -> Result<()> {
+            let disk = File::create_new(dir.join(DISK))?;
+            let mut bytes = 0;
+            // SAFETY: synchronous control on the newly-created file with no input/output buffers.
+            let ok = unsafe {
+                DeviceIoControl(
+                    disk.as_raw_handle(),
+                    FSCTL_SET_SPARSE,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut bytes,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("sparse disk creation failed, use NTFS");
+            }
+            disk.set_len(u64::from(vm.disk_gib) << 30)?;
+            drop(disk);
+            Lease {
+                vm: vm.clone(),
+                dir: dir.clone(),
+                _guard: lock(&dir.join("run.lock"))?,
+            }
+            .save()
+        })();
+        if let Err(e) = result {
+            let _ = fs::remove_dir_all(dir);
+            return Err(e);
+        }
+        Ok(vm)
+    }
+    pub fn settings(&self, id: Uuid, memory: u32, iso: Option<PathBuf>) -> Result<()> {
+        let mut lease = self.acquire(id)?;
+        lease.vm.memory_mib = memory;
+        if let Some(path) = iso {
+            let path = path.canonicalize()?;
+            verified_iso(&path)?;
+            lease.vm.iso = path;
+        }
+        lease.save()
+    }
+    pub fn delete(&self, id: Uuid) -> Result<()> {
+        let _guard = lock(&self.0.join("inventory.lock"))?;
+        let lease = self.acquire(id)?;
+        let dir = &lease.dir;
+        const OWNED: &[&str] = &[
+            DISK,
+            LOG,
+            ERROR,
+            "vm.json",
+            "vm.tmp",
+            "run.lock",
+            "runner.log",
+        ];
+        for entry in fs::read_dir(dir)? {
+            let e = entry?;
+            if !e.file_type()?.is_file()
+                || !OWNED.contains(&e.file_name().to_string_lossy().as_ref())
+            {
+                bail!("unexpected file in VM folder, keeping all data")
+            }
+        }
+        let dest = self.0.join(format!(".deleting-{id}"));
+        // Hide the definition before releasing the handle. Windows cannot
+        // rename a directory while its lock file is still open.
+        let dir = dir.clone();
+        fs::rename(dir.join("vm.json"), dir.join("vm.tmp"))?;
+        drop(lease);
+        if let Err(e) = fs::rename(&dir, &dest) {
+            fs::rename(dir.join("vm.tmp"), dir.join("vm.json"))?;
+            return Err(e.into());
+        }
+        fs::remove_dir_all(dest)?;
+        Ok(())
+    }
+}
+pub fn log_to(
+    writer: impl for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+) {
+    let _ = tracing_subscriber::fmt()
+        .with_writer(writer)
+        .with_ansi(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "bluevm=info".into()),
+        )
+        .try_init();
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn inventory_round_trip() -> Result<()> {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let lib = Library::at(root.clone())?;
+        let vm = Vm {
+            version: 1,
+            id: Uuid::new_v4(),
+            name: "Test".into(),
+            memory_mib: 4096,
+            disk_gib: 32,
+            iso: "missing.iso".into(),
+            installed: false,
+        };
+        let id = vm.id;
+        vm.validate()?;
+        lib.insert(vm.clone())?;
+        assert!(lib.insert(vm).is_err());
+        let lease = lib.acquire(id)?;
+        assert!(lib.delete(id).is_err());
+        assert!(lib.acquire(id).is_err());
+        let disk = lease.disk()?;
+        assert!(lease.disk().is_err());
+        drop(disk);
+        drop(lease);
+        lib.settings(id, 3072, None)?;
+        assert_eq!(lib.find("test")?.memory_mib, 3072);
+        lib.delete(id)?;
+        assert!(lib.list()?.is_empty());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+}
