@@ -1,6 +1,6 @@
 //! An installed VM whose disk grows, with and without snapshots.
 use super::{
-    suspend::{drive_vm, wait},
+    suspend::{drive_vm, unseen, wait},
     *,
 };
 use bluevm_core::{CloneOptions, Library, SharedFolder, Uuid};
@@ -84,25 +84,30 @@ fn check(lib: &Library, id: Uuid, dir: &Path, args: &str, reclaim: bool) -> Resu
         },
     )?;
     ARGS.set(format!("{} {args}", unit_args()));
-    let result = drive_vm(lib, id, |tx, display, _| {
-        if reclaim {
-            wait("the deleted file", 180, || {
-                file("deleted").exists() || file("finished").exists()
-            })?;
-            let before = lib.disk_usage(id)?;
-            *display.reclaim.lock().unwrap() = Reclaim::Running;
-            tx.send(Input::Reclaim)?;
-            let state = || display.reclaim.lock().unwrap().clone();
-            wait("the guest agent", 60, || state() != Reclaim::Running)?;
-            std::fs::write(file("reclaimed"), [])?;
-            let after = lib.disk_usage(id)?;
-            eprintln!("Host size {} MiB, then {} MiB", before >> 20, after >> 20);
-            ensure!(state() == Reclaim::Done, "{:?}", state());
-            ensure!(after + (900 << 20) < before, "the host got no space back");
-        }
-        wait("the checks", 180, || file("finished").exists())?;
-        wait("the guest's power-off", 60, || !lib.busy(id))
-    });
+    let result = drive_vm(
+        lib,
+        id,
+        |tx, display, _| {
+            if reclaim {
+                wait("the deleted file", 180, || {
+                    file("deleted").exists() || file("finished").exists()
+                })?;
+                let before = lib.disk_usage(id)?;
+                *display.reclaim.lock().unwrap() = Reclaim::Running;
+                tx.send(Input::Reclaim)?;
+                let state = || display.reclaim.lock().unwrap().clone();
+                wait("the guest agent", 60, || state() != Reclaim::Running)?;
+                std::fs::write(file("reclaimed"), [])?;
+                let after = lib.disk_usage(id)?;
+                eprintln!("Host size {} MiB, then {} MiB", before >> 20, after >> 20);
+                ensure!(state() == Reclaim::Done, "{:?}", state());
+                ensure!(after + (900 << 20) < before, "the host got no space back");
+            }
+            wait("the checks", 180, || file("finished").exists())?;
+            wait("the guest's power-off", 60, || !lib.busy(id))
+        },
+        unseen,
+    );
     let read = |path| std::fs::read_to_string(path).unwrap_or_default();
     let output = read(file("output"));
     let context = || {

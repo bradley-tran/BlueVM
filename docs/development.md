@@ -15,7 +15,7 @@ cargo test --workspace --locked
 
 The GUI and CLI start the `bluevm-runner.exe` beside them. After changing VM code, run `cargo build --workspace --locked` and start the VM again. Running `cargo run -p bluevm-gui` alone can leave an older runner in place. The debug profile optimizes the virtual machine monitor while keeping debug assertions enabled.
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.16.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.17.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
 ## Measuring RAW write performance
 
@@ -68,6 +68,41 @@ Kernel and boot configuration did not get faster. Its time follows the download 
 
 With the default 2 vCPUs and 6 GiB of RAM, only the file copy was measured, outside the installer. It took 199 seconds on v0.13.0 and 132 seconds on the current build. Each run included one stall of about 30 seconds on the drive.
 
+## Measuring frame delivery
+
+Set `RUST_LOG=bluevm=info,bluevm_runner=debug` before starting the VM and keep the console open. While the console draws, `runner.log` gets a line `console frames` about every five seconds:
+
+| Field | Meaning |
+| --- | --- |
+| `guest_frames` | Frames that the VM passed on, at most 60 per second |
+| `shown` | Frames that the console drew |
+| `unseen` | Frames that a newer one replaced before the console drew them |
+| `repeated` | Draws without a new frame, for example for the pointer |
+| `median`, `p99`, `longest` | Time between two frames shown |
+
+For a steady source, put [frames.py](../crates/vmm/src/tests/frames.py) into a shared folder. It needs the display for itself, so switch to an unused text console for its duration. In a terminal on the Debian or Ubuntu desktop, this shows numbered frames at 60 Hz for 20 seconds and then returns to the desktop:
+
+```bash
+cd /mnt/shared/<folder>
+sudo sh -c 'was=$(fgconsole); chvt 5; sleep 1; python3 frames.py 20 60; chvt $was'
+```
+
+The table compares release builds on one Windows host with an integrated AMD Ryzen 7 4800H GPU and a 144 Hz monitor. The guests had **Virtio GPU** at 1280×720 unless noted. A separate program captured the console window through Windows Graphics Capture and read the frame numbers. **Black** is the share of the time without a guest picture, and **lost** counts frames that never appeared on the window. Each capture took 7 to 12 seconds.
+
+| Guest and content | Black, v0.16 | Black, v0.17 | Frames per second | Lost | p99 interval |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Debian, `frames.py` | 35.6% | 0 | 51.3 → 60.1 | 105 → 0 | 34.7 → 20.8 ms |
+| Debian, `frames.py` at 1920×998 | 44.4% | 0 | 44.3 → 60.2 | 186 → 0 | 41.7 → 20.8 ms |
+| Ubuntu, `frames.py` | 34.5% | 0 | 49.1 → 60.2 | 88 → 0 | 41.7 → 20.8 ms |
+| Ubuntu, scrolling page in Firefox | 28.9% | 0 | | | |
+| Fedora KDE, scrolling page in Firefox | 31.3% | 0 | | | |
+| Debian, scrolling terminal | 3.5% | 0 | | | |
+| Debian with **Software framebuffer**, numbered frames | 24.4% | 0 | 29.4 → 30.1 | | 48.6 → 34.7 ms |
+
+BlueVM samples the **Software framebuffer** 30 times per second, so half of a 60 Hz animation is missing there by design. At 144 Hz, a 60 Hz picture alternates between two and three refreshes, or 13.9 and 20.8 ms. With a still picture, the window was updated about 62 times per second on v0.16 and once in six seconds on v0.17.
+
+Copying the pixels of a full HD frame takes about 6 ms on the vCPU that handles the display. Frames do not get lost because of it, but the time is missing in a guest that renders in software. The Linux kernels of all three verified guests report every update as a change of the whole screen, so passing on only the changed area does not reduce this yet.
+
 ## Hardware checks
 
 On a WHP host with enough free RAM for a 6 GiB guest, run the hardware tests separately. The live tests boot all three installers and one unverified ISO at all eight CPU counts with **Virtio GPU** + NAT + audio On + bidirectional clipboard + a temporary shared folder and **Software framebuffer** + Off + audio Off + clipboard Off + no shares (verified installers only), rotating through all three resolutions. Each boot runs in a child process with a timeout of five minutes for Ubuntu and three for the others. Tests check Linux CPU discovery, I/O APIC discovery (`IOAPIC[0]`), modern `virtio-blk` (`1af4:1042`), `virtio-net` (`1af4:1041`), `virtio-rng` (`1af4:1044`), display PCI ID (`1af4:1050` when using Virtio GPU), audio PCI ID, virtio-fs PCI ID, virtio-console PCI ID (`1af4:1043`), both block devices, the tablet PCI ID, the expected display driver, framebuffer dimensions, visible output, systemd startup from the root file system and that systemd detects a virtual machine (`vm-other`). Fedora also runs systemd in its initramfs, before the drivers load.
@@ -80,11 +115,13 @@ $env:BLUEVM_TEST_CUSTOM_ISO = (Resolve-Path .\linuxmint-27-cinnamon-64bit.iso).P
 cargo test --locked -p bluevm-vmm --lib -- --include-ignored --test-threads=1
 ```
 
-`BLUEVM_TEST_CUSTOM_ISO` can be any Linux ISO that is not in the catalog. On a host with enough free RAM for two guests, build once with `--no-run` and run the test binary twice at the same time with different test names. A complete Fedora or Debian matrix takes about two minutes per display mode.
+`BLUEVM_TEST_CUSTOM_ISO` can be any Linux ISO that is not in the catalog. On a host with enough free RAM for two guests, build once with `--no-run` and run the test binary twice at the same time with different test names. A complete Fedora or Debian matrix takes about two minutes per display mode. Do not compile or run other heavy work at the same time. If every CPU of the host is busy, a guest can stop early in its boot with `IO-APIC + timer doesn't work!`. With v0.16 and v0.17, this happened in three of five starts of Linux Mint each.
 
 The tests that end in `_suspend` cover suspend and resume. The boot tests suspend each guest as the kernel starts, in the initramfs and after systemd starts, at 1, 2, 4 and 8 vCPUs, and resume it with new host sessions. Their first attempt cannot write its file, so they also check that the guest continues after a failed save. `live_workload_suspend` suspends a Debian live guest 20 times while it writes checksummed files to its disk and to a shared folder, then verifies every file and runs `e2fsck`. It takes about four minutes.
 
 `live_discard` writes, deletes and trims files in a Debian live guest and checks that the disk file shrinks. It takes about a minute.
+
+`live_frames` shows numbered frames at 60 Hz in a Debian live guest and checks that they arrive complete, in order and evenly spaced, with at most 12 of 1,200 missing. It takes about a minute.
 
 `live_scaling` checks that Xfce in a Debian live guest takes over a host DPI of 144 and that the user's own choice comes first. It takes about a minute.
 
@@ -95,7 +132,7 @@ $env:BLUEVM_TEST_VM = 'E:\BlueVM-test\VMs\<uuid>'
 cargo test --locked -p bluevm-vmm --lib -- --ignored --exact tests::growth::installed_growth --nocapture
 ```
 
-The boot checks stop at systemd. For release validation, complete each graphical installation and log into the installed desktop. Verify Xfce on Debian and GNOME Wayland on Ubuntu and Fedora at all three resolutions. Check that the tablet appears in `/proc/bus/input/devices` and verify edge alignment, scrolling, dragging, and clicks near the letterbox bars. Switch between seamless and captured input. Test keyboard focus, Right Ctrl, fullscreen, and moving the console between monitors with different scaling. Close and reopen it from the other client and check the manager preview. Measure frame delivery during continuous movement at 1080p, then check the reduced sampling rate with the console closed.
+The boot checks stop at systemd. For release validation, complete each graphical installation and log into the installed desktop. Verify Xfce on Debian and GNOME Wayland on Ubuntu and Fedora at all three resolutions. Check that the tablet appears in `/proc/bus/input/devices` and verify edge alignment, scrolling, dragging, and clicks near the letterbox bars. Switch between seamless and captured input. Test keyboard focus, Right Ctrl, fullscreen, and moving the console between monitors with different scaling. Close and reopen it from the other client and check the manager preview. [Measure frame delivery](#measuring-frame-delivery) during continuous movement at 1080p, then check the reduced sampling rate with the console closed.
 
 Install Fedora with its default layout and confirm that BlueVM boots it from the separate ext4 `/boot`. Update the kernel, reboot and check `uname -r`. Then choose the older kernel with `sudo grubby --set-default` and confirm that BlueVM follows it. Install Linux Mint and Fedora KDE with `--allow-unverified`. Leave a disk with only a Btrfs partition and confirm that the installer starts again and that `last-error.txt` and the manager explain why. On an installed Fedora and Ubuntu desktop, choose **Shut down** in the manager and confirm that GNOME powers off instead of suspending.
 

@@ -2,7 +2,8 @@
 //! secondary processors handle PIO, MMIO, virtqueue kicks, and APIC EOIs
 //! without interrupting CPU 0.
 use crate::{
-    CursorUpdate, DisplayState, Exit, Input, devices::Board, machine::Machine, mmio, topology,
+    CursorUpdate, DisplayState, Exit, Input, devices::Board, gpu::Rect, machine::Machine, mmio,
+    topology,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -18,6 +19,24 @@ use whp::{
     ExitReason, Processor, Register64 as R, Register128, RegisterName, RegisterValue, get_registers,
 };
 
+/// When the next frame may be shown. Deadlines follow each other at a fixed
+/// distance, so frames that arrive slightly unevenly do not add up to a delay
+/// that would lose one of them.
+struct Pace(Instant);
+impl Pace {
+    const EARLY: Duration = Duration::from_millis(2);
+
+    fn due(&self, now: Instant) -> bool {
+        now + Self::EARLY >= self.0
+    }
+
+    fn shown(&mut self, now: Instant, interval: Duration) {
+        // Start again after a pause, or after a frame that could not wait.
+        let on_time = self.due(now) && now < self.0 + interval;
+        self.0 = if on_time { self.0 } else { now } + interval;
+    }
+}
+
 // Wake the other threads even on early return or unwind.
 struct Signal<'a>(&'a AtomicBool);
 impl Drop for Signal<'_> {
@@ -32,7 +51,7 @@ pub fn run(
     board: Board,
     input: &Receiver<Input>,
     display: &DisplayState,
-    present: &mut impl FnMut(u32, u32, &mut Vec<u8>),
+    present: &mut impl FnMut(u32, u32, Option<Rect>, &mut Vec<u8>),
     present_cursor: &mut impl FnMut(CursorUpdate),
     ready: &mut impl FnMut(),
 ) -> Result<(Exit, Board)> {
@@ -118,13 +137,13 @@ fn primary(
     board: &Mutex<Board>,
     rx: &Receiver<Input>,
     display: &DisplayState,
-    present: &mut impl FnMut(u32, u32, &mut Vec<u8>),
+    present: &mut impl FnMut(u32, u32, Option<Rect>, &mut Vec<u8>),
     present_cursor: &mut impl FnMut(CursorUpdate),
     stop: &AtomicBool,
 ) -> Result<Exit> {
     let vp = m.partition.vp(0);
     let mut runner = vp.runner();
-    let mut last = Instant::now();
+    let mut pace = Pace(Instant::now());
     let mut frame = Vec::new();
     let mut visible = false;
     let mut requested = false;
@@ -132,7 +151,8 @@ fn primary(
     vp.set_register(R::DeliverabilityNotifications, 0)?;
     while !stop.load(Ordering::Acquire) {
         let active = display.visible.load(Ordering::Relaxed);
-        let mut pending_frame: Option<(u32, u32)> = None;
+        let now = Instant::now();
+        let mut pending_frame: Option<(u32, u32, Option<Rect>)> = None;
         let mut pending_cursor: Option<CursorUpdate> = None;
         let pending_pic_irq: Option<u8>;
         {
@@ -172,12 +192,11 @@ fn primary(
                     Duration::from_secs(1)
                 };
                 if gpu.is_dirty()
-                    && (gpu.size_changed() || (active && !visible) || last.elapsed() >= interval)
+                    && (gpu.size_changed() || (active && !visible) || pace.due(now))
+                    && let Some((w, h, changed)) = gpu.take_frame(&mut frame)
                 {
-                    pending_frame = gpu.take_frame(&mut frame);
-                    if pending_frame.is_some() {
-                        last = Instant::now();
-                    }
+                    pace.shown(now, interval);
+                    pending_frame = Some((w, h, Some(changed)));
                 }
                 pending_cursor = gpu.take_cursor();
             } else {
@@ -186,20 +205,21 @@ fn primary(
                 } else {
                     Duration::from_secs(1)
                 };
-                if (active && !visible) || last.elapsed() >= interval {
-                    last = Instant::now();
-                    pending_frame = Some((m.ram.display.width as u32, m.ram.display.height as u32));
+                if (active && !visible) || pace.due(now) {
+                    pace.shown(now, interval);
+                    let mode = m.ram.display;
+                    pending_frame = Some((mode.width as u32, mode.height as u32, None));
                 }
             }
         }
         visible = active;
 
-        if let Some((w, h)) = pending_frame {
+        if let Some((w, h, changed)) = pending_frame {
             if !display.gpu_ready.load(Ordering::Relaxed) {
                 m.ram.frame(&mut frame);
             }
             tracing::trace!(visible = active, width = w, height = h, "presenting frame");
-            present(w, h, &mut frame);
+            present(w, h, changed, &mut frame);
         }
         if let Some(cursor) = pending_cursor {
             present_cursor(cursor);
@@ -306,4 +326,77 @@ fn emulate(
         other => bail!("guest stopped at {:#x}: {other:?}", context.Rip),
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// When each drawn frame reaches the console, in milliseconds. The vCPU
+    /// looks once per millisecond, and a newer frame replaces an older one.
+    fn show(drawn: &[f64]) -> Vec<(usize, f64)> {
+        let start = Instant::now() + Duration::from_secs(1);
+        let at = |ms: f64| start + Duration::from_secs_f64(ms / 1000.);
+        let interval = Duration::from_nanos(1_000_000_000 / 60);
+        let mut pace = Pace(start);
+        let mut shown = Vec::new();
+        let mut last = None;
+        for ms in 0..drawn.last().unwrap().ceil() as u32 + 40 {
+            let ms = f64::from(ms);
+            let newest = drawn.iter().rposition(|&t| t <= ms);
+            if newest != last && pace.due(at(ms)) {
+                pace.shown(at(ms), interval);
+                shown.push((newest.unwrap(), ms));
+                last = newest;
+            }
+        }
+        shown
+    }
+
+    #[test]
+    fn frames_at_60_hz_are_neither_lost_nor_bunched() {
+        const PERIOD: f64 = 1000. / 60.;
+        // Up to 1.5 ms early or late, in no particular order.
+        let jitter = |i: usize| ((i * 7919) % 31) as f64 / 10. - 1.5;
+        for phase in [2., 5.3, 9.9, 16.] {
+            let drawn: Vec<f64> = (0..600)
+                .map(|i| i as f64 * PERIOD + phase + jitter(i))
+                .collect();
+            let shown = show(&drawn);
+            assert!(shown.iter().map(|s| s.0).eq(0..600), "phase {phase}");
+            for (i, pair) in shown.windows(2).enumerate() {
+                let gap = pair[1].1 - pair[0].1;
+                assert!((12. ..=21.).contains(&gap), "frame {i}: {gap} ms");
+            }
+        }
+    }
+
+    #[test]
+    fn faster_guests_are_limited_and_a_pause_causes_no_burst() {
+        let fast: Vec<f64> = (0..1440).map(|i| f64::from(i) * 1000. / 144.).collect();
+        let shown = show(&fast);
+        assert!((598..=602).contains(&shown.len()), "{}", shown.len());
+        assert!(shown.windows(2).all(|w| w[1].1 - w[0].1 >= 15.));
+
+        // One frame, a second of nothing, then as fast as the guest can.
+        let burst: Vec<f64> = std::iter::once(0.)
+            .chain((0..100).map(|i| 1000. + f64::from(i)))
+            .collect();
+        let shown = show(&burst);
+        assert_eq!(shown[1].1, 1000.);
+        assert!(shown[1..].windows(2).all(|w| w[1].1 - w[0].1 >= 14.));
+        assert!(shown.len() <= 9, "{shown:?}");
+    }
+
+    #[test]
+    fn a_frame_that_cannot_wait_starts_a_new_interval() {
+        let second = Duration::from_secs(1);
+        let now = Instant::now() + second;
+        // The console was closed, and its next frame was a second away.
+        let mut pace = Pace(now + second);
+        assert!(!pace.due(now));
+        pace.shown(now, second / 60);
+        assert!(!pace.due(now + second / 100));
+        assert!(pace.due(now + second / 60));
+    }
 }

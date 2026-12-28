@@ -32,6 +32,7 @@ pub use audio::AudioSession;
 use bluevm_core::{Desktop, Disk, DisplayMode, ERROR, LOG, Lease, Vm};
 pub use clipboard::ClipboardSession;
 use devices::Board;
+pub use gpu::Rect;
 use ioapic::WhpInterruptSink;
 use machine::Machine;
 pub use machine::{doctor, smoke_test};
@@ -318,7 +319,7 @@ pub fn run(
     clipboard: &ClipboardSession,
     rx: &Receiver<Input>,
     display: &DisplayState,
-    mut present: impl FnMut(u32, u32, &mut Vec<u8>),
+    mut present: impl FnMut(u32, u32, Option<Rect>, &mut Vec<u8>),
     mut present_cursor: impl FnMut(CursorUpdate),
     mut ready: impl FnMut(),
 ) -> Result<Exit> {
@@ -340,9 +341,9 @@ pub fn run(
     // Let the console open with the picture and size that the guest left.
     if resumed && let Some(gpu) = board.pci.gpu.as_mut().filter(|g| g.activated()) {
         let mut frame = Vec::new();
-        if let Some((w, h)) = gpu.take_frame(&mut frame) {
+        if let Some((w, h, changed)) = gpu.take_frame(&mut frame) {
             display.gpu_ready.store(true, Ordering::Release);
-            present(w, h, &mut frame);
+            present(w, h, Some(changed), &mut frame);
         }
     }
     let result = loop {

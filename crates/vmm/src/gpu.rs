@@ -143,15 +143,50 @@ impl PixelFormat {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-struct Rect {
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
+/// A part of a picture, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
 impl Rect {
+    /// A whole picture of this size.
+    pub fn full(width: u32, height: u32) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    /// The smallest part that covers both.
+    pub fn union(self, other: Self) -> Self {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        Self {
+            x,
+            y,
+            width: (self.x + self.width).max(other.x + other.width) - x,
+            height: (self.y + self.height).max(other.y + other.height) - y,
+        }
+    }
+
+    /// The part of `self` inside `window`, as seen from the corner of `window`.
+    fn seen_through(self, window: Self) -> Option<Self> {
+        let (x, y) = (self.x.max(window.x), self.y.max(window.y));
+        let width = (self.x + self.width).min(window.x + window.width);
+        let height = (self.y + self.height).min(window.y + window.height);
+        (width > x && height > y).then(|| Self {
+            x: x - window.x,
+            y: y - window.y,
+            width: width - x,
+            height: height - y,
+        })
+    }
+
     fn read(bytes: &[u8]) -> Self {
         Self {
             x: u32_at(bytes, 0),
@@ -607,7 +642,8 @@ struct Transport {
     total_bytes: usize,
     scanout: Option<Scanout>,
     activated: bool,
-    dirty: bool,
+    /// The part of the picture that has changed since the last frame.
+    changed: Option<Rect>,
     size_changed: bool,
     last_frame_size: (u32, u32),
     cursor: CursorState,
@@ -677,7 +713,7 @@ impl Transport {
             total_bytes: 0,
             scanout: None,
             activated: false,
-            dirty: false,
+            changed: None,
             size_changed: false,
             last_frame_size: (0, 0),
             cursor: CursorState::default(),
@@ -701,7 +737,7 @@ impl Transport {
         self.blank = None;
         self.scanout = None;
         self.activated = false;
-        self.dirty = false;
+        self.changed = None;
         self.size_changed = false;
         self.last_frame_size = (0, 0);
         if self.cursor.visible {
@@ -925,7 +961,7 @@ impl Transport {
                 self.scanout = Some(Scanout { resource_id, rect });
                 self.blank = None;
                 self.activated = true;
-                self.dirty = true;
+                self.changed = Some(Rect::full(rect.width, rect.height));
                 ok()
             }
             CMD_TRANSFER_TO_HOST_2D => {
@@ -983,8 +1019,11 @@ impl Transport {
                 if !rect.fits_in(res.width, res.height) {
                     return err(RESP_ERR_INVALID_PARAMETER);
                 }
-                if self.scanout.is_some_and(|s| s.resource_id == resource_id) {
-                    self.dirty = true;
+                if let Some(scanout) = self.scanout
+                    && scanout.resource_id == resource_id
+                    && let Some(part) = rect.seen_through(scanout.rect)
+                {
+                    self.changed = Some(self.changed.map_or(part, |c| c.union(part)));
                 }
                 ok()
             }
@@ -1332,7 +1371,9 @@ impl Gpu {
         state.cursor.rgba = blobs.next().unwrap_or_default();
         state.cursor.dirty = true;
         state.cursor.shape_dirty = state.cursor.visible;
-        state.dirty = true;
+        state.changed = state
+            .scanout
+            .map(|s| Rect::full(s.rect.width, s.rect.height));
         state.size_changed = true;
         // The guest may be on another monitor now, or miss the one that was
         // disconnected when it was suspended. Make it look again at once.
@@ -1345,7 +1386,7 @@ impl Gpu {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.state.dirty
+        self.state.changed.is_some()
     }
 
     pub fn size_changed(&self) -> bool {
@@ -1388,7 +1429,9 @@ impl Gpu {
         }
     }
 
-    pub fn take_frame(&mut self, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+    /// Copy the picture. Returns its size and the part that has changed since
+    /// the last call.
+    pub fn take_frame(&mut self, out: &mut Vec<u8>) -> Option<(u32, u32, Rect)> {
         let scanout = self.state.scanout?;
         let res = self.state.resources.get(&scanout.resource_id)?;
         let rect = scanout.rect;
@@ -1406,10 +1449,11 @@ impl Gpu {
                 px[3] = 255;
             }
         }
-        self.state.dirty = false;
+        let full = Rect::full(rect.width, rect.height);
+        let changed = self.state.changed.take().unwrap_or(full);
         self.state.size_changed = false;
         self.state.last_frame_size = (rect.width, rect.height);
-        Some((rect.width, rect.height))
+        Some((rect.width, rect.height, changed))
     }
 
     pub fn take_cursor(&mut self) -> Option<CursorUpdate> {
@@ -1867,7 +1911,8 @@ mod tests {
         );
         assert!(gpu.activated() && gpu.is_dirty() && gpu.size_changed());
         let mut frame = Vec::new();
-        assert_eq!(gpu.take_frame(&mut frame), Some((4, 2)));
+        let full = Rect::full(4, 2);
+        assert_eq!(gpu.take_frame(&mut frame), Some((4, 2, full)));
         assert_eq!(&frame[0..4], &[0, 0, 0, 255]); // untouched
         assert_eq!(&frame[4..8], &[30, 20, 11, 255]); // BGRX -> RGBA
         assert_eq!(&frame[20..24], &[30, 20, 15, 255]); // row 1 col 1
@@ -2067,6 +2112,72 @@ mod tests {
     }
 
     #[test]
+    fn frames_name_the_part_that_changed() -> Result<()> {
+        let ram = Ram::new(8 << 20)?;
+        let mut gpu = setup_gpu(&ram, OFFERED);
+        let send = |gpu: &mut Gpu, kind, values: &[u32]| {
+            let mut req = cmd_hdr(kind, 0, 0);
+            for v in values {
+                req.extend_from_slice(&v.to_le_bytes());
+            }
+            u32_at(&send_cmd(gpu, &ram, CONTROLQ, &req, HDR_LEN), 0)
+        };
+        let part = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let take = |gpu: &mut Gpu| {
+            let frame = gpu.is_dirty().then(|| gpu.take_frame(&mut Vec::new()));
+            assert!(!gpu.is_dirty() && !gpu.size_changed());
+            frame.flatten()
+        };
+        // Two buffers for flips. The monitor shows the lower right quarter.
+        for id in [1, 2] {
+            send(&mut gpu, CMD_RESOURCE_CREATE_2D, &[id, 2, 200, 100]);
+        }
+        let quarter = |id| [100, 50, 100, 50, 0, id];
+        send(&mut gpu, CMD_SET_SCANOUT, &quarter(1));
+        assert_eq!(take(&mut gpu), Some((100, 50, Rect::full(100, 50))));
+        assert_eq!(take(&mut gpu), None);
+
+        // Only what the guest announces, and only where the monitor can see it.
+        send(&mut gpu, CMD_RESOURCE_FLUSH, &[110, 60, 5, 4, 1, 0]);
+        assert_eq!(take(&mut gpu), Some((100, 50, part(10, 10, 5, 4))));
+        send(&mut gpu, CMD_RESOURCE_FLUSH, &[0, 0, 101, 100, 1, 0]);
+        assert_eq!(take(&mut gpu), Some((100, 50, part(0, 0, 1, 50))));
+        for unseen in [[0, 0, 100, 100, 1, 0], [110, 60, 0, 4, 1, 0]] {
+            assert_eq!(send(&mut gpu, CMD_RESOURCE_FLUSH, &unseen), RESP_OK_NODATA);
+            assert_eq!(take(&mut gpu), None);
+        }
+        // The other buffer is not on the monitor.
+        send(&mut gpu, CMD_RESOURCE_FLUSH, &[0, 0, 200, 100, 2, 0]);
+        assert_eq!(take(&mut gpu), None);
+
+        // Several changes before the next frame count together.
+        send(&mut gpu, CMD_RESOURCE_FLUSH, &[110, 60, 5, 4, 1, 0]);
+        send(&mut gpu, CMD_RESOURCE_FLUSH, &[190, 55, 2, 2, 1, 0]);
+        assert_eq!(take(&mut gpu), Some((100, 50, part(10, 5, 82, 9))));
+
+        // The other buffer can differ anywhere, whatever is announced for it.
+        send(&mut gpu, CMD_SET_SCANOUT, &quarter(2));
+        send(&mut gpu, CMD_RESOURCE_FLUSH, &[110, 60, 5, 4, 2, 0]);
+        assert_eq!(take(&mut gpu), Some((100, 50, Rect::full(100, 50))));
+        send(&mut gpu, CMD_SET_SCANOUT, &[0, 0, 200, 100, 0, 2]);
+        assert!(gpu.size_changed());
+        assert_eq!(take(&mut gpu), Some((200, 100, Rect::full(200, 100))));
+
+        // Unannounced changes at the time of a save are not lost either.
+        send(&mut gpu, CMD_RESOURCE_FLUSH, &[1, 1, 1, 1, 2, 0]);
+        let blobs = gpu.blobs().into_iter().map(<[u8]>::to_vec).collect();
+        let mut new = Gpu::new(Resolution::Hd, 96, false);
+        new.restore(crate::state::reload(gpu.save()), blobs, &ram)?;
+        assert_eq!(take(&mut new), Some((200, 100, Rect::full(200, 100))));
+        Ok(())
+    }
+
+    #[test]
     fn picture_and_cursor_survive_a_restore() -> Result<()> {
         let ram = Ram::new(8 << 20)?;
         let command = |kind, values: &[u32]| {
@@ -2096,7 +2207,8 @@ mod tests {
         let show = command(CMD_UPDATE_CURSOR, &[0, 5, 6, 0, 7, 1, 0, 0]);
         send_cmd(&mut gpu, &ram, CURSORQ, &show, 0);
         let mut before = Vec::new();
-        assert_eq!(gpu.take_frame(&mut before), Some((2, 2)));
+        let full = Rect::full(2, 2);
+        assert_eq!(gpu.take_frame(&mut before), Some((2, 2, full)));
         let shape = gpu.take_cursor().unwrap().shape.unwrap();
         assert!(!gpu.is_dirty() && gpu.take_cursor().is_none());
 
@@ -2110,7 +2222,7 @@ mod tests {
         // The new console gets everything without help from the guest.
         assert!(new.activated() && new.is_dirty() && new.size_changed());
         let mut after = Vec::new();
-        assert_eq!(new.take_frame(&mut after), Some((2, 2)));
+        assert_eq!(new.take_frame(&mut after), Some((2, 2, full)));
         assert_eq!(after, before);
         let cursor = new.take_cursor().unwrap();
         assert_eq!((cursor.visible, cursor.x, cursor.y), (true, 5, 6));
@@ -2127,7 +2239,7 @@ mod tests {
             let resp = send_cmd(&mut new, &ram, CONTROLQ, &req, HDR_LEN);
             assert_eq!(u32_at(&resp, 0), RESP_OK_NODATA);
         }
-        assert_eq!(new.take_frame(&mut after), Some((2, 2)));
+        assert_eq!(new.take_frame(&mut after), Some((2, 2, full)));
         assert_eq!(after[..4], [9, 9, 9, 255]);
 
         // Pixels that do not match the resources are refused.
