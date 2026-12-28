@@ -426,6 +426,13 @@ impl App {
                 rule::horizontal(1),
                 value("Display", format!("{w} × {h}    ·    Software framebuffer")),
                 value(
+                    "Audio",
+                    match vm.audio {
+                        AudioMode::On => "On    ·    Virtio sound",
+                        AudioMode::Off => "Off",
+                    }
+                ),
+                value(
                     "Storage",
                     format!(
                         "{} GiB    ·    {}",
@@ -790,6 +797,20 @@ impl App {
         ]
         .align_y(Center)
         .spacing(12);
+        let audio = row![
+            column![
+                label("Audio output"),
+                hint("Plays guest audio through the Windows default playback device.")
+            ]
+            .spacing(5)
+            .width(Fill),
+            pick_list(AudioMode::ALL, Some(f.audio), Msg::Audio)
+                .width(100)
+                .padding(8)
+                .text_size(15)
+        ]
+        .align_y(Center)
+        .spacing(12);
         let mut net = column![
             row![
                 label("Adapter"),
@@ -851,6 +872,7 @@ impl App {
             section('\u{e946}', "General", general),
             section('\u{e950}', "Hardware", hardware),
             section('\u{e7f4}', "Display", display),
+            section('\u{e767}', "Audio", audio),
             section('\u{e774}', "Network", net),
         ]
         .spacing(12);

@@ -332,6 +332,9 @@ impl Board {
         if let Some(irq) = self.pci.tablet.poll(ram) {
             self.pics.raise(irq);
         }
+        if let Some(irq) = self.pci.poll_sound(ram) {
+            self.pics.raise(irq);
+        }
         if let Some(irq) = self.pci.poll_network(ram)? {
             self.pics.raise(irq);
         }

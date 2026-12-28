@@ -64,11 +64,48 @@ impl std::str::FromStr for Resolution {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioMode {
+    #[default]
+    On,
+    Off,
+}
+
+impl AudioMode {
+    pub const ALL: [Self; 2] = [Self::On, Self::Off];
+    // v0.1–v0.5 VMs had no sound device. Only new v0.6+ VMs default to On.
+    pub fn off() -> Self {
+        Self::Off
+    }
+}
+
+impl std::fmt::Display for AudioMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::On => "On",
+            Self::Off => "Off",
+        })
+    }
+}
+
+impl std::str::FromStr for AudioMode {
+    type Err = &'static str;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "on" => Ok(Self::On),
+            "off" => Ok(Self::Off),
+            _ => Err("expected on or off"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Resources {
     pub cpus: u32,
     pub memory_mib: u32,
     pub resolution: Resolution,
+    pub audio: AudioMode,
 }
 
 pub const DEFAULT_CPUS: u32 = 2;
@@ -118,6 +155,8 @@ pub struct Vm {
     pub memory_mib: u32,
     #[serde(default)]
     pub resolution: Resolution,
+    #[serde(default = "AudioMode::off")]
+    pub audio: AudioMode,
     pub disk_gib: u32,
     pub iso: PathBuf,
     pub installed: bool,
@@ -311,6 +350,7 @@ impl Library {
             cpus: resources.cpus,
             memory_mib: resources.memory_mib,
             resolution: resources.resolution,
+            audio: resources.audio,
             disk_gib,
             iso: iso.canonicalize().context("locate Debian ISO")?,
             installed: false,
@@ -387,10 +427,11 @@ impl Library {
         cpus: Option<u32>,
         memory: Option<u32>,
         resolution: Option<Resolution>,
+        audio: Option<AudioMode>,
     ) -> Result<Vm> {
         ensure!(
-            cpus.is_some() || memory.is_some() || resolution.is_some(),
-            "specify CPU count, memory or resolution"
+            cpus.is_some() || memory.is_some() || resolution.is_some() || audio.is_some(),
+            "specify CPU count, memory, resolution or audio"
         );
         let mut lease = self.acquire(id)?;
         if let Some(n) = cpus {
@@ -401,6 +442,9 @@ impl Library {
         }
         if let Some(r) = resolution {
             lease.vm.resolution = r;
+        }
+        if let Some(a) = audio {
+            lease.vm.audio = a;
         }
         lease.save()?;
         Ok(lease.vm)
@@ -417,6 +461,7 @@ impl Library {
         lease.vm.cpus = resources.cpus;
         lease.vm.memory_mib = resources.memory_mib;
         lease.vm.resolution = resources.resolution;
+        lease.vm.audio = resources.audio;
         if let Some(path) = iso {
             let path = path.canonicalize()?;
             verified_iso(&path)?;
@@ -495,6 +540,7 @@ mod tests {
             cpus: DEFAULT_CPUS,
             memory_mib: 4096,
             resolution: Resolution::FullHd,
+            audio: AudioMode::default(),
             disk_gib: 32,
             iso: "missing.iso".into(),
             installed: false,
@@ -506,9 +552,19 @@ mod tests {
         let mut legacy = serde_json::to_value(&vm)?;
         assert_eq!(legacy["cpus"], 2);
         assert_eq!(legacy["resolution"], "1920x1080");
+        assert_eq!(legacy["audio"], "on");
+        legacy.as_object_mut().unwrap().remove("audio");
+        let v05: Vm = serde_json::from_value(legacy.clone())?;
+        assert_eq!(v05.audio, AudioMode::Off);
+        for a in AudioMode::ALL {
+            assert_eq!(a.to_string().to_lowercase().parse::<AudioMode>(), Ok(a));
+            assert_eq!(serde_json::to_value(a)?, a.to_string().to_lowercase());
+        }
+        assert!(serde_json::from_str::<AudioMode>(r#""alsa""#).is_err());
         legacy.as_object_mut().unwrap().remove("resolution");
         let v03: Vm = serde_json::from_value(legacy.clone())?;
         assert_eq!(v03.resolution, Resolution::Hd);
+        assert_eq!(v03.audio, AudioMode::Off);
         for r in Resolution::ALL {
             assert_eq!(r.to_string().parse::<Resolution>(), Ok(r));
             assert_eq!(serde_json::to_value(r)?, r.to_string());
@@ -534,16 +590,21 @@ mod tests {
                 Resources {
                     cpus: 2,
                     memory_mib: 3072,
-                    resolution: Resolution::HdPlus
+                    resolution: Resolution::HdPlus,
+                    audio: AudioMode::Off,
                 },
                 None,
                 Network::offline()
             )
             .is_err()
         );
-        assert!(lib.set_resources(id, Some(1), None, None).is_err());
+        assert!(lib.set_resources(id, Some(1), None, None, None).is_err());
         assert!(
-            lib.set_resources(id, None, None, Some(Resolution::Hd))
+            lib.set_resources(id, None, None, Some(Resolution::Hd), None)
+                .is_err()
+        );
+        assert!(
+            lib.set_resources(id, None, None, None, Some(AudioMode::Off))
                 .is_err()
         );
         let disk = lease.disk()?;
@@ -561,30 +622,48 @@ mod tests {
                 cpus: 3,
                 memory_mib: 3072,
                 resolution: Resolution::HdPlus,
+                audio: AudioMode::On,
             },
             None,
             network.clone(),
         )?;
         assert_eq!(lib.get(id)?.cpus, 3);
-        assert!(lib.set_resources(id, None, None, None).is_err());
+        assert_eq!(lib.get(id)?.audio, AudioMode::On);
+        assert!(lib.set_resources(id, None, None, None, None).is_err());
         for n in [0, 9, u32::MAX] {
-            assert!(lib.set_resources(id, Some(n), Some(4096), None).is_err());
+            assert!(
+                lib.set_resources(id, Some(n), Some(4096), None, None)
+                    .is_err()
+            );
         }
-        assert!(lib.set_resources(id, Some(8), Some(1024), None).is_err());
+        assert!(
+            lib.set_resources(id, Some(8), Some(1024), None, None)
+                .is_err()
+        );
         let unchanged = lib.get(id)?;
         assert_eq!((unchanged.cpus, unchanged.memory_mib), (3, 3072));
         for n in 1..=8 {
-            let updated = lib.set_resources(id, Some(n), None, None)?;
+            let updated = lib.set_resources(id, Some(n), None, None, None)?;
             assert_eq!((updated.cpus, updated.memory_mib), (n, 3072));
         }
-        assert_eq!(lib.set_resources(id, None, Some(8192), None)?.cpus, 8);
-        let updated = lib.set_resources(id, Some(5), Some(3072), None)?;
+        assert_eq!(lib.set_resources(id, None, Some(8192), None, None)?.cpus, 8);
+        let updated = lib.set_resources(id, Some(5), Some(3072), None, None)?;
         assert_eq!((updated.cpus, updated.memory_mib), (5, 3072));
         assert_eq!(updated.resolution, Resolution::HdPlus);
-        let updated = lib.set_resources(id, None, None, Some(Resolution::FullHd))?;
+        let updated = lib.set_resources(id, None, None, Some(Resolution::FullHd), None)?;
         assert_eq!(
             (updated.cpus, updated.memory_mib, updated.resolution),
             (5, 3072, Resolution::FullHd)
+        );
+        let updated = lib.set_resources(id, None, None, None, Some(AudioMode::Off))?;
+        assert_eq!(
+            (
+                updated.cpus,
+                updated.memory_mib,
+                updated.resolution,
+                updated.audio
+            ),
+            (5, 3072, Resolution::FullHd, AudioMode::Off)
         );
         assert_eq!(lib.get(id)?.network, network);
         lib.configure_network(id, NetworkMode::Off, None)?;

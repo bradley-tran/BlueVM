@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bluevm-core",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "futures-executor",
@@ -288,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-gui"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bluevm-core",
@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-runner"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bluevm-core",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "bluevm-vmm"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -329,6 +329,8 @@ dependencies = [
  "tempfile",
  "tracing",
  "whp",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
  "windows-sys 0.61.2",
 ]
 

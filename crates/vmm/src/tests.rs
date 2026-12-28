@@ -38,7 +38,12 @@ fn whp_secondary_exit() -> Result<()> {
                 0x20,
             )?;
             let serial = tempfile::tempfile()?;
-            let pci = pci::Pci::new(bluevm_core::Disk::raw(tempfile::tempfile()?)?, None, None)?;
+            let pci = pci::Pci::new(
+                bluevm_core::Disk::raw(tempfile::tempfile()?)?,
+                None,
+                None,
+                None,
+            )?;
             let mut board = Board::new(pci, serial.try_clone()?);
             let (_tx, rx) = std::sync::mpsc::channel();
             let result = cpu::run(
@@ -67,18 +72,35 @@ fn whp_secondary_exit() -> Result<()> {
 #[test]
 #[ignore = "requires WHP and BLUEVM_TEST_ISO"]
 fn live_boot() -> Result<()> {
-    boot_matrix("tests::live_boot", bluevm_core::Network::offline())
+    boot_matrix(
+        "tests::live_boot",
+        bluevm_core::Network::offline(),
+        bluevm_core::AudioMode::Off,
+    )
 }
 
 #[test]
 #[ignore = "requires WHP and BLUEVM_TEST_ISO"]
 fn live_boot_nat() -> Result<()> {
-    boot_matrix("tests::live_boot_nat", bluevm_core::Network::default())
+    boot_matrix(
+        "tests::live_boot_nat",
+        bluevm_core::Network::default(),
+        bluevm_core::AudioMode::On,
+    )
 }
 
-fn boot_matrix(test: &str, config: bluevm_core::Network) -> Result<()> {
+fn boot_matrix(
+    test: &str,
+    config: bluevm_core::Network,
+    audio: bluevm_core::AudioMode,
+) -> Result<()> {
     supervised(test, 1..=bluevm_core::MAX_CPUS, 180, |dir, cpus| {
-        check_boot(config, bluevm_core::Library::at(dir.to_owned())?, cpus)
+        check_boot(
+            config,
+            audio,
+            bluevm_core::Library::at(dir.to_owned())?,
+            cpus,
+        )
     })
 }
 // Run each hardware case in a child so a stuck WHP call or worker join
@@ -125,8 +147,14 @@ fn supervised(
     Ok(())
 }
 
-fn check_boot(config: bluevm_core::Network, lib: bluevm_core::Library, cpus: u32) -> Result<()> {
+fn check_boot(
+    config: bluevm_core::Network,
+    audio_mode: bluevm_core::AudioMode,
+    lib: bluevm_core::Library,
+    cpus: u32,
+) -> Result<()> {
     let expect_nic = config.mode == bluevm_core::NetworkMode::Nat;
+    let expect_audio = audio_mode == bluevm_core::AudioMode::On;
     let iso = std::env::var_os("BLUEVM_TEST_ISO").context("BLUEVM_TEST_ISO")?;
     let resolution = bluevm_core::Resolution::ALL[(cpus as usize - 1) % 3];
     let (width, height) = resolution.dimensions();
@@ -137,6 +165,7 @@ fn check_boot(config: bluevm_core::Network, lib: bluevm_core::Library, cpus: u32
             cpus,
             memory_mib: 4096,
             resolution,
+            audio: audio_mode,
         },
         32,
         config,
@@ -147,9 +176,11 @@ fn check_boot(config: bluevm_core::Network, lib: bluevm_core::Library, cpus: u32
     let mut check = Instant::now();
     let log = lease.dir.join(LOG);
     let network = NetworkSession::new(&lease.vm)?;
+    let audio = AudioSession::new(&lease.vm, Arc::new(AtomicBool::new(false)));
     let result = run(
         &mut lease,
         &network,
+        &audio,
         &rx,
         &DisplayState::default(),
         |data| {
@@ -187,6 +218,7 @@ fn check_boot(config: bluevm_core::Network, lib: bluevm_core::Library, cpus: u32
                     && topo("Num. cores per package:", cpus)))
             && output.contains(&format!("vesafb: mode is {width}x{height}x32"))
             && output.contains("[1af4:1052]")
+            && output.contains("[1af4:1059]") == expect_audio
             && output.contains("Run /init")
             && output.contains("[vda]")
             && output.contains("[vdb]")

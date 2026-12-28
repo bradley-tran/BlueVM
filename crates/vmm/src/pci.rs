@@ -5,6 +5,7 @@ use super::{
     machine::Ram,
     net::Nic,
     queue::{Q, Queue},
+    sound::{self, Sound},
     tablet::{IRQ, Tablet},
 };
 use anyhow::Result;
@@ -23,6 +24,7 @@ pub struct Pci {
     iso: Option<Function>,
     net: Option<Function>,
     pub tablet: Tablet,
+    sound: Option<Sound>,
 }
 
 enum Device {
@@ -43,7 +45,12 @@ pub struct Function {
 }
 
 impl Pci {
-    pub fn new(disk: Disk, iso: Option<File>, net: Option<Nic>) -> Result<Self> {
+    pub fn new(
+        disk: Disk,
+        iso: Option<File>,
+        net: Option<Nic>,
+        sound: Option<Sound>,
+    ) -> Result<Self> {
         Ok(Self {
             address: 0,
             disk: Function::block(disk, false),
@@ -53,6 +60,7 @@ impl Pci {
                 .map(|d| Function::block(d, true)),
             net: net.map(Function::network),
             tablet: Tablet::new(),
+            sound,
         })
     }
 
@@ -64,7 +72,17 @@ impl Pci {
     }
 
     pub fn elcr_low(&self) -> u8 {
-        (1 << IRQ) | if self.net.is_some() { 1 << NET_IRQ } else { 0 }
+        (1 << IRQ)
+            | if self.net.is_some() { 1 << NET_IRQ } else { 0 }
+            | if self.sound.is_some() {
+                1 << sound::IRQ
+            } else {
+                0
+            }
+    }
+
+    pub fn poll_sound(&mut self, ram: &Ram) -> Option<u8> {
+        self.sound.as_mut().and_then(|s| s.poll(ram))
     }
 
     pub fn poll_network(&mut self, ram: &Ram) -> Result<Option<u8>> {
@@ -112,6 +130,12 @@ impl Pci {
                 if dev == 4 {
                     return Ok(self.tablet.pci(ram, offset, width, write));
                 }
+                if dev == 5 {
+                    return Ok(self
+                        .sound
+                        .as_mut()
+                        .map_or((u32::MAX, None), |s| s.pci(ram, offset, width, write)));
+                }
                 let function = match dev {
                     1 => Some(&mut self.disk),
                     2 => self.iso.as_mut(),
@@ -124,6 +148,11 @@ impl Pci {
         }
         if let Some(off) = self.tablet.offset(port) {
             return Ok(self.tablet.io(ram, off, width, write));
+        }
+        if let Some(sound) = self.sound.as_mut()
+            && let Some(off) = sound.offset(port)
+        {
+            return Ok(sound.io(ram, off, width, write));
         }
         for f in [Some(&mut self.disk), self.iso.as_mut(), self.net.as_mut()]
             .into_iter()

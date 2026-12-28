@@ -6,7 +6,7 @@ fn click(app: &mut App, button: &str) {
     if matches!(button, "Add TCP forward" | "Remove") {
         ui.point_at(iced::Point::new(480., 340.));
         ui.simulate([iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
-            delta: iced::mouse::ScrollDelta::Lines { x: 0., y: -15. },
+            delta: iced::mouse::ScrollDelta::Lines { x: 0., y: -25. },
         })]);
     }
     ui.click(button).unwrap();
@@ -26,6 +26,7 @@ fn library(running: bool) -> App {
         cpus: 1,
         memory_mib: 4096,
         resolution: Resolution::Hd,
+        audio: AudioMode::Off,
         disk_gib: 32,
         iso: bluevm_core::ISO_NAME.into(),
         installed: false,
@@ -49,6 +50,7 @@ fn creation_and_confirmation_can_be_canceled() {
     let (mut app, _) = App::new();
     click(&mut app, "Create a VM");
     assert_eq!(app.form.resolution, Resolution::Hd);
+    assert_eq!(app.form.audio, AudioMode::On);
     assert_eq!(app.page, Page::Create);
     assert_eq!(app.form.ram, "4096");
     assert_eq!(app.form.cpus, 2);
@@ -69,7 +71,10 @@ fn edit_and_preserve_disabled_forwards() {
     let mut app = library(false);
     drop(app.update(Msg::Navigate(Page::Edit)));
     assert_eq!(app.form.cpus, 1);
+    assert_eq!(app.form.audio, AudioMode::Off);
     drop(app.update(Msg::Cpus(8)));
+    drop(app.update(Msg::Audio(AudioMode::On)));
+    assert_eq!(app.form.resources().unwrap().audio, AudioMode::On);
     assert_eq!(app.form.mode, NetworkMode::Off);
     drop(app.update(Msg::Network(NetworkMode::Nat)));
     click(&mut app, "Add TCP forward");
@@ -84,6 +89,7 @@ fn edit_and_preserve_disabled_forwards() {
     click(&mut app, "Remove");
     assert_eq!(app.form.network().unwrap(), Network::offline());
     assert_eq!(app.form.cpus, 8);
+    assert_eq!(app.form.audio, AudioMode::On);
 }
 
 #[test]
@@ -242,7 +248,7 @@ fn render_views() {
                     size,
                     app.view(),
                 );
-                let path = format!("../../target/ui/v05-{name}-{mode}-{label}");
+                let path = format!("../../target/ui/v06-{name}-{mode}-{label}");
                 assert!(
                     ui.snapshot(&theme).unwrap().matches_image(&path).unwrap(),
                     "Remove stale snapshot to review changes to {path}"
