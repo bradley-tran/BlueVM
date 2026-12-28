@@ -1,5 +1,12 @@
 # Revision history of BlueVM
 
+## 0.5.0 -- 2026-12-20
+
+- Save, list, restore and delete disk snapshots from the manager or with `bluevm snapshot`. Shut down the installed VM before changing snapshots.
+- Restore keeps the current disk as a new snapshot by default. Clear **Keep current disk as a snapshot** or supply `--discard-current` to discard it.
+- Copy-on-write layers share the original RAW disk. Consolidate active changes into one layer at the eight-layer limit. Boot and guest disk access use the same chain.
+- The first snapshot upgrades that VM to configuration version 2. Use v0.5 or newer for the entire library and back up all files in the stopped VM directory.
+
 ## 0.4.0 -- 2026-12-20
 
 - Choose a 1280×720, 1600×900 or 1920×1080 desktop in the manager or with `create --resolution` and `set --resolution`. Existing VMs keep 1280×720.

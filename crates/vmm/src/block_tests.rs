@@ -13,7 +13,7 @@ fn descriptor(ram: &Ram, index: u16, data: u64, len: u32, flags: u16, next: u16)
 fn virtqueue_write_flush_read_and_interrupt() -> Result<()> {
     let file = tempfile::tempfile()?;
     file.set_len(4096)?;
-    let mut block = Function::block(file, false)?;
+    let mut block = Function::block(Disk::raw(file)?, false);
     let ram = Ram::new(8 << 20)?;
     block.io(&ram, 8, 4, Some(1))?;
     let avail = PAGE + u64::from(Q) * 16;
@@ -49,7 +49,7 @@ fn virtqueue_write_flush_read_and_interrupt() -> Result<()> {
 fn reject_invalid_io_and_cycles() -> Result<()> {
     let file = tempfile::tempfile()?;
     file.set_len(512)?;
-    let mut block = Block::new(file, true)?;
+    let mut block = Block::new(Disk::raw(file)?, true);
     let ram = Ram::new(8 << 20)?;
     let chain = [
         Desc {

@@ -38,7 +38,7 @@ fn whp_secondary_exit() -> Result<()> {
                 0x20,
             )?;
             let serial = tempfile::tempfile()?;
-            let pci = pci::Pci::new(tempfile::tempfile()?, None, None)?;
+            let pci = pci::Pci::new(bluevm_core::Disk::raw(tempfile::tempfile()?)?, None, None)?;
             let mut board = Board::new(pci, serial.try_clone()?);
             let (_tx, rx) = std::sync::mpsc::channel();
             let result = cpu::run(

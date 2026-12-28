@@ -3,8 +3,8 @@ use iced::{
     Alignment::Center,
     Color, Element, Fill, Font, Theme, border, font,
     widget::{
-        Column, button, column, container, image, pick_list, row, rule, scrollable, space, text,
-        text_input,
+        Column, button, checkbox, column, container, image, pick_list, row, rule, scrollable,
+        space, text, text_input,
     },
 };
 
@@ -108,8 +108,8 @@ fn tool(s: &str, glyph: char, msg: Msg) -> iced::widget::Button<'_, Msg> {
     .style(primary)
     .on_press(msg)
 }
-fn status<'a>(running: bool) -> Ui<'a> {
-    let color = if running {
+fn status<'a>(state: State) -> Ui<'a> {
+    let color = if state == State::Running {
         Color::from_rgb8(24, 164, 99)
     } else {
         Color::from_rgb8(137, 148, 163)
@@ -120,7 +120,11 @@ fn status<'a>(running: bool) -> Ui<'a> {
             border: border::rounded(4),
             ..Default::default()
         }),
-        hint(if running { "Running" } else { "Stopped" })
+        hint(match state {
+            State::Running => "Running",
+            State::Stopped => "Stopped",
+            State::Busy => "Busy",
+        })
     ]
     .spacing(7)
     .align_y(Center)
@@ -200,7 +204,7 @@ impl App {
                 icon('\u{e7f4}').size(19).style(quiet),
                 column![
                     text(&item.vm.name).font(strong()).size(15).width(Fill),
-                    status(item.running)
+                    status(item.state)
                 ]
                 .spacing(3)
                 .width(Fill)
@@ -317,6 +321,9 @@ impl App {
         let content = match self.page {
             Page::Create | Page::Edit => self.form_view(),
             Page::Delete | Page::Force => self.confirm(),
+            Page::Snapshots | Page::Restore(_) | Page::DeleteSnapshot(_) | Page::Compact => {
+                self.snapshots_view()
+            }
             Page::Home => match self.selected() {
                 Some(item) => self.details(item),
                 None => welcome(),
@@ -336,16 +343,16 @@ impl App {
         let mut head = row![
             column![
                 text(&vm.name).font(strong()).size(25).width(Fill),
-                status(item.running)
+                status(item.state)
             ]
             .spacing(5)
             .width(Fill)
         ]
         .spacing(10)
         .align_y(Center);
-        if item.running {
+        if item.state == State::Running {
             head = head.push(tool("Open console", '\u{e8a7}', Msg::Control(Action::Show)));
-        } else {
+        } else if item.state == State::Stopped {
             head = head
                 .push(tool("Settings", '\u{e713}', Msg::Navigate(Page::Edit)).style(outline))
                 .push(tool("Start VM", '\u{e768}', Msg::Start));
@@ -357,7 +364,7 @@ impl App {
         if let Some(warning) = bluevm_core::cpu_warning(vm.cpus) {
             body = body.push(text(warning).style(text::warning).size(14))
         }
-        if item.running {
+        if item.state == State::Running {
             let display: Ui<'_> = if let Some(handle) = &self.preview {
                 image(handle.clone())
                     .height(Fill)
@@ -418,10 +425,43 @@ impl App {
                 value("Memory", format!("{} MiB", vm.memory_mib)),
                 rule::horizontal(1),
                 value("Display", format!("{w} × {h}    ·    Software framebuffer")),
-                value("Storage", format!("{} GiB    ·    Sparse RAW", vm.disk_gib))
+                value(
+                    "Storage",
+                    format!(
+                        "{} GiB    ·    {}",
+                        vm.disk_gib,
+                        if vm.depth() == 0 {
+                            "Sparse RAW"
+                        } else {
+                            "Copy-on-write"
+                        }
+                    )
+                )
             ]
             .spacing(10),
         ));
+        if vm.installed {
+            body = body.push(
+                container(
+                    row![
+                        column![
+                            label("Disk snapshots"),
+                            hint(format!(
+                                "{} saved   ·   {} active layers",
+                                vm.snapshots().len(),
+                                vm.depth()
+                            ))
+                        ]
+                        .spacing(4)
+                        .width(Fill),
+                        action("Snapshots", Msg::Navigate(Page::Snapshots)).style(outline)
+                    ]
+                    .align_y(Center),
+                )
+                .padding(16)
+                .style(panel),
+            );
+        }
         let mut net = column![value(
             "Adapter",
             match vm.network.mode {
@@ -445,7 +485,7 @@ impl App {
             ))
         }
         body = body.push(section('\u{e774}', "Network", net));
-        if !item.running {
+        if item.state == State::Stopped {
             body = body.push(
                 row![
                     hint("Windows Hypervisor Platform"),
@@ -465,6 +505,179 @@ impl App {
         .into()
     }
 
+    fn snapshots_view(&self) -> Ui<'_> {
+        let Some(item) = self.selected() else {
+            return welcome();
+        };
+        let vm = &item.vm;
+        let stopped = item.state == State::Stopped && !self.pending;
+        let full = vm.depth() >= bluevm_core::MAX_DEPTH;
+        let back = action("Cancel", Msg::Navigate(Page::Snapshots)).style(outline);
+        let mut dialog = Column::new().spacing(16).max_width(510);
+        let mut enabled = stopped;
+        let commit = match self.page {
+            Page::Restore(id) | Page::DeleteSnapshot(id) => {
+                let Some(s) = vm.snapshots().iter().find(|s| s.id == id) else {
+                    return column![text("This snapshot is no longer available."), back]
+                        .spacing(12)
+                        .into();
+                };
+                if matches!(self.page, Page::Restore(_)) {
+                    dialog = dialog.push(heading("Restore disk?"))
+                        .push(text(format!("Restore {} to “{}” ({})? The VM will stay stopped. Hardware and network settings stay the same.",vm.name,s.name,s.created_utc)))
+                        .push(checkbox(self.keep_current).label("Keep current disk as a snapshot").on_toggle(Msg::KeepCurrent));
+                    if !self.keep_current {
+                        dialog = dialog.push(
+                            text("Changes unique to the current disk will be permanently lost.")
+                                .style(text::danger),
+                        );
+                    } else if full {
+                        enabled = false;
+                        dialog = dialog.push(
+                            text("Consolidate first to keep the current disk.")
+                                .style(text::warning),
+                        );
+                    } else {
+                        dialog = dialog.push(hint(
+                            "You can undo this restore using the new “Before restore” snapshot.",
+                        ));
+                    }
+                    "Restore disk"
+                } else {
+                    dialog = dialog.push(heading("Delete snapshot?"))
+                        .push(text(format!("Permanently remove “{}” from {}? Shared layers remain on disk while another snapshot or the VM needs them.",s.name,vm.name)));
+                    "Delete snapshot"
+                }
+            }
+            Page::Compact => {
+                dialog = dialog.push(heading("Consolidate disk layers?"))
+                    .push(text(format!("Combine {} active layers into one for {}. All snapshots will be kept. This may require another {} GiB plus metadata and can take several minutes.",vm.depth(),vm.name,vm.disk_gib)));
+                "Consolidate disk"
+            }
+            _ => return self.snapshot_list(item),
+        };
+        if item.state != State::Stopped {
+            dialog = dialog.push(hint("Wait for the VM to stop before continuing."));
+        }
+        let mut confirm = button(text(commit).font(strong()).size(14))
+            .padding([8, 15])
+            .on_press_maybe(enabled.then_some(Msg::Submit))
+            .style(primary);
+        if matches!(self.page, Page::DeleteSnapshot(_))
+            || matches!(self.page, Page::Restore(_)) && !self.keep_current
+        {
+            confirm = confirm.style(button::danger);
+        }
+        container(dialog.push(row![back, confirm].spacing(10)))
+            .center(Fill)
+            .into()
+    }
+
+    fn snapshot_list<'a>(&'a self, item: &'a Item) -> Ui<'a> {
+        let vm = &item.vm;
+        let ready = item.state == State::Stopped && !self.pending;
+        let full = vm.depth() >= bluevm_core::MAX_DEPTH;
+        let head = row![
+            column![heading("Snapshots"), hint(&vm.name)]
+                .spacing(5)
+                .width(Fill),
+            action("Back to VM", Msg::Navigate(Page::Home)).style(outline)
+        ]
+        .align_y(Center);
+        let mut body = Column::new().spacing(14).width(Fill);
+        let mut controls = column![
+            label("System disk"),
+            hint(format!(
+                "{} GiB   ·   {} of {} layers in use",
+                vm.disk_gib,
+                vm.depth(),
+                bluevm_core::MAX_DEPTH
+            ))
+        ]
+        .spacing(5)
+        .width(Fill);
+        if full {
+            controls = controls.push(
+                text("Consolidate to make room for more snapshots.")
+                    .size(14)
+                    .style(text::warning),
+            );
+        }
+        let mut disk = row![controls].spacing(12).align_y(Center);
+        if ready && vm.depth() > 1 {
+            disk = disk.push(action("Consolidate", Msg::Navigate(Page::Compact)).style(outline));
+        }
+        body = body.push(container(disk).padding(16).style(panel));
+        if !ready {
+            body = body.push(hint(if item.state == State::Running {
+                "Shut down the VM to create, restore or delete snapshots."
+            } else {
+                "Wait for the current operation to finish."
+            }));
+        } else if !full {
+            if vm.storage.is_none() {
+                body = body.push(hint(bluevm_core::SNAPSHOT_WARNING));
+            }
+            let name = &self.snapshot_name;
+            let error = if vm
+                .snapshots()
+                .iter()
+                .any(|s| s.name.to_lowercase() == name.to_lowercase())
+            {
+                Some("A snapshot with this name already exists.".to_owned())
+            } else {
+                bluevm_core::validate_snapshot_name(name)
+                    .err()
+                    .map(|e| e.to_string())
+            };
+            body = body.push(
+                row![
+                    text_input("Snapshot name", name)
+                        .on_input(Msg::SnapshotName)
+                        .padding(9)
+                        .on_submit_maybe(error.is_none().then_some(Msg::Submit)),
+                    button(text("Create snapshot").size(14).font(strong()))
+                        .padding([10, 14])
+                        .on_press_maybe(error.is_none().then_some(Msg::Submit))
+                        .style(primary)
+                ]
+                .align_y(Center)
+                .spacing(10),
+            );
+            if !name.is_empty()
+                && let Some(message) = error
+            {
+                body = body.push(text(message).size(14).style(text::danger));
+            }
+        }
+        if vm.snapshots().is_empty() {
+            body = body.push(hint("No snapshots yet. Save the disk before installing updates or trying a new configuration."));
+        }
+        for s in vm.snapshots() {
+            let mut line = row![
+                column![label(&s.name), hint(&s.created_utc)]
+                    .spacing(4)
+                    .width(Fill)
+            ]
+            .align_y(Center)
+            .spacing(8);
+            if ready {
+                line = line
+                    .push(action("Restore", Msg::Navigate(Page::Restore(s.id))).style(outline))
+                    .push(
+                        action("Delete", Msg::Navigate(Page::DeleteSnapshot(s.id)))
+                            .style(button::text),
+                    );
+            }
+            body = body.push(container(line).padding(14).style(panel));
+        }
+        column![
+            head,
+            scrollable(container(body).padding(iced::Padding::default().right(16))).height(Fill)
+        ]
+        .spacing(18)
+        .into()
+    }
     fn form_view(&self) -> Ui<'_> {
         let f = &self.form;
         let creating = self.page == Page::Create;
@@ -682,8 +895,9 @@ impl App {
             (
                 "Delete virtual machine?",
                 format!(
-                    "This permanently deletes {name} and all files on its virtual disk. \
-                         The source ISO stays on this PC."
+                    "This permanently deletes {name}, its virtual disk and {} snapshots. \
+                         The source ISO stays on this PC.",
+                    self.selected().map_or(0, |v| v.vm.snapshots().len())
                 ),
                 "Delete permanently",
             )

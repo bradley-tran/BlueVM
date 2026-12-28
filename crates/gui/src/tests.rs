@@ -29,11 +29,16 @@ fn library(running: bool) -> App {
         disk_gib: 32,
         iso: bluevm_core::ISO_NAME.into(),
         installed: false,
+        storage: None,
         network: Network::offline(),
     };
     drop(app.update(Msg::Loaded(Ok(vec![Item {
         vm,
-        running,
+        state: if running {
+            State::Running
+        } else {
+            State::Stopped
+        },
         error: None,
     }]))));
     app
@@ -123,10 +128,69 @@ fn search_resolution_and_invalid_fields() {
     assert!(app.form.disk_size().is_err());
 }
 
+fn with_snapshots(app: &mut App) -> Uuid {
+    let vm = &mut app.items[0].vm;
+    vm.installed = true;
+    vm.version = 2;
+    let id = Uuid::new_v4();
+    let layer = Uuid::new_v4();
+    vm.storage = Some(serde_json::from_value(serde_json::json!({
+        "active": [layer, Uuid::new_v4()],
+        "snapshots": [
+            {"name":"Before update","created_utc":"2026-12-20T10:30:44Z","id":id,"chain":[layer]},
+            {"name":"Clean install","created_utc":"2026-12-19T08:00:00Z","id":Uuid::new_v4(),"chain":[]}
+        ]
+    })).unwrap());
+    id
+}
+
+#[test]
+fn restore_defaults_to_preserving_current_disk() {
+    let mut app = library(false);
+    let id = with_snapshots(&mut app);
+    click(&mut app, "Snapshots");
+    drop(app.update(Msg::SnapshotName("clean INSTALL".into())));
+    assert!(
+        Simulator::new(app.view())
+            .find("A snapshot with this name already exists.")
+            .is_ok()
+    );
+    drop(app.update(Msg::Navigate(Page::Restore(id))));
+    assert!(app.keep_current);
+    click(&mut app, "Keep current disk as a snapshot");
+    assert!(!app.keep_current);
+    click(&mut app, "Cancel");
+    assert_eq!(app.page, Page::Snapshots);
+    drop(app.update(Msg::Navigate(Page::Restore(id))));
+    assert!(app.keep_current);
+    click(&mut app, "Cancel");
+    assert!(!app.pending);
+    app.items[0].state = State::Running;
+    let mut ui = Simulator::new(app.view());
+    assert!(ui.find("Clean install").is_ok());
+    assert!(ui.find("Restore").is_err());
+    assert!(ui.find("Create snapshot").is_err());
+    drop(ui);
+    app.items[0].state = State::Busy;
+    click(&mut app, "Back to VM");
+    let mut ui = Simulator::new(app.view());
+    assert!(ui.find("Open console").is_err());
+    assert!(ui.find("Start VM").is_err());
+}
+
 #[test]
 #[ignore = "writes local design review snapshots under target"]
 fn render_views() {
-    for name in ["empty", "library", "running", "create", "settings"] {
+    for name in [
+        "empty",
+        "library",
+        "running",
+        "create",
+        "settings",
+        "snapshots",
+        "restore",
+        "installed",
+    ] {
         let mut app = library(name == "running");
         app.items[0].vm.network = Network {
             mode: NetworkMode::Nat,
@@ -140,7 +204,11 @@ fn render_views() {
             let mut second = app.items[0].clone();
             second.vm.name = "Development".into();
             second.vm.id = Uuid::new_v4();
-            second.running = name != "running";
+            second.state = if name != "running" {
+                State::Running
+            } else {
+                State::Stopped
+            };
             app.items.push(second);
         }
         if name == "running" {
@@ -149,6 +217,15 @@ fn render_views() {
         let page = match name {
             "create" => Page::Create,
             "settings" => Page::Edit,
+            "snapshots" => {
+                with_snapshots(&mut app);
+                Page::Snapshots
+            }
+            "installed" => {
+                with_snapshots(&mut app);
+                Page::Home
+            }
+            "restore" => Page::Restore(with_snapshots(&mut app)),
             _ => Page::Home,
         };
         drop(app.update(Msg::Navigate(page)));
@@ -165,7 +242,7 @@ fn render_views() {
                     size,
                     app.view(),
                 );
-                let path = format!("../../target/ui/v04-{name}-{mode}-{label}");
+                let path = format!("../../target/ui/v05-{name}-{mode}-{label}");
                 assert!(
                     ui.snapshot(&theme).unwrap().matches_image(&path).unwrap(),
                     "Remove stale snapshot to review changes to {path}"

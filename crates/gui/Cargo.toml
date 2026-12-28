@@ -14,5 +14,6 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 iced_test = "0.14"
 iced = { workspace = true, features = ["tiny-skia"] }

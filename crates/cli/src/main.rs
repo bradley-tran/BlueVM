@@ -11,6 +11,7 @@ use std::{
     io::{self, Write},
     path::PathBuf,
 };
+mod snapshot;
 
 #[derive(Parser)]
 #[command(version, about = "Manage local BlueVM machines on Windows")]
@@ -25,6 +26,9 @@ struct Args {
 enum Command {
     /// Check WHP by executing a small test guest.
     Doctor,
+    /// Manage offline copy-on-write disk snapshots.
+    #[command(subcommand)]
+    Snapshot(snapshot::Command),
     /// Verify the Debian installer and provision an empty VM.
     Create {
         name: String,
@@ -102,14 +106,12 @@ enum Command {
         yes: bool,
     },
 }
-fn details(lib: &Library, vm: &Vm) -> serde_json::Value {
+async fn details(lib: &Library, vm: &Vm) -> serde_json::Value {
     let dir = lib.dir(vm.id);
     let mut item = json!(vm);
-    item["state"] = json!(if lib.busy(vm.id) {
-        "running"
-    } else {
-        "stopped"
-    });
+    item["state"] = json!(control::state(lib, vm.id).await.label());
+    item["snapshot_count"] = json!(vm.snapshots().len());
+    item["layer_depth"] = json!(vm.depth());
     item["directory"] = json!(dir);
     item["last_error"] = json!(std::fs::read_to_string(dir.join(ERROR)).ok());
     item
@@ -123,9 +125,9 @@ fn warn_host(vm: &Vm, json: bool) {
         }
     }
 }
-fn show(lib: &Library, vm: &Vm, json: bool) {
+async fn show(lib: &Library, vm: &Vm, json: bool) {
     warn_host(vm, json);
-    let item = details(lib, vm);
+    let item = details(lib, vm).await;
     if json {
         println!("{item}");
         return;
@@ -143,6 +145,11 @@ fn show(lib: &Library, vm: &Vm, json: bool) {
         vm.iso.display()
     );
     println!("Display    {}", vm.resolution);
+    println!(
+        "Snapshots  {} saved   (layer depth {})",
+        vm.snapshots().len(),
+        vm.depth()
+    );
     println!("Network    {}", vm.network.mode);
     for rule in &vm.network.forwards {
         let status = if vm.network.mode == NetworkMode::Off {
@@ -170,6 +177,7 @@ async fn execute(args: Args) -> Result<()> {
     let lib = Library::open()?;
     match args.command {
         Command::Doctor => unreachable!(),
+        Command::Snapshot(command) => snapshot::execute(&lib, command, json)?,
         Command::Create {
             name,
             iso,
@@ -194,7 +202,7 @@ async fn execute(args: Args) -> Result<()> {
                     forwards: forward,
                 },
             )?;
-            show(&lib, &vm, json)
+            show(&lib, &vm, json).await
         }
         Command::Set {
             name,
@@ -203,7 +211,7 @@ async fn execute(args: Args) -> Result<()> {
             resolution,
         } => {
             let vm = lib.set_resources(lib.find(&name)?.id, cpus, memory, resolution)?;
-            show(&lib, &vm, json)
+            show(&lib, &vm, json).await
         }
         Command::Network {
             name,
@@ -213,20 +221,16 @@ async fn execute(args: Args) -> Result<()> {
         } => {
             let rules = (clear_forwards || !forward.is_empty()).then_some(forward);
             let vm = lib.configure_network(lib.find(&name)?.id, mode, rules)?;
-            show(&lib, &vm, json)
+            show(&lib, &vm, json).await
         }
         Command::List => {
             let machines = lib.list()?;
             if json {
-                println!(
-                    "{}",
-                    json!(
-                        machines
-                            .iter()
-                            .map(|vm| details(&lib, vm))
-                            .collect::<Vec<_>>()
-                    )
-                )
+                let mut entries = Vec::new();
+                for vm in &machines {
+                    entries.push(details(&lib, vm).await);
+                }
+                println!("{}", json!(entries))
             } else {
                 println!(
                     "{:<28} {:<10} {:>5} {:>9} {:>9} {:>10}   ID",
@@ -236,11 +240,7 @@ async fn execute(args: Args) -> Result<()> {
                     println!(
                         "{:<28} {:<10} {:>5} {:>9} {:>9} {:>10}   {}",
                         vm.name,
-                        if lib.busy(vm.id) {
-                            "running"
-                        } else {
-                            "stopped"
-                        },
+                        control::state(&lib, vm.id).await.label(),
                         vm.cpus,
                         vm.memory_mib,
                         vm.disk_gib,
@@ -250,7 +250,7 @@ async fn execute(args: Args) -> Result<()> {
                 }
             }
         }
-        Command::Info { name } => show(&lib, &lib.find(&name)?, json),
+        Command::Info { name } => show(&lib, &lib.find(&name)?, json).await,
         cmd => {
             let name = match &cmd {
                 Command::Start { name }
@@ -296,8 +296,10 @@ async fn execute(args: Args) -> Result<()> {
                     if !yes {
                         ensure!(!json, "supply --yes to delete with --json");
                         eprint!(
-                            "Permanently delete {} and its {} GiB disk? Type the name to confirm: ",
-                            vm.name, vm.disk_gib
+                            "Permanently delete {}, its {} GiB disk and {} snapshots? Type the name to confirm: ",
+                            vm.name,
+                            vm.disk_gib,
+                            vm.snapshots().len()
                         );
                         io::stderr().flush()?;
                         let mut input = String::new();
@@ -343,6 +345,27 @@ async fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_restore_requires_explicit_discard() {
+        for (extra, expected) in [
+            (&["--yes"][..], false),
+            (&["--discard-current", "--yes"][..], true),
+        ] {
+            let args = Args::try_parse_from(
+                ["bluevm", "snapshot", "restore", "Debian", "clean", "--json"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+            .unwrap();
+            assert!(args.json);
+            assert!(
+                matches!(args.command, Command::Snapshot(snapshot::Command::Restore{
+                discard_current, yes:true, ..
+            }) if discard_current == expected)
+            );
+        }
+    }
 
     #[test]
     fn resource_arguments() {

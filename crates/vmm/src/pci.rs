@@ -8,6 +8,7 @@ use super::{
     tablet::{IRQ, Tablet},
 };
 use anyhow::Result;
+use bluevm_core::Disk;
 use std::fs::File;
 
 const RO: u32 = 1 << 5;
@@ -42,19 +43,22 @@ pub struct Function {
 }
 
 impl Pci {
-    pub fn new(disk: File, iso: Option<File>, net: Option<Nic>) -> Result<Self> {
+    pub fn new(disk: Disk, iso: Option<File>, net: Option<Nic>) -> Result<Self> {
         Ok(Self {
             address: 0,
-            disk: Function::block(disk, false)?,
-            iso: iso.map(|f| Function::block(f, true)).transpose()?,
+            disk: Function::block(disk, false),
+            iso: iso
+                .map(Disk::raw)
+                .transpose()?
+                .map(|d| Function::block(d, true)),
             net: net.map(Function::network),
             tablet: Tablet::new(),
         })
     }
 
-    pub fn flush(&self) -> Result<()> {
-        if let Device::Block(block) = &self.disk.device {
-            block.file.sync_all()?;
+    pub fn close(self) -> Result<()> {
+        if let Device::Block(block) = self.disk.device {
+            block.disk.close()?;
         }
         Ok(())
     }
@@ -145,13 +149,13 @@ pub(super) fn extract(bytes: &[u8], off: usize, n: u8) -> u32 {
 }
 
 impl Function {
-    pub fn block(file: File, ro: bool) -> Result<Self> {
-        let device = Device::Block(Block::new(file, ro)?);
-        Ok(Self::new(
+    pub fn block(disk: Disk, ro: bool) -> Self {
+        let device = Device::Block(Block::new(disk, ro));
+        Self::new(
             device,
             if ro { 0x11 } else { 0x10 },
             if ro { 11 } else { 10 },
-        ))
+        )
     }
     fn network(nic: Nic) -> Self {
         Self::new(Device::Net(nic), 0x12, NET_IRQ)
