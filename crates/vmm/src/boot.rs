@@ -209,12 +209,18 @@ pub fn load(m: &Machine, boot: &Boot) -> Result<()> {
         p[off..off + 4].copy_from_slice(&v.to_le_bytes());
     }
     // Linux screen_info: VESA linear XRGB8888 framebuffer.
+    let fb = m.ram.display;
     p[15] = 0x23;
-    for (off, v) in [(18, WIDTH), (20, HEIGHT), (22, 32), (36, WIDTH * 4)] {
+    for (off, v) in [
+        (18, fb.width),
+        (20, fb.height),
+        (22, 32),
+        (36, fb.width * 4),
+    ] {
         p[off..off + 2].copy_from_slice(&(v as u16).to_le_bytes());
     }
     p[24..28].copy_from_slice(&(FB_BASE as u32).to_le_bytes());
-    p[28..32].copy_from_slice(&(FB_LEN.div_ceil(65536) as u32).to_le_bytes());
+    p[28..32].copy_from_slice(&((fb.mapped_len / 65536) as u32).to_le_bytes());
     p[38..46].copy_from_slice(&[8, 16, 8, 8, 8, 0, 8, 24]);
     for (addr, len, kind) in [
         (0usize, 0x9f000, 1u32),

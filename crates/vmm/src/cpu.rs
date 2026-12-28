@@ -1,6 +1,6 @@
 //! The caller runs CPU 0 and owns all devices. Secondary processors run
 //! independently, synchronizing with CPU 0 only on port I/O and teardown.
-use crate::{Exit, Input, devices::Board, machine::Machine, topology};
+use crate::{DisplayState, Exit, Input, devices::Board, machine::Machine, topology};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     sync::{
@@ -38,7 +38,8 @@ pub fn run(
     m: &Machine,
     board: &mut Board,
     input: &Receiver<Input>,
-    present: &mut impl FnMut(Vec<u8>),
+    display: &DisplayState,
+    present: &mut impl FnMut(&mut Vec<u8>),
     ready: impl FnOnce(),
 ) -> Result<Exit> {
     let partition = &m.partition;
@@ -82,7 +83,7 @@ pub fn run(
             }
             drop(tx);
             ready();
-            let result = primary(m, board, input, present, stop, &requests);
+            let result = primary(m, board, input, display, present, stop, &requests);
             drop(stopping);
             // Also unblock workers waiting for a reply to queued requests.
             drop(requests);
@@ -125,13 +126,16 @@ fn primary(
     m: &Machine,
     b: &mut Board,
     rx: &Receiver<Input>,
-    present: &mut impl FnMut(Vec<u8>),
+    display: &DisplayState,
+    present: &mut impl FnMut(&mut Vec<u8>),
     stop: &AtomicBool,
     requests: &Receiver<Request>,
 ) -> Result<Exit> {
     let vp = m.partition.vp(0);
     let mut runner = vp.runner();
     let mut last = Instant::now();
+    let mut frame = Vec::new();
+    let mut visible = false;
     let mut requested = false;
     let mut halted = false;
     while !stop.load(Ordering::Acquire) {
@@ -148,10 +152,24 @@ fn primary(
         if let Some(exit) = b.exit {
             return Ok(exit);
         }
-        if last.elapsed() >= Duration::from_millis(50) {
-            present(m.ram.frame());
-            last = Instant::now();
+        if display.tablet_ready.load(Ordering::Relaxed) != b.pci.tablet.ready() {
+            display
+                .tablet_ready
+                .store(b.pci.tablet.ready(), Ordering::Release);
         }
+        let active = display.visible.load(Ordering::Relaxed);
+        let interval = if active {
+            Duration::from_nanos(1_000_000_000 / 30)
+        } else {
+            Duration::from_secs(1)
+        };
+        if (active && !visible) || last.elapsed() >= interval {
+            last = Instant::now();
+            tracing::trace!(visible = active, "sampling framebuffer");
+            m.ram.frame(&mut frame);
+            present(&mut frame);
+        }
+        visible = active;
         if let Some(irq) = b.next(&m.ram)? {
             if !requested {
                 let (flags, state, pending) =

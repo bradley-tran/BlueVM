@@ -22,6 +22,51 @@ const HASH: &str = "99e40aa5a1602454f28042a1199852e90c283182f29ba3736cb4f3f0fe17
 pub const DISK: &str = "disk.raw";
 pub const LOG: &str = "serial.log";
 pub const ERROR: &str = "last-error.txt";
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Resolution {
+    #[default]
+    #[serde(rename = "1280x720")]
+    Hd,
+    #[serde(rename = "1600x900")]
+    HdPlus,
+    #[serde(rename = "1920x1080")]
+    FullHd,
+}
+
+impl Resolution {
+    pub const ALL: [Self; 3] = [Self::Hd, Self::HdPlus, Self::FullHd];
+
+    pub fn dimensions(self) -> (usize, usize) {
+        match self {
+            Self::Hd => (1280, 720),
+            Self::HdPlus => (1600, 900),
+            Self::FullHd => (1920, 1080),
+        }
+    }
+}
+impl std::fmt::Display for Resolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (width, height) = self.dimensions();
+        write!(f, "{width}x{height}")
+    }
+}
+impl std::str::FromStr for Resolution {
+    type Err = &'static str;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|r| r.to_string() == s)
+            .ok_or("choose 1280x720, 1600x900 or 1920x1080")
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Resources {
+    pub cpus: u32,
+    pub memory_mib: u32,
+    pub resolution: Resolution,
+}
+
 pub const DEFAULT_CPUS: u32 = 2;
 pub const MAX_CPUS: u32 = 8;
 
@@ -67,25 +112,32 @@ pub struct Vm {
     #[serde(default = "legacy_cpus")]
     pub cpus: u32,
     pub memory_mib: u32,
+    #[serde(default)]
+    pub resolution: Resolution,
     pub disk_gib: u32,
     pub iso: PathBuf,
     pub installed: bool,
     #[serde(default = "Network::offline")]
     pub network: Network,
 }
+pub fn validate_name(name: &str) -> Result<()> {
+    ensure!(!name.is_empty(), "Enter a VM name.");
+    ensure!(name.len() <= 64, "Choose a shorter name (up to 64 bytes).");
+    ensure!(
+        name.trim() == name
+            && !name.chars().any(char::is_control)
+            && !name.starts_with('-')
+            && name.parse::<Uuid>().is_err(),
+        "Avoid leading dashes, surrounding spaces, control characters and UUIDs."
+    );
+    Ok(())
+}
+
 impl Vm {
     fn validate(&self) -> Result<()> {
         ensure!(self.version == 1, "unsupported VM configuration version");
         self.network.validate()?;
-        ensure!(
-            !self.name.trim().is_empty()
-                && self.name.trim() == self.name
-                && self.name.len() <= 64
-                && !self.name.chars().any(char::is_control)
-                && !self.name.starts_with('-')
-                && self.name.parse::<Uuid>().is_err(),
-            "use a short name without leading dashes or surrounding whitespace"
-        );
+        validate_name(&self.name)?;
         ensure!(
             (1..=MAX_CPUS).contains(&self.cpus),
             "choose 1–{MAX_CPUS} vCPUs"
@@ -247,8 +299,7 @@ impl Library {
         &self,
         name: String,
         iso: PathBuf,
-        cpus: u32,
-        memory_mib: u32,
+        resources: Resources,
         disk_gib: u32,
         network: Network,
     ) -> Result<Vm> {
@@ -256,8 +307,9 @@ impl Library {
             version: 1,
             id: Uuid::new_v4(),
             name,
-            cpus,
-            memory_mib,
+            cpus: resources.cpus,
+            memory_mib: resources.memory_mib,
+            resolution: resources.resolution,
             disk_gib,
             iso: iso.canonicalize().context("locate Debian ISO")?,
             installed: false,
@@ -327,10 +379,16 @@ impl Library {
         lease.save()?;
         Ok(lease.vm)
     }
-    pub fn set_resources(&self, id: Uuid, cpus: Option<u32>, memory: Option<u32>) -> Result<Vm> {
+    pub fn set_resources(
+        &self,
+        id: Uuid,
+        cpus: Option<u32>,
+        memory: Option<u32>,
+        resolution: Option<Resolution>,
+    ) -> Result<Vm> {
         ensure!(
-            cpus.is_some() || memory.is_some(),
-            "specify CPU count or memory"
+            cpus.is_some() || memory.is_some() || resolution.is_some(),
+            "specify CPU count, memory or resolution"
         );
         let mut lease = self.acquire(id)?;
         if let Some(n) = cpus {
@@ -339,21 +397,24 @@ impl Library {
         if let Some(mib) = memory {
             lease.vm.memory_mib = mib;
         }
+        if let Some(r) = resolution {
+            lease.vm.resolution = r;
+        }
         lease.save()?;
         Ok(lease.vm)
     }
     pub fn settings(
         &self,
         id: Uuid,
-        cpus: u32,
-        memory: u32,
+        resources: Resources,
         iso: Option<PathBuf>,
         network: Network,
     ) -> Result<()> {
         let mut lease = self.acquire(id)?;
         lease.vm.network = network;
-        lease.vm.cpus = cpus;
-        lease.vm.memory_mib = memory;
+        lease.vm.cpus = resources.cpus;
+        lease.vm.memory_mib = resources.memory_mib;
+        lease.vm.resolution = resources.resolution;
         if let Some(path) = iso {
             let path = path.canonicalize()?;
             verified_iso(&path)?;
@@ -427,6 +488,7 @@ mod tests {
             name: "Test".into(),
             cpus: DEFAULT_CPUS,
             memory_mib: 4096,
+            resolution: Resolution::FullHd,
             disk_gib: 32,
             iso: "missing.iso".into(),
             installed: false,
@@ -436,6 +498,15 @@ mod tests {
         vm.validate()?;
         let mut legacy = serde_json::to_value(&vm)?;
         assert_eq!(legacy["cpus"], 2);
+        assert_eq!(legacy["resolution"], "1920x1080");
+        legacy.as_object_mut().unwrap().remove("resolution");
+        let v03: Vm = serde_json::from_value(legacy.clone())?;
+        assert_eq!(v03.resolution, Resolution::Hd);
+        for r in Resolution::ALL {
+            assert_eq!(r.to_string().parse::<Resolution>(), Ok(r));
+            assert_eq!(serde_json::to_value(r)?, r.to_string());
+        }
+        assert!(serde_json::from_str::<Resolution>(r#""0x0""#).is_err());
         legacy.as_object_mut().unwrap().remove("cpus");
         let v02: Vm = serde_json::from_value(legacy.clone())?;
         assert_eq!(v02.cpus, 1);
@@ -450,8 +521,24 @@ mod tests {
         assert!(lib.delete(id).is_err());
         assert!(lib.acquire(id).is_err());
         assert!(lib.configure_network(id, NetworkMode::Off, None).is_err());
-        assert!(lib.settings(id, 2, 3072, None, Network::offline()).is_err());
-        assert!(lib.set_resources(id, Some(1), None).is_err());
+        assert!(
+            lib.settings(
+                id,
+                Resources {
+                    cpus: 2,
+                    memory_mib: 3072,
+                    resolution: Resolution::HdPlus
+                },
+                None,
+                Network::offline()
+            )
+            .is_err()
+        );
+        assert!(lib.set_resources(id, Some(1), None, None).is_err());
+        assert!(
+            lib.set_resources(id, None, None, Some(Resolution::Hd))
+                .is_err()
+        );
         let disk = lease.disk()?;
         assert!(lease.disk().is_err());
         drop(disk);
@@ -461,22 +548,37 @@ mod tests {
             mode: NetworkMode::Nat,
             forwards: vec![rule],
         };
-        lib.settings(id, 3, 3072, None, network.clone())?;
+        lib.settings(
+            id,
+            Resources {
+                cpus: 3,
+                memory_mib: 3072,
+                resolution: Resolution::HdPlus,
+            },
+            None,
+            network.clone(),
+        )?;
         assert_eq!(lib.get(id)?.cpus, 3);
-        assert!(lib.set_resources(id, None, None).is_err());
+        assert!(lib.set_resources(id, None, None, None).is_err());
         for n in [0, 9, u32::MAX] {
-            assert!(lib.set_resources(id, Some(n), Some(4096)).is_err());
+            assert!(lib.set_resources(id, Some(n), Some(4096), None).is_err());
         }
-        assert!(lib.set_resources(id, Some(8), Some(1024)).is_err());
+        assert!(lib.set_resources(id, Some(8), Some(1024), None).is_err());
         let unchanged = lib.get(id)?;
         assert_eq!((unchanged.cpus, unchanged.memory_mib), (3, 3072));
         for n in 1..=8 {
-            let updated = lib.set_resources(id, Some(n), None)?;
+            let updated = lib.set_resources(id, Some(n), None, None)?;
             assert_eq!((updated.cpus, updated.memory_mib), (n, 3072));
         }
-        assert_eq!(lib.set_resources(id, None, Some(8192))?.cpus, 8);
-        let updated = lib.set_resources(id, Some(5), Some(3072))?;
+        assert_eq!(lib.set_resources(id, None, Some(8192), None)?.cpus, 8);
+        let updated = lib.set_resources(id, Some(5), Some(3072), None)?;
         assert_eq!((updated.cpus, updated.memory_mib), (5, 3072));
+        assert_eq!(updated.resolution, Resolution::HdPlus);
+        let updated = lib.set_resources(id, None, None, Some(Resolution::FullHd))?;
+        assert_eq!(
+            (updated.cpus, updated.memory_mib, updated.resolution),
+            (5, 3072, Resolution::FullHd)
+        );
         assert_eq!(lib.get(id)?.network, network);
         lib.configure_network(id, NetworkMode::Off, None)?;
         assert_eq!(lib.get(id)?.network.forwards, vec![rule]);

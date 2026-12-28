@@ -1,5 +1,12 @@
 # Revision history of BlueVM
 
+## 0.4.0 -- 2026-12-20
+
+- Choose a 1280×720, 1600×900 or 1920×1080 desktop in the manager or with `create --resolution` and `set --resolution`. Existing VMs keep 1280×720.
+- Move the mouse between Windows and Debian with a virtio-input tablet. Click to focus the keyboard and press Right Ctrl to release it. Captured PS/2 input remains available.
+- Toggle fullscreen with Right Ctrl + F. The console targets 30 fps when open and samples once per second when closed.
+- Search the redesigned VM library, open a running guest from its preview, and edit grouped settings with inline validation.
+
 ## 0.3.0 -- 2026-12-19
 
 - Run Debian with 1–8 vCPUs. New VMs default to two. Existing VMs keep one until edited.

@@ -1,6 +1,7 @@
 use anyhow::{Result, ensure};
 use bluevm_core::{
-    DEFAULT_CPUS, ERROR, Forward, Library, MAX_CPUS, Network, NetworkMode, Vm,
+    DEFAULT_CPUS, ERROR, Forward, Library, MAX_CPUS, Network, NetworkMode, Resolution, Resources,
+    Vm,
     control::{self, Action},
     cpu_warning,
 };
@@ -35,6 +36,9 @@ enum Command {
         /// RAM in MiB.
         #[arg(long, default_value_t = 4096)]
         memory: u32,
+        /// Guest desktop resolution (1280x720, 1600x900 or 1920x1080).
+        #[arg(long, default_value_t = Resolution::default())]
+        resolution: Resolution,
         /// Sparse disk capacity in GiB.
         #[arg(long, default_value_t = 32)]
         disk: u32,
@@ -45,15 +49,18 @@ enum Command {
         #[arg(long, value_name = "HOST:GUEST")]
         forward: Vec<Forward>,
     },
-    /// Change CPU count and/or RAM on a stopped VM.
+    /// Change CPU count, RAM or display resolution on a stopped VM.
     Set {
         name: String,
         /// Number of virtual CPUs (1–8).
-        #[arg(long, required_unless_present = "memory", value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
+        #[arg(long, required_unless_present_any = ["memory","resolution"], value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
         cpus: Option<u32>,
         /// RAM in MiB.
         #[arg(long)]
         memory: Option<u32>,
+        /// Guest desktop resolution (1280x720, 1600x900 or 1920x1080).
+        #[arg(long)]
+        resolution: Option<Resolution>,
     },
     /// Change a stopped VM's network. Omitted forwarding rules are preserved.
     Network {
@@ -135,6 +142,7 @@ fn show(lib: &Library, vm: &Vm, json: bool) {
         lib.dir(vm.id).display(),
         vm.iso.display()
     );
+    println!("Display    {}", vm.resolution);
     println!("Network    {}", vm.network.mode);
     for rule in &vm.network.forwards {
         let status = if vm.network.mode == NetworkMode::Off {
@@ -167,6 +175,7 @@ async fn execute(args: Args) -> Result<()> {
             iso,
             cpus,
             memory,
+            resolution,
             disk,
             network,
             forward,
@@ -174,8 +183,11 @@ async fn execute(args: Args) -> Result<()> {
             let vm = lib.create(
                 name,
                 iso,
-                cpus,
-                memory,
+                Resources {
+                    cpus,
+                    memory_mib: memory,
+                    resolution,
+                },
                 disk,
                 Network {
                     mode: network,
@@ -184,8 +196,13 @@ async fn execute(args: Args) -> Result<()> {
             )?;
             show(&lib, &vm, json)
         }
-        Command::Set { name, cpus, memory } => {
-            let vm = lib.set_resources(lib.find(&name)?.id, cpus, memory)?;
+        Command::Set {
+            name,
+            cpus,
+            memory,
+            resolution,
+        } => {
+            let vm = lib.set_resources(lib.find(&name)?.id, cpus, memory, resolution)?;
             show(&lib, &vm, json)
         }
         Command::Network {
@@ -212,12 +229,12 @@ async fn execute(args: Args) -> Result<()> {
                 )
             } else {
                 println!(
-                    "{:<28} {:<10} {:>5} {:>9} {:>9}   ID",
-                    "NAME", "STATE", "vCPUs", "RAM/MiB", "DISK/GiB"
+                    "{:<28} {:<10} {:>5} {:>9} {:>9} {:>10}   ID",
+                    "NAME", "STATE", "vCPUs", "RAM/MiB", "DISK/GiB", "DISPLAY"
                 );
                 for vm in machines {
                     println!(
-                        "{:<28} {:<10} {:>5} {:>9} {:>9}   {}",
+                        "{:<28} {:<10} {:>5} {:>9} {:>9} {:>10}   {}",
                         vm.name,
                         if lib.busy(vm.id) {
                             "running"
@@ -227,6 +244,7 @@ async fn execute(args: Args) -> Result<()> {
                         vm.cpus,
                         vm.memory_mib,
                         vm.disk_gib,
+                        vm.resolution.to_string(),
                         vm.id
                     );
                 }
@@ -368,6 +386,37 @@ mod tests {
             }
         ));
         assert!(parse(&["set", "vm"]).is_err());
+        assert!(matches!(
+            parse(&["set", "vm", "--resolution", "1600x900"])
+                .unwrap()
+                .command,
+            Command::Set {
+                resolution: Some(Resolution::HdPlus),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&[
+                "set",
+                "vm",
+                "--resolution",
+                "1920x1080",
+                "--cpus",
+                "2",
+                "--memory",
+                "4096"
+            ])
+            .unwrap()
+            .command,
+            Command::Set {
+                resolution: Some(Resolution::FullHd),
+                cpus: Some(2),
+                memory: Some(4096),
+                ..
+            }
+        ));
+        assert!(parse(&["set", "vm", "--resolution", "1920x1200"]).is_err());
+        assert!(parse(&["create", "vm", "--iso", "x", "--resolution", "invalid"]).is_err());
         for bad in ["0", "9", "-1", "2.5"] {
             assert!(parse(&["set", "vm", "--cpus", bad]).is_err());
             assert!(parse(&["create", "vm", "--iso", "x", "--cpus", bad]).is_err());

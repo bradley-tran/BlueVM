@@ -1,10 +1,11 @@
-//! Legacy virtio PCI transport. Fixed slots keep device identity stable
+//! PCI bus and legacy virtio block/network transport. Fixed slots keep device identity stable
 //! when the ISO or the network adapter is absent.
 use super::{
     block::Block,
     machine::Ram,
     net::Nic,
     queue::{Q, Queue},
+    tablet::{IRQ, Tablet},
 };
 use anyhow::Result;
 use std::fs::File;
@@ -20,6 +21,7 @@ pub struct Pci {
     disk: Function,
     iso: Option<Function>,
     net: Option<Function>,
+    pub tablet: Tablet,
 }
 
 enum Device {
@@ -46,6 +48,7 @@ impl Pci {
             disk: Function::block(disk, false)?,
             iso: iso.map(|f| Function::block(f, true)).transpose()?,
             net: net.map(Function::network),
+            tablet: Tablet::new(),
         })
     }
 
@@ -57,7 +60,7 @@ impl Pci {
     }
 
     pub fn elcr_low(&self) -> u8 {
-        if self.net.is_some() { 1 << NET_IRQ } else { 0 }
+        (1 << IRQ) | if self.net.is_some() { 1 << NET_IRQ } else { 0 }
     }
 
     pub fn poll_network(&mut self, ram: &Ram) -> Result<Option<u8>> {
@@ -102,6 +105,9 @@ impl Pci {
                 cfg[11] = 6;
                 extract(&cfg, offset, width)
             } else {
+                if dev == 4 {
+                    return Ok(self.tablet.pci(ram, offset, width, write));
+                }
                 let function = match dev {
                     1 => Some(&mut self.disk),
                     2 => self.iso.as_mut(),
@@ -111,6 +117,9 @@ impl Pci {
                 function.map_or(u32::MAX, |f| f.pci(offset, width, write))
             };
             return Ok((data, None));
+        }
+        if let Some(off) = self.tablet.offset(port) {
+            return Ok(self.tablet.io(ram, off, width, write));
         }
         for f in [Some(&mut self.disk), self.iso.as_mut(), self.net.as_mut()]
             .into_iter()
@@ -127,7 +136,7 @@ impl Pci {
     }
 }
 
-fn extract(bytes: &[u8], off: usize, n: u8) -> u32 {
+pub(super) fn extract(bytes: &[u8], off: usize, n: u8) -> u32 {
     let mut buf = [0; 4];
     if let Some(slice) = bytes.get(off..off + n as usize) {
         buf[..n as usize].copy_from_slice(slice);

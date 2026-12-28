@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
+use bluevm_core::Resolution;
 use std::{
     ptr::NonNull,
     sync::atomic::{AtomicU8, AtomicU16, AtomicU32, Ordering},
@@ -14,9 +15,24 @@ use windows_sys::Win32::System::Memory::{
 pub const LOW_LIMIT: usize = 0xc000_0000;
 pub const HIGH_BASE: usize = 0x1_0000_0000;
 pub const FB_BASE: usize = 0xd000_0000;
-pub const WIDTH: usize = 1280;
-pub const HEIGHT: usize = 720;
-pub const FB_LEN: usize = WIDTH * HEIGHT * 4;
+#[derive(Clone, Copy)]
+pub struct Framebuffer {
+    pub width: usize,
+    pub height: usize,
+    pub mapped_len: usize,
+}
+impl Framebuffer {
+    pub fn new(mode: Resolution) -> Self {
+        let (width, height) = mode.dimensions();
+        // VESA reports the aperture in 64 KiB units. Back the entire region,
+        // including padding beyond the last visible row.
+        Self {
+            width,
+            height,
+            mapped_len: (width * height * 4).next_multiple_of(65536),
+        }
+    }
+}
 
 pub fn doctor() -> Result<()> {
     ensure!(
@@ -65,15 +81,21 @@ fn partition(cpus: u32) -> Result<Partition> {
 pub struct Ram {
     base: NonNull<u8>,
     pub len: usize,
+    pub display: Framebuffer,
 }
 impl Ram {
+    #[cfg(test)]
     pub(crate) fn new(len: usize) -> Result<Self> {
+        Self::with_display(len, Resolution::default())
+    }
+    fn with_display(len: usize, mode: Resolution) -> Result<Self> {
+        let display = Framebuffer::new(mode);
         ensure!(len.is_multiple_of(4096), "RAM length must be page aligned");
         // SAFETY: Windows returns a private, zeroed, page-aligned allocation.
         let ptr = unsafe {
             VirtualAlloc(
                 std::ptr::null(),
-                len + FB_LEN,
+                len + display.mapped_len,
                 MEM_RESERVE | MEM_COMMIT,
                 PAGE_READWRITE,
             )
@@ -81,6 +103,7 @@ impl Ram {
         Ok(Self {
             base: NonNull::new(ptr.cast()).context("insufficient memory for VM")?,
             len,
+            display,
         })
     }
     fn map(&self, p: &Partition) -> Result<()> {
@@ -88,7 +111,7 @@ impl Ram {
         for (offset, addr, size, access) in [
             (0, 0, low, 7),
             (low, HIGH_BASE, self.len - low, 7),
-            (self.len, FB_BASE, FB_LEN, 3),
+            (self.len, FB_BASE, self.display.mapped_len, 3),
         ] {
             if size != 0 {
                 // SAFETY: Machine drops the partition before freeing the backing storage.
@@ -158,20 +181,17 @@ impl Ram {
         self.get(addr, &mut bytes)?;
         Ok(bytes)
     }
-    pub fn frame(&self) -> Vec<u8> {
+    pub fn frame(&self, frame: &mut Vec<u8>) {
+        let count = self.display.width * self.display.height;
         // SAFETY: the page-aligned framebuffer follows RAM in the allocation.
         let pixels = unsafe {
-            std::slice::from_raw_parts(
-                self.base.as_ptr().add(self.len).cast::<AtomicU32>(),
-                WIDTH * HEIGHT,
-            )
+            std::slice::from_raw_parts(self.base.as_ptr().add(self.len).cast::<AtomicU32>(), count)
         };
-        let mut frame = vec![0; FB_LEN];
+        frame.resize(count * 4, 0);
         for (px, src) in frame.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
             let [b, g, r, _] = src.load(Ordering::Relaxed).to_le_bytes();
             *px = [r, g, b, 255];
         }
-        frame
     }
 }
 impl Drop for Ram {
@@ -189,9 +209,9 @@ pub struct Machine {
     pub cpus: u32,
 }
 impl Machine {
-    pub fn new(mib: u32, cpus: u32) -> Result<Self> {
+    pub fn new(mib: u32, cpus: u32, mode: Resolution) -> Result<Self> {
         ensure!((8..=16384).contains(&mib), "invalid RAM size");
-        let ram = Ram::new((mib as usize) << 20)?;
+        let ram = Ram::with_display((mib as usize) << 20, mode)?;
         let partition = partition(cpus).with_context(|| {
             format!("WHP could not configure {cpus} vCPU(s). Check virtualization support or try fewer vCPUs")
         })?;
@@ -248,7 +268,7 @@ impl Machine {
 
 pub fn smoke_test() -> Result<()> {
     doctor()?;
-    let m = Machine::new(8, 1)?;
+    let m = Machine::new(8, 1, Resolution::default())?;
     // mov dx,COM1 ; mov al,'B' ; out dx,al ; hlt
     m.ram
         .put(0x10000, &[0x66, 0xba, 0xf8, 3, 0xb0, b'B', 0xee, 0xf4])?;
@@ -289,12 +309,22 @@ mod tests {
     }
     #[test]
     fn framebuffer_snapshot() {
-        let ram = Ram::new(8 << 20).unwrap();
-        // SAFETY: this test owns the aligned framebuffer, with no WHP mappings.
-        unsafe { AtomicU32::from_ptr(ram.base.as_ptr().add(ram.len).cast()) }
-            .store(0x01234567, Ordering::Relaxed);
-        let frame = ram.frame();
-        assert_eq!(frame.len(), FB_LEN);
-        assert_eq!(&frame[..8], &[0x23, 0x45, 0x67, 255, 0, 0, 0, 255]);
+        let mut frame = Vec::new();
+        for mode in Resolution::ALL {
+            let ram = Ram::with_display(8 << 20, mode).unwrap();
+            let (w, h) = mode.dimensions();
+            assert_eq!(ram.display.mapped_len, (w * h * 4).next_multiple_of(65536));
+            assert!(ram.read::<1>(FB_BASE as u64).is_err());
+            // SAFETY: this test owns the aligned framebuffer, with no WHP mappings.
+            unsafe { AtomicU32::from_ptr(ram.base.as_ptr().add(ram.len).cast()) }
+                .store(0x01234567, Ordering::Relaxed);
+            // SAFETY: the final visible pixel is inside this test allocation.
+            unsafe { AtomicU32::from_ptr(ram.base.as_ptr().add(ram.len + w * h * 4 - 4).cast()) }
+                .store(0x00abcdef, Ordering::Relaxed);
+            ram.frame(&mut frame);
+            assert_eq!(frame.len(), w * h * 4);
+            assert_eq!(&frame[frame.len() - 4..], &[0xab, 0xcd, 0xef, 255]);
+            assert_eq!(&frame[..8], &[0x23, 0x45, 0x67, 255, 0, 0, 0, 255]);
+        }
     }
 }

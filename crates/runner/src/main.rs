@@ -2,22 +2,51 @@
 mod console;
 use anyhow::{Context, Result, ensure};
 use bluevm_core::{
-    ERROR, Library, Uuid,
+    ERROR, Library, Resolution, Uuid,
     control::{self, Action},
 };
-use bluevm_vmm::{Exit, Input, WIDTH};
+use bluevm_vmm::{DisplayState, Exit, Input};
+use bytes::Bytes;
 use std::{
     fs::{self, File},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::Duration,
 };
 
+// Return the storage only when the preview and iced have both released it.
+// The VM thread never waits for the renderer, even when the console is closed.
+struct Pixels(Vec<u8>, mpsc::SyncSender<Vec<u8>>);
+impl AsRef<[u8]> for Pixels {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl Drop for Pixels {
+    fn drop(&mut self) {
+        let _ = self.1.try_send(std::mem::take(&mut self.0));
+    }
+}
+
+fn preview(mode: Resolution, frame: &[u8]) -> Vec<u8> {
+    let (w, h) = mode.dimensions();
+    let mut pixels = Vec::with_capacity(320 * 180 * 4);
+    for row in frame.chunks_exact(w * 4).step_by(h / 180) {
+        for pixel in row.as_chunks::<4>().0.iter().step_by(w / 320) {
+            pixels.extend_from_slice(pixel);
+        }
+    }
+    pixels
+}
+
 struct Shared {
-    frame: Mutex<Option<Arc<Vec<u8>>>>,
+    resolution: Resolution,
+    display: DisplayState,
+    boot: AtomicU64,
+    frame: Mutex<Option<Bytes>>,
     show: AtomicBool,
     ready: AtomicBool,
     done: AtomicBool,
@@ -41,15 +70,10 @@ impl Shared {
                 self.tx.send(Input::Shutdown)?;
             }
             Action::Preview => {
-                let mut pixels = Vec::with_capacity(320 * 180 * 4);
-                if let Some(frame) = self.frame.lock().unwrap().as_ref() {
-                    for row in frame.as_chunks::<{ WIDTH * 4 }>().0.iter().step_by(4) {
-                        for pixel in row.as_chunks::<4>().0.iter().step_by(4) {
-                            pixels.extend_from_slice(pixel)
-                        }
-                    }
-                }
-                return Ok(pixels);
+                let frame = self.frame.lock().unwrap().clone();
+                return Ok(frame
+                    .map(|f| preview(self.resolution, &f))
+                    .unwrap_or_default());
             }
         }
         Ok(Vec::new())
@@ -70,6 +94,9 @@ fn run() -> Result<()> {
     bluevm_core::log_to(Mutex::new(File::create(dir.join("runner.log"))?));
     let (tx, rx) = mpsc::channel();
     let state = Arc::new(Shared {
+        resolution: lease.vm.resolution,
+        display: DisplayState::default(),
+        boot: 0.into(),
         frame: Mutex::new(None),
         show: false.into(),
         ready: false.into(),
@@ -102,24 +129,35 @@ fn run() -> Result<()> {
         let _completion = Completion(worker.clone());
         let result = (|| {
             let network = bluevm_vmm::NetworkSession::new(&lease.vm)?;
+            let (recycle, pool) = mpsc::sync_channel(3);
             loop {
                 let exit = bluevm_vmm::run(
                     &mut lease,
                     &network,
                     &rx,
+                    &worker.display,
                     |frame| {
-                        // Keep one latest frame. A static desktop should not
-                        // trigger a fresh texture upload on every UI tick.
                         let mut slot = worker.frame.lock().unwrap();
-                        if slot.as_deref() != Some(&frame) {
-                            *slot = Some(Arc::new(frame));
+                        if slot.as_deref() != Some(frame.as_slice()) {
+                            *slot = Some(Bytes::from_owner(Pixels(
+                                std::mem::take(frame),
+                                recycle.clone(),
+                            )));
+                            *frame = pool.try_recv().unwrap_or_default();
                         }
                     },
-                    || worker.ready.store(true, Ordering::Release),
+                    || {
+                        worker.boot.fetch_add(1, Ordering::Release);
+                        worker.ready.store(true, Ordering::Release);
+                    },
                 )?;
                 worker.ready.store(false, Ordering::Release);
                 let restart = worker.restart.swap(false, Ordering::AcqRel);
                 if exit == Exit::Off && !restart {
+                    break;
+                }
+                *worker.frame.lock().unwrap() = None;
+                if rx.try_iter().any(|event| matches!(event, Input::Force)) {
                     break;
                 }
                 tracing::info!("rebooting");
@@ -165,4 +203,30 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preview_preserves_protocol() {
+        for mode in Resolution::ALL {
+            let (w, h) = mode.dimensions();
+            let mut data = vec![0; w * h * 4];
+            let set = |data: &mut [u8], x, y, v| data[(y * w + x) * 4] = v;
+            set(&mut data, 0, 0, 1);
+            set(&mut data, w / 2, h / 2, 2);
+            set(&mut data, w - w / 320, h - h / 180, 3);
+            let result = preview(mode, &data);
+            assert_eq!(result.len(), 320 * 180 * 4);
+            assert_eq!(
+                (
+                    result[0],
+                    result[(90 * 320 + 160) * 4],
+                    result[result.len() - 4]
+                ),
+                (1, 2, 3)
+            );
+        }
+    }
 }

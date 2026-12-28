@@ -4,7 +4,7 @@ mod tests;
 mod view;
 use anyhow::{Context, Result};
 use bluevm_core::{
-    DEFAULT_CPUS, Forward, Library, Network, NetworkMode, Uuid, Vm,
+    DEFAULT_CPUS, Forward, Library, Network, NetworkMode, Resolution, Resources, Uuid, Vm,
     control::{self, Action},
 };
 use iced::{Subscription, Task, Theme, widget::image};
@@ -70,11 +70,29 @@ struct Form {
     iso: String,
     cpus: u32,
     ram: String,
+    resolution: Resolution,
     disk: String,
     mode: NetworkMode,
     forwards: Vec<(String, String)>,
 }
 impl Form {
+    fn resources(&self) -> Result<Resources> {
+        let memory_mib = self.ram.parse().context("Enter memory in MiB")?;
+        anyhow::ensure!(
+            (2048..=16384).contains(&memory_mib),
+            "Choose 2048–16384 MiB."
+        );
+        Ok(Resources {
+            cpus: self.cpus,
+            memory_mib,
+            resolution: self.resolution,
+        })
+    }
+    fn disk_size(&self) -> Result<u32> {
+        let disk = self.disk.parse().context("Enter disk size in GiB")?;
+        anyhow::ensure!((16..=1024).contains(&disk), "Choose 16–1024 GiB.");
+        Ok(disk)
+    }
     fn network(&self) -> Result<Network> {
         let network = Network {
             mode: self.mode,
@@ -98,6 +116,7 @@ impl Default for Form {
             iso: String::new(),
             cpus: DEFAULT_CPUS,
             ram: "4096".into(),
+            resolution: Resolution::default(),
             disk: "32".into(),
             mode: NetworkMode::Nat,
             forwards: vec![],
@@ -109,6 +128,7 @@ struct App {
     appearance: Appearance,
     items: Vec<Item>,
     selection: Option<Uuid>,
+    search: String,
     form: Form,
     preview: Option<image::Handle>,
     pending: bool,
@@ -122,12 +142,14 @@ enum Msg {
     Refresh,
     Loaded(Result<Vec<Item>, String>),
     Select(Uuid),
+    Search(String),
     Preview(Uuid, Option<image::Handle>),
     Navigate(Page),
     Theme(Appearance),
     Name(String),
     Iso(String),
     Cpus(u32),
+    Resolution(Resolution),
     Ram(String),
     Disk(String),
     Network(NetworkMode),
@@ -160,6 +182,7 @@ impl App {
             appearance: Appearance::System,
             items: vec![],
             selection: None,
+            search: String::new(),
             form: Form::default(),
             preview: None,
             pending: false,
@@ -176,6 +199,25 @@ impl App {
                 Task::perform(blocking(control::doctor), |r| Msg::Host(r.err())),
             ]),
         )
+    }
+    fn matching(&self) -> impl Iterator<Item = &Item> {
+        let needle = self.search.trim().to_lowercase();
+        self.items
+            .iter()
+            .filter(move |i| i.vm.name.to_lowercase().contains(&needle))
+    }
+    fn name_error(&self) -> Option<String> {
+        if let Err(e) = bluevm_core::validate_name(&self.form.name) {
+            return Some(e.to_string());
+        }
+        if self
+            .items
+            .iter()
+            .any(|i| i.vm.name.to_lowercase() == self.form.name.to_lowercase())
+        {
+            return Some("A VM with this name already exists.".into());
+        }
+        None
     }
     fn selected(&self) -> Option<&Item> {
         self.items.iter().find(|i| Some(i.vm.id) == self.selection)
@@ -242,11 +284,20 @@ impl App {
                     self.preview = None
                 }
             }
-            Msg::Preview(id, frame) if Some(id) == self.selection => self.preview = frame,
+            Msg::Preview(id, frame)
+                if self.page == Page::Home
+                    && Some(id) == self.selection
+                    && self.selected().is_some_and(|i| i.running) =>
+            {
+                self.preview = frame
+            }
             Msg::Completed(result) => {
                 self.pending = false;
                 match result {
                     Ok((id, note)) => {
+                        if self.page == Page::Create {
+                            self.search.clear();
+                        }
                         self.selection = Some(id);
                         self.page = Page::Home;
                         self.notice = Some(note);
@@ -260,6 +311,7 @@ impl App {
                 return self.update(Msg::Refresh);
             }
             _ if self.pending => return Task::none(),
+            Msg::Search(s) => self.search = s,
             Msg::Select(id) => {
                 self.selection = Some(id);
                 self.preview = None;
@@ -283,6 +335,7 @@ impl App {
                         iso: i.vm.iso.display().to_string(),
                         cpus: i.vm.cpus,
                         ram: i.vm.memory_mib.to_string(),
+                        resolution: i.vm.resolution,
                         disk: i.vm.disk_gib.to_string(),
                         mode: i.vm.network.mode,
                         forwards: i
@@ -298,6 +351,7 @@ impl App {
             Msg::Name(v) => self.form.name = v,
             Msg::Iso(v) => self.form.iso = v,
             Msg::Cpus(v) => self.form.cpus = v,
+            Msg::Resolution(r) => self.form.resolution = r,
             Msg::Ram(v) => self.form.ram = v,
             Msg::Disk(v) => self.form.disk = v,
             Msg::Network(mode) => self.form.mode = mode,
@@ -332,7 +386,9 @@ impl App {
                     self.form = Form::default();
                     self.page = Page::Create
                 }
-                self.form.iso = path.display().to_string();
+                if self.page == Page::Create || self.selected().is_some_and(|i| !i.vm.installed) {
+                    self.form.iso = path.display().to_string();
+                }
             }
             Msg::Submit | Msg::Control(_) | Msg::Start => {
                 let id = self.selection;
@@ -357,12 +413,13 @@ impl App {
                                 let lib = Library::open()?;
                                 if page == Page::Create {
                                     let network = form.network()?;
+                                    let resources = form.resources()?;
+                                    let disk = form.disk_size()?;
                                     let vm = lib.create(
                                         form.name,
                                         form.iso.into(),
-                                        form.cpus,
-                                        form.ram.parse().context("Enter memory in MiB")?,
-                                        form.disk.parse().context("Enter disk size in GiB")?,
+                                        resources,
+                                        disk,
                                         network,
                                     )?;
                                     return Ok((
@@ -376,15 +433,10 @@ impl App {
                                     Ok((id, "VM and disk deleted.".into()))
                                 } else {
                                     let network = form.network()?;
+                                    let resources = form.resources()?;
                                     let iso = PathBuf::from(form.iso);
                                     let changed = lib.get(id)?.iso != iso;
-                                    lib.settings(
-                                        id,
-                                        form.cpus,
-                                        form.ram.parse()?,
-                                        changed.then_some(iso),
-                                        network,
-                                    )?;
+                                    lib.settings(id, resources, changed.then_some(iso), network)?;
                                     Ok((id, "Settings saved.".into()))
                                 }
                             })
