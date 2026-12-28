@@ -99,8 +99,7 @@ impl Ring {
         Ok(())
     }
     fn publish(&self, ram: &Ram) -> Result<bool> {
-        ram.store_index(self.used + 2, self.last)?;
-        Ok(u16::from_le_bytes(ram.read(self.avail)?) & 1 == 0)
+        crate::virtio::publish(ram, self.used, self.avail, self.last)
     }
 }
 

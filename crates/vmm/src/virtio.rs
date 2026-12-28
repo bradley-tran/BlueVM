@@ -7,6 +7,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{Ordering, fence};
 
 pub const VIRTIO_RING_F_INDIRECT_DESC: u64 = 1 << 28;
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
@@ -491,6 +492,18 @@ impl PciCore {
     }
 }
 
+/// Show the driver all completions up to this index. Returns whether it wants an
+/// interrupt for them.
+pub fn publish(ram: &Ram, used: u64, avail: u64, index: u16) -> Result<bool> {
+    ram.store_index(used + 2, index)?;
+    // A driver that has handled everything turns interrupts on and then looks at
+    // the index once more. Without a barrier, the processor can read the flag
+    // before the driver sees the index. Both then miss each other, and the driver
+    // waits until something else completes in this queue.
+    fence(Ordering::SeqCst);
+    Ok(ram.load_index(avail)? & 1 == 0)
+}
+
 /// Modern split virtqueue ring shared by `virtio-blk`, `virtio-net`, and `virtio-rng`.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Ring {
@@ -637,8 +650,7 @@ impl Ring {
         ram.put(rec, &u32::from(head).to_le_bytes())?;
         ram.put(rec + 4, &written.to_le_bytes())?;
         *used_idx = used_idx.wrapping_add(1);
-        ram.store_index(self.used + 2, *used_idx)?;
-        Ok(u16::from_le_bytes(ram.read(self.avail)?) & 1 == 0)
+        publish(ram, self.used, self.avail, *used_idx)
     }
 
     pub fn complete_sync(&mut self, ram: &Ram, head: u16, written: u32) -> Result<bool> {
@@ -647,8 +659,7 @@ impl Ring {
         ram.put(rec, &u32::from(head).to_le_bytes())?;
         ram.put(rec + 4, &written.to_le_bytes())?;
         self.last = self.last.wrapping_add(1);
-        ram.store_index(self.used + 2, self.last)?;
-        Ok(u16::from_le_bytes(ram.read(self.avail)?) & 1 == 0)
+        publish(ram, self.used, self.avail, self.last)
     }
 }
 
@@ -743,6 +754,7 @@ impl DescChain {
 mod tests {
     use super::*;
     use crate::ioapic::TestSink;
+    use std::sync::atomic::AtomicU32;
 
     fn test_spec() -> DeviceSpec {
         DeviceSpec {
@@ -759,6 +771,60 @@ mod tests {
             num_queues: 2,
             num_vectors: 3,
         }
+    }
+
+    /// Linux turns interrupts on and then looks for completions once more. It
+    /// has to find each one there or get an interrupt for it.
+    #[test]
+    fn no_completion_is_missed() {
+        const ROUNDS: u32 = 1_000_000;
+        let ram = &Ram::new(8 << 20).unwrap();
+        let mut ring = Ring::new(128);
+        (ring.desc, ring.avail, ring.used) = (0x1000, 0x2000, 0x3000);
+        ring.enable(ram).unwrap();
+        let (started, finished) = (&AtomicU32::new(0), &AtomicU32::new(0));
+        let mut missed = 0;
+        // Cache lines that the other side has just written take time to get.
+        let touch_data = || {
+            for line in 0..32 {
+                ram.put(0x4000 + 64 * line, &[1]).unwrap();
+            }
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut index = 0;
+                for round in 1..=ROUNDS {
+                    while started.load(Ordering::Acquire) != round {
+                        std::hint::spin_loop();
+                    }
+                    // The data comes first, so the index has to wait behind it.
+                    touch_data();
+                    let interrupt = ring.push_used(ram, &mut index, 0, 0).unwrap();
+                    finished.store(2 * round + u32::from(interrupt), Ordering::Release);
+                }
+            });
+            for round in 1..=ROUNDS {
+                touch_data();
+                ram.store_index(ring.avail, 1).unwrap();
+                started.store(round, Ordering::Release);
+                // Meet the device at a different moment each time.
+                for _ in 0..20 + round % 40 {
+                    std::hint::spin_loop();
+                }
+                ram.store_index(ring.avail, 0).unwrap();
+                fence(Ordering::SeqCst);
+                let found = ram.load_index(ring.used + 2).unwrap() == round as u16;
+                let interrupt = loop {
+                    let done = finished.load(Ordering::Acquire);
+                    if done / 2 == round {
+                        break done % 2 == 1;
+                    }
+                    std::hint::spin_loop();
+                };
+                missed += u32::from(!found && !interrupt);
+            }
+        });
+        assert_eq!(missed, 0, "of {ROUNDS}");
     }
 
     #[test]

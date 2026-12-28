@@ -27,6 +27,7 @@ mod udp;
 mod vcpu;
 mod vdagent;
 mod virtio;
+mod volume;
 pub use agent::Reclaim;
 use anyhow::{Context, Result, bail, ensure};
 pub use audio::AudioSession;
@@ -270,7 +271,7 @@ fn boot(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, Origi
                 let _ = std::fs::write(
                     lease.dir.join(ERROR),
                     format!(
-                        "{reason} BlueVM started the installer again. Complete the installation with /boot on an ext4 partition, without encryption or LVM."
+                        "{reason} BlueVM started the installer again. Complete the installation without encryption."
                     ),
                 );
             }
