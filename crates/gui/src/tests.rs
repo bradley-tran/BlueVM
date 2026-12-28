@@ -38,6 +38,7 @@ fn library(running: bool) -> App {
         network: Network::offline(),
         shares: Vec::new(),
         suspended: None,
+        expand: false,
     };
     drop(app.update(Msg::Loaded(Ok(vec![Item {
         vm,
@@ -47,6 +48,7 @@ fn library(running: bool) -> App {
             State::Stopped
         },
         error: None,
+        used: Some(13_636_403_200),
     }]))));
     app
 }
@@ -168,9 +170,45 @@ fn running_controls() {
     assert!(ui.find("Suspend").is_ok());
     assert!(ui.find("Delete VM").is_err());
     assert!(ui.find("Settings").is_err());
+    assert!(
+        ui.find("32 GiB    ·    Sparse RAW    ·    12.7 GiB used")
+            .is_ok()
+    );
+    // A live session has nothing on the disk to clean up.
+    assert!(ui.find("Reclaim space").is_err());
     drop(ui);
     click(&mut app, "Force off");
     assert_eq!(app.page, Page::Force);
+    app.page = Page::Home;
+    app.items[0].vm.installed = true;
+    // Drop the Task before it can reach a runner.
+    click(&mut app, "Reclaim space");
+    assert_eq!(app.notice.as_deref(), Some("Freeing unused disk space…"));
+    assert!(Simulator::new(app.view()).find("Reclaim space").is_err());
+}
+
+#[test]
+fn disks_can_only_grow() {
+    let mut app = library(false);
+    let can_save = |app: &App| {
+        let mut ui = Simulator::new(app.view());
+        ui.click("Save settings").unwrap();
+        ui.into_messages().any(|m| matches!(m, Msg::Submit))
+    };
+    click(&mut app, "Settings");
+    assert_eq!(app.form.disk_size().unwrap(), 32);
+    assert!(can_save(&app));
+    drop(app.update(Msg::Disk("31".into())));
+    assert!(!can_save(&app));
+    let mut ui = Simulator::new(app.view());
+    assert!(ui.find("Choose 32–1024 GiB.").is_ok());
+    drop(ui);
+    drop(app.update(Msg::Disk("64".into())));
+    assert_eq!(app.form.disk_size().unwrap(), 64);
+    assert!(can_save(&app));
+    // A clone starts with the size of its source.
+    drop(app.update(Msg::Navigate(Page::Clone(None))));
+    assert!(Simulator::new(app.view()).find("Disk (GiB)").is_err());
 }
 
 fn suspend(app: &mut App) {
@@ -517,7 +555,7 @@ fn render_view(name: &str) {
                 size,
                 app.view(),
             );
-            let path = format!("../../target/ui/v015-{name}-{mode}-{label}");
+            let path = format!("../../target/ui/v016-{name}-{mode}-{label}");
             assert!(
                 ui.snapshot(&theme).unwrap().matches_image(&path).unwrap(),
                 "Remove stale snapshot to review changes to {path}"

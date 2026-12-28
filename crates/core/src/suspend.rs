@@ -208,9 +208,11 @@ mod tests {
         };
         let results = [
             lib.configure_network(id, NetworkMode::Off, None).err(),
-            lib.set_resources(id, Some(1), None, None, None, None, None)
+            lib.set_resources(id, Some(1), None, None, None, None, None, None)
                 .err(),
-            lib.settings(id, resources, None, vm.network.clone(), vec![])
+            lib.set_resources(id, None, None, None, None, None, None, Some(32))
+                .err(),
+            lib.settings(id, resources, 32, None, vm.network.clone(), vec![])
                 .err(),
             lib.add_share(id, share).err(),
             lib.update_share(id, "x", None, Some(true)).err(),
@@ -236,7 +238,7 @@ mod tests {
         lib.discard_state(id)?;
         assert!(!lib.dir(id).join(STATE).exists());
         assert!(lib.discard_state(id).is_err());
-        lib.set_resources(id, Some(1), None, None, None, None, None)?;
+        lib.set_resources(id, Some(1), None, None, None, None, None, None)?;
         Ok(())
     }
 

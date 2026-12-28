@@ -6,7 +6,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod growth;
 mod suspend;
+
+thread_local! {
+    /// More kernel arguments for VMs that this thread boots.
+    pub static ARGS: std::cell::RefCell<String> = Default::default();
+}
 
 #[test]
 #[ignore = "requires WHP and CPU virtualization"]

@@ -551,13 +551,16 @@ impl App {
                 value(
                     "Storage",
                     format!(
-                        "{} GiB    ·    {}",
+                        "{} GiB    ·    {}{}",
                         vm.disk_gib,
                         if vm.depth() == 0 {
                             "Sparse RAW"
                         } else {
                             "Copy-on-write"
-                        }
+                        },
+                        item.used.map_or_else(String::new, |used| {
+                            format!("    ·    {} used", bluevm_core::size_label(used))
+                        })
                     )
                 )
             ]
@@ -579,6 +582,9 @@ impl App {
                         .width(Fill),
                         (item.state == State::Stopped && !self.pending).then(|| {
                             action("Clone VM", Msg::Navigate(Page::Clone(None))).style(outline)
+                        }),
+                        (item.state == State::Running && !self.pending).then(|| {
+                            action("Reclaim space", Msg::Control(Action::Reclaim)).style(outline)
                         }),
                         action("Snapshots", Msg::Navigate(Page::Snapshots)).style(outline)
                     ]
@@ -1046,7 +1052,8 @@ impl App {
             .spacing(7)
         ]
         .spacing(14);
-        if creating {
+        let sized = !matches!(self.page, Page::Clone(_));
+        if sized {
             fields = fields.push(
                 column![
                     label("Disk (GiB)"),
@@ -1054,7 +1061,7 @@ impl App {
                         .on_input(Msg::Disk)
                         .size(15)
                         .padding(8),
-                    hint("16 to 1024 GiB")
+                    hint(format!("{} to 1024 GiB", f.min_disk))
                 ]
                 .width(Fill)
                 .spacing(7),
@@ -1074,12 +1081,16 @@ impl App {
             valid = false;
             hardware = hardware.push(text(e.to_string()).size(13).style(text::danger))
         }
-        if creating {
+        if sized {
             if let Err(e) = f.disk_size() {
                 valid = false;
                 hardware = hardware.push(text(e.to_string()).size(13).style(text::danger))
             }
-            hardware = hardware.push(hint("The sparse disk grows as the guest writes data."))
+            hardware = hardware.push(hint(if creating {
+                "The sparse disk grows as the guest writes data."
+            } else {
+                "A larger disk is ready to use after the next start. It cannot shrink again."
+            }))
         } else {
             hardware = hardware.push(value("Virtual disk", format!("{} GiB", f.disk)))
         }

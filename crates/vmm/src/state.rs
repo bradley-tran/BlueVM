@@ -13,7 +13,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
 
 /// Change this whenever a saved device or the file layout changes. Guest
 /// memory is only valid together with exactly these devices.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const MAGIC: [u8; 8] = *b"BLUEVMST";
 const USED: [u8; 8] = *b"BLUEVMXX";
 const PAGE: usize = 4096;

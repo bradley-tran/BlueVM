@@ -1,5 +1,8 @@
 //! Direct Linux boot. Both media readers operate on the already locked files.
-use crate::machine::*;
+use crate::{
+    machine::*,
+    partition::{partitions, u32_at},
+};
 use anyhow::{Context, Result, ensure};
 use bluevm_core::{
     Disk, DisplayMode, InstallerId,
@@ -9,12 +12,6 @@ use bluevm_core::{
 use ext4_view::{Ext4, Ext4Read};
 use std::{fs::File, sync::Arc};
 
-fn u32_at(d: &[u8], i: usize) -> u32 {
-    u32::from_le_bytes(d[i..i + 4].try_into().unwrap())
-}
-fn u64_at(d: &[u8], i: usize) -> u64 {
-    u64::from_le_bytes(d[i..i + 8].try_into().unwrap())
-}
 pub struct Boot {
     pub kernel: Vec<u8>,
     pub initrd: Vec<u8>,
@@ -156,49 +153,6 @@ impl Ext4Read for Slice {
         self.file.read_at(self.start + offset, dst)?;
         Ok(())
     }
-}
-fn partitions(disk: &Disk) -> Result<Vec<(u64, u64)>> {
-    let mut m = [0; 1024];
-    disk.read_at(0, &mut m)?;
-    let sectors = disk.capacity() / 512;
-    let mut out = vec![];
-    if m[510..512] != [0x55, 0xaa] {
-        return Ok(out);
-    }
-    if &m[512..520] == b"EFI PART" {
-        let start = u64_at(&m, 584);
-        let count = u32_at(&m, 592) as usize;
-        let size = u32_at(&m, 596) as usize;
-        ensure!(
-            start < sectors && (1..=1024).contains(&count) && (128..=1024).contains(&size),
-            "invalid GPT"
-        );
-        let mut table = vec![0; count * size];
-        disk.read_at(start * 512, &mut table)?;
-        for rec in table.chunks_exact(size) {
-            if rec[..16] == [0; 16] {
-                continue;
-            }
-            let (first, last) = (u64_at(rec, 32), u64_at(rec, 40));
-            ensure!(
-                first > 0 && first <= last && last < sectors,
-                "GPT outside disk"
-            );
-            out.push((first * 512, (last - first + 1) * 512))
-        }
-    } else {
-        for rec in m[446..510]
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .filter(|r| r[4] == 0x83)
-        {
-            let (first, len) = (u64::from(u32_at(rec, 8)), u64::from(u32_at(rec, 12)));
-            ensure!(first > 0 && first + len <= sectors, "MBR outside disk");
-            out.push((first * 512, len * 512))
-        }
-    }
-    Ok(out)
 }
 fn os_id(release: &str) -> Option<&str> {
     release.lines().find_map(|line| {

@@ -1,5 +1,15 @@
 # Revision history of BlueVM
 
+## 0.16.0 -- 2026-12-24
+
+- Give a VM a larger disk with **Disk (GiB)** in **Settings** or `bluevm set <vm> --disk <GiB>`. At the next start, BlueVM extends the guest's root partition and the guest extends its file system. A swap partition behind the root moves to the new end. Layouts that BlueVM does not recognize stay as they are, with an explanation. See [Disk space](README.md#disk-space).
+- Give deleted files' space back to Windows. The virtual disk now supports TRIM (discard and write zeroes), so the weekly `fstrim` of the guests frees space on the host drive. This works for existing VMs and above snapshots.
+- Free that space immediately with **Reclaim space** in the manager or `bluevm reclaim <vm>`, which report how much Windows got back. This uses the QEMU guest agent. Fedora Workstation includes it. Debian and Ubuntu need the `qemu-guest-agent` package.
+- Show how much space a VM takes on Windows in the manager, `info` and `list --json` (`disk_used_bytes`).
+- Consolidating layers no longer stores blocks of zeros.
+- **Resume and shut down suspended VMs before you upgrade.** v0.16 refuses to resume a state from v0.15, because the virtual disk has new features. The saved state stays, and v0.15 can still resume it.
+- **v0.15 and older refuse to start a VM that has grown while it had snapshots.** Other VMs still work with them.
+
 ## 0.15.0 -- 2026-12-24
 
 - Suspend a running VM and resume it later, even after Windows has restarted. Use **Suspend** and **Resume** in the manager, or `bluevm suspend` and `bluevm start`. The guest needs no support for this, so it also works during an installation. See [Suspend and resume](README.md#suspend-and-resume).

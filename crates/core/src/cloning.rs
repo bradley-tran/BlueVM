@@ -43,18 +43,18 @@ impl Library {
             original.installed,
             "boot the installed system once and shut down before cloning"
         );
-        let chain = match options.snapshot {
-            None => original.active(),
+        let (chain, expand) = match options.snapshot {
+            None => (original.active(), original.expand),
             Some(id) => {
-                &original
+                let snapshot = original
                     .snapshots()
                     .iter()
                     .find(|s| s.id == id)
-                    .context("snapshot no longer exists")?
-                    .chain
+                    .context("snapshot no longer exists")?;
+                (snapshot.chain.as_slice(), snapshot.expand)
             }
         };
-        let vm = Vm {
+        let mut vm = Vm {
             version: 1,
             id: Uuid::new_v4(),
             name: options.name,
@@ -76,6 +76,7 @@ impl Library {
             },
             shares: Vec::new(),
             suspended: None,
+            expand,
         };
         vm.validate()?;
         self.check_new_name(&vm.name)?;
@@ -91,6 +92,8 @@ impl Library {
                 e
             }
         })?;
+        // A snapshot can predate the last change of the disk size.
+        vm.expand |= disk.capacity() < vm.sizes().disk;
         let mut report = |processed| {
             if progress(CloneProgress {
                 processed,

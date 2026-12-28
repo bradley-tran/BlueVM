@@ -157,6 +157,9 @@ fn primary(
                     .clipboard_ready
                     .store(clip_active, Ordering::Release);
             }
+            if let Some(report) = b.pci.serial.take_reclaim() {
+                *display.reclaim.lock().unwrap() = report;
+            }
             b.pci.sync_clipboard(active);
             pending_pic_irq = b.poll(&m.ram);
 

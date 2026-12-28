@@ -95,6 +95,8 @@ struct Item {
     vm: Vm,
     state: State,
     error: Option<String>,
+    /// Bytes that the VM takes on the host.
+    used: Option<u64>,
 }
 #[derive(Debug, Clone)]
 struct ShareDraft {
@@ -126,6 +128,8 @@ struct Form {
     audio: AudioMode,
     clipboard: ClipboardMode,
     disk: String,
+    /// The current size, because a disk cannot shrink.
+    min_disk: u32,
     mode: NetworkMode,
     forwards: Vec<(String, String)>,
     shares: Vec<ShareDraft>,
@@ -162,7 +166,8 @@ impl Form {
     }
     fn disk_size(&self) -> Result<u32> {
         let disk = self.disk.parse().context("Enter disk size in GiB")?;
-        anyhow::ensure!((16..=1024).contains(&disk), "Choose 16–1024 GiB.");
+        let min = self.min_disk;
+        anyhow::ensure!((min..=1024).contains(&disk), "Choose {min}–1024 GiB.");
         Ok(disk)
     }
     fn network(&self) -> Result<Network> {
@@ -209,6 +214,7 @@ impl Default for Form {
             audio: AudioMode::default(),
             clipboard: ClipboardMode::default(),
             disk: "32".into(),
+            min_disk: 16,
             mode: NetworkMode::Nat,
             forwards: vec![],
             shares: vec![],
@@ -459,6 +465,7 @@ impl App {
                                     )
                                     .ok();
                                     Item {
+                                        used: lib.disk_usage(vm.id).ok(),
                                         vm,
                                         state: State::Stopped,
                                         error,
@@ -597,6 +604,7 @@ impl App {
                         audio: i.vm.audio,
                         clipboard: i.vm.clipboard,
                         disk: i.vm.disk_gib.to_string(),
+                        min_disk: i.vm.disk_gib,
                         mode: i.vm.network.mode,
                         forwards: if cloning {
                             vec![]
@@ -788,6 +796,7 @@ impl App {
                         Msg::Start if resuming => "Resuming the VM…",
                         Msg::Start => "Starting the VM…",
                         Msg::Control(Action::Suspend) => "Suspending the VM…",
+                        Msg::Control(Action::Reclaim) => "Freeing unused disk space…",
                         Msg::Submit if page == Page::Compact => "Consolidating disk layers…",
                         Msg::Submit if page == Page::Create => {
                             "Verifying the installation image and creating the disk…"
@@ -870,11 +879,13 @@ impl App {
                                     let network = form.network()?;
                                     let shares = form.shares()?;
                                     let resources = form.resources()?;
+                                    let disk = form.disk_size()?;
                                     let iso = PathBuf::from(form.iso);
                                     let changed = lib.get(id)?.iso != iso;
                                     lib.settings(
                                         id,
                                         resources,
+                                        disk,
                                         changed.then_some(iso),
                                         network,
                                         shares,
@@ -903,6 +914,18 @@ impl App {
                                 .await
                                 .map_err(|e| format!("{e:#}"))?;
                             return Ok((id, "VM suspended.".into()));
+                        }
+                        if matches!(msg, Msg::Control(Action::Reclaim)) {
+                            let lib = Library::open().map_err(|e| e.to_string())?;
+                            let bytes = control::reclaim(&lib, id)
+                                .await
+                                .map_err(|e| format!("{e:#}"))?;
+                            let note = if bytes < 1 << 20 {
+                                "There was no unused disk space to free.".into()
+                            } else {
+                                format!("Windows got {} back.", bluevm_core::size_label(bytes))
+                            };
+                            return Ok((id, note));
                         }
                         let action = if let Msg::Control(a) = msg {
                             a

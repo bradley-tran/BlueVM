@@ -28,6 +28,7 @@ fn setup() -> Result<(tempfile::TempDir, Library, Uuid)> {
         network: Network::offline(),
         shares: Vec::new(),
         suspended: None,
+        expand: false,
         storage: None,
     })?;
     Ok((temp, lib, id))
@@ -257,6 +258,7 @@ fn rollback_preserves_branches_and_settings() -> Result<()> {
         Some(Resolution::FullHd),
         Some(AudioMode::On),
         Some(ClipboardMode::Bidirectional),
+        None,
     )?;
     let keep = lib.restore_snapshot(id, a.id, true)?.unwrap();
     check(&lib, id, 1)?;

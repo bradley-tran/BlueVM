@@ -5,6 +5,8 @@ pub mod control;
 pub use cloning::{CLONE_WARNING, CloneOptions, CloneProgress};
 mod disk;
 pub use disk::Disk;
+mod grow;
+pub use grow::{host_bytes, size_label};
 mod snapshot;
 pub use snapshot::{MAX_DEPTH, SNAPSHOT_WARNING, Snapshot, Storage, validate_snapshot_name};
 mod installer;
@@ -283,6 +285,9 @@ pub struct Vm {
     pub shares: Vec<SharedFolder>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspended: Option<Suspended>,
+    /// The guest has not yet used all of its enlarged disk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expand: bool,
 }
 pub fn validate_name(name: &str) -> Result<()> {
     ensure!(!name.is_empty(), "Enter a VM name.");
@@ -482,6 +487,7 @@ impl Library {
             network,
             shares,
             suspended: None,
+            expand: false,
         };
         vm.validate()?;
         self.insert(vm)
@@ -540,6 +546,7 @@ impl Library {
         resolution: Option<Resolution>,
         audio: Option<AudioMode>,
         clipboard: Option<ClipboardMode>,
+        disk_gib: Option<u32>,
     ) -> Result<Vm> {
         ensure!(
             cpus.is_some()
@@ -547,8 +554,9 @@ impl Library {
                 || display.is_some()
                 || resolution.is_some()
                 || audio.is_some()
-                || clipboard.is_some(),
-            "specify CPU count, memory, display, resolution, audio or clipboard"
+                || clipboard.is_some()
+                || disk_gib.is_some(),
+            "specify CPU count, memory, disk size, display, resolution, audio or clipboard"
         );
         let mut lease = self.edit(id)?;
         if let Some(n) = cpus {
@@ -569,13 +577,14 @@ impl Library {
         if let Some(c) = clipboard {
             lease.vm.clipboard = c;
         }
-        lease.save()?;
+        lease.grow(disk_gib.unwrap_or(lease.vm.disk_gib))?;
         Ok(lease.vm)
     }
     pub fn settings(
         &self,
         id: Uuid,
         resources: Resources,
+        disk_gib: u32,
         iso: Option<PathBuf>,
         network: Network,
         shares: Vec<SharedFolder>,
@@ -600,7 +609,7 @@ impl Library {
             lease.vm.open_iso(&path)?;
             lease.vm.iso = path;
         }
-        lease.save()
+        lease.grow(disk_gib)
     }
     pub fn add_share(&self, id: Uuid, mut share: SharedFolder) -> Result<Vm> {
         let mut lease = self.edit(id)?;
@@ -756,6 +765,7 @@ mod tests {
             network: Network::default(),
             shares: Vec::new(),
             suspended: None,
+            expand: false,
         }
     }
     #[test]
@@ -865,6 +875,7 @@ mod tests {
                     audio: AudioMode::Off,
                     clipboard: ClipboardMode::Off,
                 },
+                32,
                 None,
                 Network::offline(),
                 Vec::new(),
@@ -872,7 +883,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            lib.set_resources(id, Some(1), None, None, None, None, None)
+            lib.set_resources(id, Some(1), None, None, None, None, None, None)
                 .is_err()
         );
         assert!(
@@ -883,21 +894,31 @@ mod tests {
                 Some(DisplayMode::Framebuffer),
                 None,
                 None,
+                None,
                 None
             )
             .is_err()
         );
         assert!(
-            lib.set_resources(id, None, None, None, Some(Resolution::Hd), None, None)
+            lib.set_resources(id, None, None, None, Some(Resolution::Hd), None, None, None)
                 .is_err()
         );
         assert!(
-            lib.set_resources(id, None, None, None, None, Some(AudioMode::Off), None)
+            lib.set_resources(id, None, None, None, None, Some(AudioMode::Off), None, None)
                 .is_err()
         );
         assert!(
-            lib.set_resources(id, None, None, None, None, None, Some(ClipboardMode::Off))
-                .is_err()
+            lib.set_resources(
+                id,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(ClipboardMode::Off),
+                None
+            )
+            .is_err()
         );
         let disk = lease.disk()?;
         assert!(lease.disk().is_err());
@@ -918,6 +939,7 @@ mod tests {
                 audio: AudioMode::On,
                 clipboard: ClipboardMode::HostToGuest,
             },
+            32,
             None,
             network.clone(),
             Vec::new(),
@@ -927,44 +949,61 @@ mod tests {
         assert_eq!(lib.get(id)?.audio, AudioMode::On);
         assert_eq!(lib.get(id)?.clipboard, ClipboardMode::HostToGuest);
         assert!(
-            lib.set_resources(id, None, None, None, None, None, None)
+            lib.set_resources(id, None, None, None, None, None, None, None)
                 .is_err()
         );
         for n in [0, 9, u32::MAX] {
             assert!(
-                lib.set_resources(id, Some(n), Some(4096), None, None, None, None)
+                lib.set_resources(id, Some(n), Some(4096), None, None, None, None, None)
                     .is_err()
             );
         }
         assert!(
-            lib.set_resources(id, Some(8), Some(1024), None, None, None, None)
+            lib.set_resources(id, Some(8), Some(1024), None, None, None, None, None)
                 .is_err()
         );
         let unchanged = lib.get(id)?;
         assert_eq!((unchanged.cpus, unchanged.memory_mib), (3, 3072));
         for n in 1..=8 {
-            let updated = lib.set_resources(id, Some(n), None, None, None, None, None)?;
+            let updated = lib.set_resources(id, Some(n), None, None, None, None, None, None)?;
             assert_eq!((updated.cpus, updated.memory_mib), (n, 3072));
         }
         assert_eq!(
-            lib.set_resources(id, None, Some(8192), None, None, None, None)?
+            lib.set_resources(id, None, Some(8192), None, None, None, None, None)?
                 .cpus,
             8
         );
-        let updated = lib.set_resources(id, Some(5), Some(3072), None, None, None, None)?;
+        let updated = lib.set_resources(id, Some(5), Some(3072), None, None, None, None, None)?;
         assert_eq!((updated.cpus, updated.memory_mib), (5, 3072));
         assert_eq!(updated.display, DisplayMode::Framebuffer);
         assert_eq!(updated.resolution, Resolution::HdPlus);
-        let updated =
-            lib.set_resources(id, None, None, Some(DisplayMode::Gpu), None, None, None)?;
+        let updated = lib.set_resources(
+            id,
+            None,
+            None,
+            Some(DisplayMode::Gpu),
+            None,
+            None,
+            None,
+            None,
+        )?;
         assert_eq!(updated.display, DisplayMode::Gpu);
-        let updated =
-            lib.set_resources(id, None, None, None, Some(Resolution::FullHd), None, None)?;
+        let updated = lib.set_resources(
+            id,
+            None,
+            None,
+            None,
+            Some(Resolution::FullHd),
+            None,
+            None,
+            None,
+        )?;
         assert_eq!(
             (updated.cpus, updated.memory_mib, updated.resolution),
             (5, 3072, Resolution::FullHd)
         );
-        let updated = lib.set_resources(id, None, None, None, None, Some(AudioMode::Off), None)?;
+        let updated =
+            lib.set_resources(id, None, None, None, None, Some(AudioMode::Off), None, None)?;
         assert_eq!(
             (
                 updated.cpus,
@@ -991,6 +1030,7 @@ mod tests {
             None,
             None,
             Some(ClipboardMode::GuestToHost),
+            None,
         )?;
         assert_eq!(updated.clipboard, ClipboardMode::GuestToHost);
         assert_eq!(lib.get(id)?.network, network);

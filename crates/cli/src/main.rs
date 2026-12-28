@@ -4,7 +4,7 @@ use bluevm_core::{
     GUEST_SHARE_ROOT, INSTALLERS, Library, MAX_CPUS, Network, NetworkMode, Resolution, Resources,
     SharedFolder, UNVERIFIED_WARNING, Vm,
     control::{self, Action},
-    cpu_warning,
+    cpu_warning, size_label,
 };
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -85,11 +85,11 @@ enum Command {
         #[arg(long = "share-rw", value_name = "NAME=PATH")]
         share_rw: Vec<String>,
     },
-    /// Change CPU count, RAM, display adapter, resolution, audio or clipboard on a stopped VM.
+    /// Change CPU count, RAM, display adapter, resolution, audio, clipboard or disk size on a stopped VM.
     Set {
         name: String,
         /// Number of virtual CPUs (1–8).
-        #[arg(long, required_unless_present_any = ["memory", "display", "resolution", "audio", "clipboard"], value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
+        #[arg(long, required_unless_present_any = ["memory", "display", "resolution", "audio", "clipboard", "disk"], value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
         cpus: Option<u32>,
         /// RAM in MiB.
         #[arg(long)]
@@ -106,6 +106,9 @@ enum Command {
         /// Shared clipboard mode between Windows and the guest.
         #[arg(long, value_name = "bidirectional|host-to-guest|guest-to-host|off")]
         clipboard: Option<ClipboardMode>,
+        /// Larger disk capacity in GiB. The guest uses it from its next start. A disk cannot shrink.
+        #[arg(long)]
+        disk: Option<u32>,
     },
     /// Change a stopped VM's network. Omitted forwarding rules are preserved.
     Network {
@@ -129,6 +132,10 @@ enum Command {
     },
     /// Save a running VM's memory to disk and stop it. `start` resumes it.
     Suspend {
+        name: String,
+    },
+    /// Free the space on Windows that a running guest does not use anymore.
+    Reclaim {
         name: String,
     },
     /// Give up a suspended VM's saved memory, so that it boots normally.
@@ -165,6 +172,7 @@ async fn details(lib: &Library, vm: &Vm) -> serde_json::Value {
     item["snapshot_count"] = json!(vm.snapshots().len());
     item["layer_depth"] = json!(vm.depth());
     item["directory"] = json!(dir);
+    item["disk_used_bytes"] = json!(lib.disk_usage(vm.id).ok());
     item["last_error"] = json!(std::fs::read_to_string(dir.join(ERROR)).ok());
     item
 }
@@ -208,6 +216,10 @@ async fn show(lib: &Library, vm: &Vm, json: bool) {
     println!("Guest      {}", vm.guest_name());
     if let Some(custom) = &vm.custom_iso {
         println!("SHA-256    {}  (unverified)", custom.sha256);
+    }
+    if let Ok(used) = lib.disk_usage(vm.id) {
+        let used = size_label(used);
+        println!("Disk       {} GiB  ({used} used on Windows)", vm.disk_gib);
     }
     println!("Display    {}  ({})", vm.resolution, vm.display);
     println!("Audio      {}", vm.audio);
@@ -340,6 +352,7 @@ async fn execute(args: Args) -> Result<()> {
             resolution,
             audio,
             clipboard,
+            disk,
         } => {
             let vm = lib.set_resources(
                 lib.find(&name)?.id,
@@ -349,6 +362,7 @@ async fn execute(args: Args) -> Result<()> {
                 resolution,
                 audio,
                 clipboard,
+                disk,
             )?;
             show(&lib, &vm, json).await
         }
@@ -396,6 +410,20 @@ async fn execute(args: Args) -> Result<()> {
             }
         }
         Command::Info { name } => show(&lib, &lib.find(&name)?, json).await,
+        Command::Reclaim { name } => {
+            let vm = lib.find(&name)?;
+            if !json {
+                eprintln!("Freeing unused disk space of {}…", vm.name);
+            }
+            let bytes = control::reclaim(&lib, vm.id).await?;
+            if json {
+                println!("{}", json!({"id":vm.id,"result":"Reclaimed","bytes":bytes}));
+            } else if bytes < 1 << 20 {
+                println!("{} had no unused disk space to free", vm.name);
+            } else {
+                println!("Windows got {} back from {}", size_label(bytes), vm.name);
+            }
+        }
         cmd => {
             let name = match &cmd {
                 Command::Start { name }
@@ -687,6 +715,18 @@ mod tests {
             }
         ));
         assert!(parse(&["set", "vm"]).is_err());
+        assert!(matches!(
+            parse(&["set", "vm", "--disk", "64"]).unwrap().command,
+            Command::Set {
+                cpus: None,
+                disk: Some(64),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["reclaim", "vm"]).unwrap().command,
+            Command::Reclaim { name } if name == "vm"
+        ));
         assert!(matches!(
             parse(&["set", "vm", "--resolution", "1600x900"])
                 .unwrap()

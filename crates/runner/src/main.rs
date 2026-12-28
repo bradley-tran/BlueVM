@@ -1,12 +1,12 @@
 #![windows_subsystem = "windows"]
 mod console;
 mod session;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use bluevm_core::{
     AudioMode, ClipboardMode, DisplayMode, ERROR, Library, Resolution, Uuid,
     control::{self, Action},
 };
-use bluevm_vmm::{CursorUpdate, DisplayState, Exit, Input};
+use bluevm_vmm::{CursorUpdate, DisplayState, Exit, Input, Reclaim};
 use bytes::Bytes;
 use std::{
     fs::{self, File},
@@ -81,6 +81,8 @@ fn preview(frame: &Frame) -> Vec<u8> {
     out
 }
 
+const RECLAIM_HELP: &str = "The guest needs the package qemu-guest-agent. You can also run this in the guest: sudo fstrim -av";
+
 struct Shared {
     display_mode: DisplayMode,
     resolution: Resolution,
@@ -138,6 +140,19 @@ impl Shared {
                 self.tx.send(Input::Shutdown)?;
             }
             Action::Suspend => self.suspend()?,
+            Action::Reclaim => {
+                let mut state = self.display.reclaim.lock().unwrap();
+                // A second request waits for the same result.
+                if *state != Reclaim::Running {
+                    *state = Reclaim::Running;
+                    self.tx.send(Input::Reclaim)?;
+                }
+            }
+            Action::ReclaimStatus => match &*self.display.reclaim.lock().unwrap() {
+                Reclaim::Running => return Ok(vec![1]),
+                Reclaim::Failed(reason) => bail!("{reason}. {RECLAIM_HELP}"),
+                Reclaim::Idle | Reclaim::Done => (),
+            },
             Action::Preview => {
                 let frame = self.frame.lock().unwrap().clone();
                 return Ok(frame.map(|f| preview(&f)).unwrap_or_default());

@@ -69,7 +69,9 @@ Use a name or UUID. Run `bluevm --help` for options. Add `--json` for machine-re
 .\bluevm.exe console Debian
 .\bluevm.exe restart Debian
 .\bluevm.exe suspend Debian
+.\bluevm.exe reclaim Debian
 .\bluevm.exe stop Debian
+.\bluevm.exe set Debian --disk 64
 ```
 
 Closing either window or exiting the CLI leaves the VM running in the current Windows session. **Open console** or `console` reconnects. Shutdown and restart simulate the ACPI power button. Confirm shutdown inside the guest if prompted. GNOME powers off without asking. For a restart, the runner starts a fresh boot after shutdown. When you sign out of Windows, shut down or restart the PC, BlueVM [suspends running VMs](#suspend-and-resume).
@@ -98,7 +100,7 @@ Suspend saves the memory of a running VM to disk and stops it. Resume continues 
 - **Clock:** BlueVM sets the guest's clock after a resume if the guest runs the QEMU guest agent. Fedora Workstation includes it. On Debian and Ubuntu, run `sudo apt install qemu-guest-agent` once. Without the agent, the clock is behind until the guest synchronizes it.
 - **Same PC:** a saved state only resumes on the same processor, with the disk exactly as it was. BlueVM refuses anything else and keeps the saved state.
 
-**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it.
+**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it. v0.16 refuses a state from v0.15 and keeps it, so you can still resume it with v0.15.
 
 ## Clone a VM
 
@@ -120,6 +122,41 @@ The clone gets its own VM ID, virtual MAC address and independent sparse RAW dis
 Allow up to the virtual disk capacity in free space. Progress includes empty regions skipped on sparse disks. The source stays busy while the initiating client copies the disk. Use **Cancel** or press **Ctrl+C** in the CLI. Closing the manager asks before canceling. With `--json`, stdout contains the same result as `info --json` on success. Warnings and errors go to stderr.
 
 BlueVM publishes the new VM only after the copy finishes. If the client is forcibly terminated, a partial `.cloning-<uuid>` directory may remain in the library. It stays hidden from the manager and CLI. After confirming no copies are running, inspect the directory and remove only the abandoned staging directory to reclaim space. If a disk needs log recovery, boot the source and shut it down cleanly before trying again.
+
+## Disk space
+
+The virtual disk is a sparse file. It takes only the space that the guest has written to. The manager shows that space under **Storage**, and `info` shows it as **used on Windows**. `info --json` and `list --json` contain it as `disk_used_bytes`.
+
+### Give a VM a larger disk
+
+Shut down the guest, open **Settings** and enter a larger **Disk (GiB)**, or use the CLI:
+
+```powershell
+.\bluevm.exe set Debian --disk 64
+.\bluevm.exe start Debian
+```
+
+At the next start, BlueVM extends the guest's root partition, and the guest extends its file system while it boots. `df -h /` then shows the new size. There is nothing to do in the guest.
+
+- **Supported layouts:** the root has to be on ext4, Btrfs or XFS and has to be the last partition, or be followed only by a swap partition. BlueVM moves that swap partition to the new end of the disk. It keeps its size and UUID. The default installations of Debian, Ubuntu, Fedora and Linux Mint fit.
+- **Other layouts stay unchanged**, for example with a separate `/home` after the root. The disk is larger, but its new space is unused. The manager and `last-error.txt` give the reason. Extend the partitions inside the guest, for example with GParted.
+- **A disk cannot shrink**, so choose the size with care. The new space takes nothing on Windows until the guest uses it.
+- **With snapshots**, a larger disk starts a new layer. At eight active layers, consolidate first. Snapshots keep their old size. If you restore or clone one, the disk keeps the larger size and the guest is extended again.
+- **v0.15 and older refuse to start a VM that has grown while it had snapshots.** They show `disk size mismatch` and leave the disk alone. Do not change the settings of such a VM with them.
+
+Back up important disks first. BlueVM writes the changes in an order that survives a crash or power cut at any point, and continues at the next start.
+
+### Give space back to Windows
+
+When a guest deletes files, their space stays allocated on Windows until the guest reports it as unused. Linux does that once a week through `fstrim.timer`, which the supported installers turn on. To do it now, choose **Reclaim space** while the VM runs, or use the CLI:
+
+```powershell
+.\bluevm.exe reclaim Debian
+```
+
+BlueVM then reports how much space Windows got back. This needs the QEMU guest agent. Fedora Workstation includes it. On Debian and Ubuntu, run `sudo apt install qemu-guest-agent` once. Without the agent, run `sudo fstrim -av` in the guest.
+
+Space that a snapshot needs stays allocated until you delete that snapshot. VMs from older versions work without changes. The first time can free several GiB.
 
 ## Virtual disk writes
 
@@ -155,7 +192,7 @@ Use a snapshot to undo changes to an installed system. Boot the installed disk o
 .\bluevm.exe snapshot delete Debian clean-install
 ```
 
-Select **Restore** to roll back the system disk. **Keep current disk as a snapshot** starts checked. BlueVM saves the previous state as **Before restore** with a UTC timestamp. You can restore that snapshot to undo the rollback. The VM stays stopped. Its processor, RAM, display, network and forward settings stay unchanged. Snapshots do not save RAM or running applications.
+Select **Restore** to roll back the system disk. **Keep current disk as a snapshot** starts checked. BlueVM saves the previous state as **Before restore** with a UTC timestamp. You can restore that snapshot to undo the rollback. The VM stays stopped. Its processor, RAM, [disk size](#give-a-vm-a-larger-disk), display, network and forward settings stay unchanged. Snapshots do not save RAM or running applications.
 
 Use names or UUIDs. Snapshot names must be unique per VM, ignoring case. Both restore and deletion prompt for confirmation. Supply `--yes` to skip the prompt, which is required with `--json`. Restore still keeps the current state with `--yes`. Clearing the checkbox or passing `--discard-current` **permanently discards changes unique to the current disk**. The CLI returns the automatic snapshot's ID in `kept.id` when using JSON.
 
@@ -294,7 +331,7 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 ## Limits and troubleshooting
 
 - BlueVM directly boots Linux with a `virtio-gpu` 2D display (or optional fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices.
-- Keep `/boot` on ext4. Debian and Ubuntu need it on the root partition. Disk encryption, LVM, guests other than Linux, firmware boot, 3D GPU acceleration, microphone/audio capture, per-endpoint host audio selection, live shared-folder hotplug, rich-text/HTML or file drag-and-drop clipboard transfers, USB and live snapshots are outside v0.15.
+- Keep `/boot` on ext4. Debian and Ubuntu need it on the root partition. Disk encryption, LVM, guests other than Linux, firmware boot, 3D GPU acceleration, microphone/audio capture, per-endpoint host audio selection, live shared-folder hotplug, rich-text/HTML or file drag-and-drop clipboard transfers, USB and live snapshots are outside v0.16.
 - All 1–8 vCPU guests require WHP Local APIC (`xAPIC`) emulation. BlueVM provides a 24-pin Intel `82093AA` I/O APIC (`0xfec0_0000`), ACPI `DSDT` `_PRT` INTx routing (GSIs 16–23), and per-device MSI-X vectors across all vCPUs. All Virtio devices use the modern Virtio 1.0 PCI transport, including multi-queue `virtio-blk` (`1af4:1042`, one queue and vector per vCPU on `/dev/vda`), `virtio-net` (`1af4:1041`, split RX/TX vectors), and `virtio-rng` (`1af4:1044`, host entropy via Windows `BCryptGenRandom`). CPU hotplug and affinity controls are unavailable.
 - Networking supports IPv4 NAT and local TCP forwards. IPv6 forwarding, UDP port forwards, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.

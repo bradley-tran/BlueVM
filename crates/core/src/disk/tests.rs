@@ -48,7 +48,7 @@ fn sparse_raw_writes_persist_after_reopen() -> Result<()> {
     disk.write_at(512, &[9; 512])?;
     disk.flush()?;
     disk.close()?;
-    let disk = Disk::open(temp.path(), vm, high + 512, &[], false, false)?;
+    let disk = Disk::open(temp.path(), vm, Sizes::same(high + 512), &[], false, false)?;
     for (offset, value) in [(0, 0), (512, 9), (high, 7)] {
         let mut buf = [0; 512];
         disk.read_at(offset, &mut buf)?;
@@ -76,7 +76,7 @@ fn only_a_successful_flush_covers_unchanged_exclusive_raw_data() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let vm = Uuid::new_v4();
     Disk::create_sparse(dir.path(), 1)?.close()?;
-    let disk = Disk::open(dir.path(), vm, 1 << 30, &[], true, false)?;
+    let disk = Disk::open(dir.path(), vm, Sizes::same(1 << 30), &[], true, false)?;
     SYNCS.set(0);
     disk.flush()?;
     disk.read_at(0, &mut [0; 512])?;
@@ -162,9 +162,9 @@ fn out_of_space_removes_partial_child() -> Result<()> {
     let vm = Uuid::new_v4();
     let child = Uuid::new_v4();
     fs::write(dir.join(DISK), [17; 512])?;
-    let disk = Disk::open(dir, vm, 512, &[], false, false)?;
+    let disk = Disk::open(dir, vm, Sizes::same(512), &[], false, false)?;
     WRITES_LEFT.set(Some(1));
-    let result = disk.child(dir, vm, child, false);
+    let result = disk.child(dir, vm, child, 512, false);
     let remaining = WRITES_LEFT.replace(None);
     assert_eq!(remaining, Some(0));
     assert!(result.is_err());
@@ -181,10 +181,11 @@ fn branching_and_recovery() -> Result<()> {
     let vm = Uuid::new_v4();
     let original = vec![42; SIZE as usize];
     fs::write(dir.join(DISK), &original)?;
-    let open = |chain: &[Uuid], writable| Disk::open(dir, vm, SIZE, chain, writable, true);
+    let open =
+        |chain: &[Uuid], writable| Disk::open(dir, vm, Sizes::same(SIZE), chain, writable, true);
     let a = Uuid::new_v4();
     let b = Uuid::new_v4();
-    open(&[], false)?.child(dir, vm, a, false)?;
+    open(&[], false)?.child(dir, vm, a, SIZE, false)?;
     let mut expected = original.clone();
     let mut first = open(&[a], true)?;
     assert!(!first.is_raw());
@@ -212,7 +213,7 @@ fn branching_and_recovery() -> Result<()> {
     sealed.flatten(&raw, |_| Ok(()))?;
     raw.close()?;
     assert_eq!(fs::read(dir.join("clone.raw"))?, expected);
-    sealed.child(dir, vm, b, false)?;
+    sealed.child(dir, vm, b, SIZE, false)?;
     drop(sealed);
     let child = open(&[a, b], true)?;
     let mut partial = [9; 900];
@@ -224,7 +225,7 @@ fn branching_and_recovery() -> Result<()> {
     assert!(child.read_at(u64::MAX, &mut partial).is_err());
     child.close()?;
     let merged = Uuid::new_v4();
-    open(&[a, b], false)?.child(dir, vm, merged, true)?;
+    open(&[a, b], false)?.child(dir, vm, merged, SIZE, true)?;
     open(&[merged], false)?.read_at(0, &mut read)?;
     assert_eq!(read.iter().zip(&expected).position(|(a, b)| a != b), None);
     assert!(open(&[b], false).is_err());
@@ -244,7 +245,7 @@ fn measure_chain() -> Result<()> {
     drop(base);
     let mut chain = Vec::new();
     for depth in 0..=16 {
-        let disk = Disk::open(dir, vm, size, &chain, false, false)?;
+        let disk = Disk::open(dir, vm, Sizes::same(size), &chain, false, false)?;
         if matches!(depth, 0 | 1 | 4 | 8 | 16) {
             let start = Instant::now();
             for i in 0..500 {
@@ -257,11 +258,140 @@ fn measure_chain() -> Result<()> {
         }
         let start = Instant::now();
         let id = Uuid::new_v4();
-        disk.child(dir, vm, id, false)?;
+        disk.child(dir, vm, id, size, false)?;
         if depth == 0 {
             eprintln!("first child {:?}", start.elapsed());
         }
         chain.push(id);
+    }
+    Ok(())
+}
+
+#[test]
+fn discarding_frees_host_space() -> Result<()> {
+    let stored_size = |path: &Path| crate::grow::allocated(path).context("no size");
+    const BIG: u64 = 64 << 20;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let vm = Uuid::new_v4();
+    let (a, b, merged) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let sizes = Sizes::same(1 << 30);
+    let open = |chain: &[Uuid], writable| Disk::open(dir, vm, sizes, chain, writable, true);
+    let check = |disk: &Disk, at: u64, value: u8| -> Result<()> {
+        let mut data = vec![!value; 4096];
+        disk.read_at(at, &mut data)?;
+        assert_eq!(data, vec![value; 4096], "at {at}");
+        Ok(())
+    };
+    Disk::create_sparse(dir, 1)?.close()?;
+    let raw = dir.join(DISK);
+    let disk = open(&[], true)?;
+    disk.write_at(0, &vec![1; BIG as usize])?;
+    SYNCS.set(0);
+    disk.flush()?;
+    disk.discard(BIG / 2, BIG / 4)?;
+    // Zeroing counts as a write that the next flush must cover.
+    disk.flush()?;
+    assert_eq!(SYNCS.get(), 2);
+    disk.zero(BIG * 3 / 4, BIG / 4)?;
+    disk.zero(512, 512)?;
+    assert!(disk.discard(1 << 30, 512).is_err());
+    assert!(disk.zero(u64::MAX - 511, 512).is_err());
+    assert!(disk.zero(1, 512).is_err());
+    disk.close()?;
+    assert_eq!(stored_size(&raw)?, BIG / 2);
+    let disk = open(&[], false)?;
+    check(&disk, BIG / 2 - 4096, 1)?;
+    check(&disk, BIG / 2, 0)?;
+    check(&disk, BIG - 4096, 0)?;
+    let mut sector = [9; 1536];
+    disk.read_at(0, &mut sector)?;
+    assert_eq!(sector[..512], [1; 512]);
+    assert_eq!(sector[512..1024], [0; 512]);
+    assert_eq!(sector[1024..], [1; 512]);
+
+    // Snapshots need the base, so only the top layer gives space back.
+    disk.child(dir, vm, a, 1 << 30, false)?;
+    drop(disk);
+    let base = |raw: &Path| -> Result<_> {
+        let mut data = vec![0; BIG as usize];
+        File::open(raw)?.read_exact(&mut data)?;
+        Ok((data, fs::metadata(raw)?.modified()?, stored_size(raw)?))
+    };
+    let before = base(&raw)?;
+    let layer = dir.join(filename(a));
+    let disk = open(&[a], true)?;
+    disk.write_at(BIG, &vec![2; BIG as usize])?;
+    disk.write_at(4096, &[2; 4096])?;
+    disk.flush()?;
+    let full = stored_size(&layer)?;
+    assert!(full > BIG);
+    disk.discard(0, 1 << 30)?;
+    check(&disk, 4096, 0)?;
+    check(&disk, 8192, 1)?;
+    check(&disk, BIG, 0)?;
+    // Zeroing hides the base without storing anything.
+    disk.zero(0, BIG / 2)?;
+    check(&disk, 8192, 0)?;
+    disk.flush()?;
+    assert!(stored_size(&layer)? < full - BIG + (2 << 20));
+    // Freed space can be used again.
+    disk.write_at(BIG, &vec![3; BIG as usize / 2])?;
+    disk.close()?;
+    let disk = open(&[a], false)?;
+    check(&disk, BIG, 3)?;
+    check(&disk, BIG * 3 / 2 - 4096, 3)?;
+    check(&disk, BIG * 3 / 2, 0)?;
+    disk.child(dir, vm, b, 1 << 30, false)?;
+    drop(disk);
+    let disk = open(&[a, b], true)?;
+    disk.write_at(BIG * 2, &vec![4; 4096])?;
+    disk.discard(0, 1 << 30)?;
+    check(&disk, BIG, 3)?;
+    disk.close()?;
+    // Merging layers stores neither old nor new zeros.
+    open(&[a, b], false)?.child(dir, vm, merged, 1 << 30, true)?;
+    let disk = open(&[merged], false)?;
+    check(&disk, 8192, 0)?;
+    check(&disk, BIG, 3)?;
+    check(&disk, BIG * 3 / 2, 0)?;
+    assert!(stored_size(&dir.join(filename(merged)))? < BIG / 2 + (8 << 20));
+    drop(disk);
+    assert!(base(&raw)? == before);
+    Ok(())
+}
+
+#[test]
+fn punching_survives_a_lost_handle() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let vm = Uuid::new_v4();
+    let id = Uuid::new_v4();
+    fs::write(dir.join(DISK), vec![5; SIZE as usize])?;
+    let open = || Disk::open(dir, vm, Sizes::same(SIZE), &[id], true, true);
+    Disk::open(dir, vm, Sizes::same(SIZE), &[], false, false)?.child(dir, vm, id, SIZE, false)?;
+    let mut expected = vec![5; SIZE as usize];
+    let mut seed = 7_u32;
+    for round in 0..8 {
+        let mut disk = open()?;
+        for i in 0..24 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let at = seed as usize % (SIZE as usize >> 9) * 512;
+            let len = (512 << (seed >> 28)).min(SIZE as usize - at);
+            let value = if i % 2 == 0 { 0 } else { round * 24 + i };
+            expected[at..at + len].fill(value);
+            if value == 0 {
+                disk.zero(at as u64, len as u64)?;
+            } else {
+                disk.write_at(at as u64, &expected[at..at + len])?;
+            }
+        }
+        disk.flush()?;
+        block_on(disk.layers.pop().unwrap().disk.abort());
+        drop(disk);
+        let mut read = vec![0; SIZE as usize];
+        open()?.read_at(0, &mut read)?;
+        assert_eq!(read.iter().zip(&expected).position(|(a, b)| a != b), None);
     }
     Ok(())
 }

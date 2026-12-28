@@ -11,6 +11,7 @@ async-channel.workspace = true
 bluevm-core.workspace = true
 consomme.workspace = true
 crc32c.workspace = true
+crc32fast.workspace = true
 ext4-view.workspace = true
 fuse.workspace = true
 lx.workspace = true
