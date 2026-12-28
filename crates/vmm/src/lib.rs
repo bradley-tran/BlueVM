@@ -29,7 +29,7 @@ mod virtio;
 pub use agent::Reclaim;
 use anyhow::{Context, Result, ensure};
 pub use audio::AudioSession;
-use bluevm_core::{Disk, DisplayMode, ERROR, LOG, Lease};
+use bluevm_core::{Desktop, Disk, DisplayMode, ERROR, LOG, Lease, Vm};
 pub use clipboard::ClipboardSession;
 use devices::Board;
 use ioapic::WhpInterruptSink;
@@ -53,6 +53,8 @@ pub struct DisplayState {
     pub tablet_ready: AtomicBool,
     pub gpu_ready: AtomicBool,
     pub clipboard_ready: AtomicBool,
+    /// DPI of the monitor with the console, for the next boot of the guest.
+    pub dpi: AtomicU32,
     /// Percentage of the state already written, plus one. Zero if the VM is
     /// not being suspended.
     pub suspending: AtomicU32,
@@ -65,6 +67,7 @@ impl Default for DisplayState {
             tablet_ready: false.into(),
             gpu_ready: false.into(),
             clipboard_ready: false.into(),
+            dpi: 96.into(),
             suspending: 0.into(),
             reclaim: Default::default(),
         }
@@ -101,6 +104,8 @@ pub enum Input {
     Resize {
         width: u32,
         height: u32,
+        /// DPI of the monitor that shows the guest.
+        dpi: u32,
     },
     Shutdown,
     Suspend,
@@ -122,9 +127,18 @@ struct Sessions<'a> {
     audio: &'a AudioSession,
     shares: &'a ShareSession,
     clipboard: &'a ClipboardSession,
+    display: &'a DisplayState,
 }
 
 impl Sessions<'_> {
+    fn dpi(&self, vm: &Vm) -> u32 {
+        match vm.display {
+            DisplayMode::Gpu => self.display.dpi.load(Ordering::Acquire),
+            // The console already enlarges this picture.
+            DisplayMode::Framebuffer => 96,
+        }
+    }
+
     fn board(
         &self,
         lease: &Lease,
@@ -141,8 +155,10 @@ impl Sessions<'_> {
             boot_thread.unpark();
         });
         let sink = Arc::new(WhpInterruptSink(machine.partition.clone()));
-        let gpu =
-            (lease.vm.display == DisplayMode::Gpu).then(|| gpu::Gpu::new(lease.vm.resolution));
+        let gpu = (lease.vm.display == DisplayMode::Gpu).then(|| {
+            let replug = lease.vm.desktop() == Some(Desktop::Kde);
+            gpu::Gpu::new(lease.vm.resolution, self.dpi(&lease.vm), replug)
+        });
         let pci = pci::Pci::new(
             disk,
             iso,
@@ -216,6 +232,7 @@ fn boot(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, Origi
         &boot,
         lease.vm.display,
         sessions.shares.is_active(),
+        sessions.dpi(&lease.vm),
     )?;
     Ok((machine, board, origin))
 }
@@ -310,6 +327,7 @@ pub fn run(
         audio,
         shares,
         clipboard,
+        display,
     };
     const REFUSED: &str = "cannot resume the VM, which stays suspended";
     let saved = suspend::open(lease).context(REFUSED)?;

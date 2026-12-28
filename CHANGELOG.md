@@ -1,5 +1,10 @@
 # Revision history of BlueVM
 
+## Unreleased
+
+- Scale GNOME, KDE Plasma and Xfce to match Windows. With **Virtio GPU**, they now use the display scaling of the monitor that shows the console, for example 125%, instead of 100%. GNOME and Plasma also follow while they run, for example when you move the console to another monitor. There is nothing to install in the guest. **Existing VMs change their scale as well.** A DPI that you chose in Xfce stays, but in GNOME and Plasma, you may have to choose your own scale again. See [Display scaling](README.md#display-scaling) for the limits of each desktop.
+- Keep the picture sharp if the guest is a few pixels smaller than the console. BlueVM used to stretch it, and now leaves a narrow border.
+
 ## 0.16.0 -- 2026-12-24
 
 - Give a VM a larger disk with **Disk (GiB)** in **Settings** or `bluevm set <vm> --disk <GiB>`. At the next start, BlueVM extends the guest's root partition and the guest extends its file system. A swap partition behind the root moves to the new end. Layouts that BlueVM does not recognize stay as they are, with an explanation. See [Disk space](README.md#disk-space).

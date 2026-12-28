@@ -226,7 +226,7 @@ New VMs use the modern **`virtio-gpu` 2D** display adapter (`1af4:1050`) by defa
 
 BlueVM supports 1280×720, 1600×900 and 1920×1080 as initial or fixed resolutions, defaulting to 1280×720. In **Virtio GPU** mode, the guest starts at the selected resolution. When you open or reconnect the console, each guest pixel occupies one physical screen pixel, even with Windows display scaling above 100%. The toolbar takes up additional space. If the console would be too large for the host display, BlueVM scales down the view while keeping the guest resolution.
 
-With **Auto-resize** enabled, BlueVM requests a matching guest resolution shortly after you resize the window, move it to a monitor with different scaling or toggle fullscreen. The request uses the available physical pixels, aligned to 8×2 pixels within 640×480 to 3840×2160. If the guest desktop keeps its old resolution, as Debian Xfce can do, select the new resolution in the guest's display settings. Choose **Fixed size** in the toolbar to pause resize requests.
+With **Auto-resize** enabled, BlueVM requests a matching guest resolution shortly after you resize the window, move it to a monitor with different scaling or toggle fullscreen. The request uses the available physical pixels, aligned to 8×2 pixels within 640×480 to 3840×2160. For GNOME, the steps can be larger, as described under [Display scaling](#display-scaling). If the guest desktop keeps its old resolution, as Debian Xfce can do, select the new resolution in the guest's display settings. Choose **Fixed size** in the toolbar to pause resize requests.
 
 In **Software framebuffer** mode, guest resolution is fixed at boot and the console scales to fit its window.
 
@@ -242,6 +242,29 @@ In **Software framebuffer** mode, guest resolution is fixed at boot and the cons
 - The mouse mode button switches between automatic and captured input. Automatic mode uses **Auto · PS/2** until the guest activates the virtio tablet. For relative mouse movement, select **Captured**, click the guest, and press **Right Ctrl** when finished. Scrolling requires seamless mode. All three verified images include the tablet driver.
 - With **Virtio GPU**, every guest except Debian shows its first frame when the kernel loads the GPU driver. This keeps the desktop on a single display so the dock and top bar stay visible.
 - Once **Virtio GPU** is active, frames are presented only on guest flushes (up to 60 fps visible, once per second when closed) and cursor movement updates an independent overlay. During early Debian boot or in **Software framebuffer** mode, the display samples the linear framebuffer at 30 fps visible and once per second when closed. Click the running VM's preview in the manager to reconnect.
+
+### Display scaling
+
+With **Virtio GPU**, a guest pixel is as small as a pixel in Windows, so at 125% or more an unscaled desktop looks small. BlueVM therefore tells the guest the scaling of the Windows monitor that shows the console, or of the primary monitor if the console has not been open. What happens then depends on the desktop:
+
+| Desktop | Follows Windows | Limits |
+| --- | --- | --- |
+| **GNOME** | At once | Only offers scales that divide the size of its screen, and otherwise takes the closest one, such as 133% instead of 150% at 1280×720. |
+| **KDE Plasma** | At once | Always keeps room for 800 pixels in each direction. It stays at 100% below 940 pixels in height, and 1920×1080 gets at most 135%. |
+| **Xfce** | At the next start | Below 200%, enlarges text and what grows with it, but not icons, title bars and the panel. From 200%, doubles whole windows. |
+| **Cinnamon** | No | Choose a scale in the guest's display settings. |
+
+You can always choose another scale in the guest:
+
+- **GNOME**: **Settings → Displays**. GNOME remembers your choice for the current size of its screen. At other sizes, it follows Windows again.
+- **KDE Plasma**: **System Settings → Display & Monitor**. Plasma remembers your choice separately for each scale that it would choose itself.
+- **Xfce**: **Settings → Appearance**, with **Custom DPI setting** under **Fonts** or **Window Scaling** under **Settings**. Your choice takes precedence from then on.
+
+For GNOME, BlueVM rounds the size of the guest in a window so that the scale of Windows divides it. This can leave narrow black borders. Fullscreen always uses the whole screen.
+
+Plasma only takes a new scale from a monitor that was just connected. When the scale changes, BlueVM disconnects the guest's monitor and connects it again, and the picture stops for a moment. The panel and wallpaper can take a few seconds to return. This works for VMs installed from a KDE edition, such as Fedora KDE or Kubuntu. Plasma on another installation image follows at the next login.
+
+Xfce cannot detect a monitor's DPI. BlueVM passes the setting on the kernel command line, and systemd writes it to `/run` in the guest. This needs Xfce 4.20 and systemd 252 or later. In guests with an older Xfce, set the DPI yourself. The login screen is not scaled, and a resumed VM keeps its scaling.
 
 ## Audio
 

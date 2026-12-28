@@ -405,7 +405,58 @@ fn cmdline(
     )
 }
 
-pub fn load(m: &Machine, boot: &Boot, display: DisplayMode, mount_shares: bool) -> Result<()> {
+pub(crate) fn base64(data: &[u8]) -> String {
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for part in data.chunks(3) {
+        let bits =
+            part.iter().fold(0, |bits, &b| bits << 8 | u32::from(b)) << (8 * (3 - part.len()));
+        for i in 0..4 {
+            let digit = DIGITS[(bits >> (18 - 6 * i)) as usize & 63] as char;
+            out.push(if i <= part.len() { digit } else { '=' });
+        }
+    }
+    out
+}
+
+/// Xfce ignores the monitor's DPI, so its defaults have to name it. These lines
+/// for systemd-tmpfiles put them in `/run`, where they end with this boot. What
+/// the user chose in Xfce still comes first.
+fn xfce_defaults(dpi: u32) -> String {
+    // Xfce scales whole windows only by 2. The font DPI covers the rest.
+    let (dpi, windows) = if dpi < 192 {
+        (dpi, "")
+    } else {
+        (
+            dpi / 2,
+            r#"<property name="Gdk" type="empty"><property name="WindowScalingFactor" type="int" value="2"/></property>"#,
+        )
+    };
+    format!(
+        r#"f /run/systemd/user/xfconfd.service.d/bluevm.conf 0644 - - - [Service]\nEnvironment=XDG_CONFIG_DIRS=/run/bluevm:/etc/xdg\n
+f /run/bluevm/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml 0644 - - - <channel name="xsettings" version="1.0">{windows}<property name="Xft" type="empty"><property name="DPI" type="int" value="{dpi}"/></property></channel>
+"#
+    )
+}
+
+/// Kernel arguments that adapt the desktop to the DPI of the host's monitor.
+fn scaling(dpi: u32) -> String {
+    if dpi <= 96 {
+        return String::new();
+    }
+    format!(
+        "systemd.set_credential_binary=tmpfiles.extra:{} ",
+        base64(xfce_defaults(dpi).as_bytes())
+    )
+}
+
+pub fn load(
+    m: &Machine,
+    boot: &Boot,
+    display: DisplayMode,
+    mount_shares: bool,
+    dpi: u32,
+) -> Result<()> {
     let k = &boot.kernel;
     ensure!(
         k.len() > 0x290 && &k[0x202..0x206] == b"HdrS" && k[0x211] & 1 == 1,
@@ -426,11 +477,16 @@ pub fn load(m: &Machine, boot: &Boot, display: DisplayMode, mount_shares: bool) 
         initrd > KERNEL as usize + payload.len().max(u32_at(k, 0x260) as usize),
         "insufficient boot memory"
     );
-    let cmd = cmdline(boot.installer, m.cpus, display, &boot.args, mount_shares);
-    ensure!(
-        cmd.len() <= u32_at(k, 0x238) as usize,
-        "kernel command line too long"
-    );
+    let limit = u32_at(k, 0x238) as usize;
+    let mut cmd = cmdline(boot.installer, m.cpus, display, &boot.args, mount_shares);
+    let scaling = scaling(dpi);
+    if cmd.len() + scaling.len() <= limit {
+        // systemd keeps the first credential of a name.
+        cmd.insert_str(0, &scaling);
+    } else {
+        tracing::warn!("no room for the display scaling on the kernel command line");
+    }
+    ensure!(cmd.len() <= limit, "kernel command line too long");
     let mut p = [0u8; 4096];
     let end = 0x202 + k[0x201] as usize;
     ensure!((0x23c..=0x290).contains(&end), "invalid setup header");
@@ -634,6 +690,36 @@ mod tests {
         assert!(!with.contains("nomodeset"));
         assert!(with.contains("systemd.mount-extra=bluevm:/mnt/shared:virtiofs:defaults,nofail "));
         assert!(with.ends_with("root=UUID=abc ro rootwait \0"));
+    }
+
+    #[test]
+    fn xfce_follows_the_host_dpi() {
+        for (data, text) in [("", ""), ("M", "TQ=="), ("Ma", "TWE="), ("Man", "TWFu")] {
+            assert_eq!(base64(data.as_bytes()), text);
+        }
+        assert_eq!(scaling(0), "");
+        assert_eq!(scaling(96), "");
+        for (host, doubled, dpi) in [
+            (120, false, 120),
+            (168, false, 168),
+            (192, true, 96),
+            (240, true, 120),
+            (288, true, 144),
+        ] {
+            let lines = xfce_defaults(host);
+            assert!(lines.contains(&format!(r#""DPI" type="int" value="{dpi}""#)));
+            assert_eq!(
+                lines.contains(r#""WindowScalingFactor" type="int" value="2""#),
+                doubled
+            );
+            // One line for each file, with the line breaks of the unit escaped.
+            assert_eq!(lines.lines().count(), 2);
+            assert!(lines.lines().all(|line| line.starts_with("f /run/")));
+            assert!(lines.contains(r"[Service]\nEnvironment="));
+            let args = scaling(host);
+            // Linux accepts 2047 bytes in total.
+            assert!(args.len() < 800 && args.trim_end().bytes().all(|b| b.is_ascii_graphic()));
+        }
     }
 
     #[test]

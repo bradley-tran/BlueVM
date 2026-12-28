@@ -3,7 +3,7 @@ mod console;
 mod session;
 use anyhow::{Context, Result, bail, ensure};
 use bluevm_core::{
-    AudioMode, ClipboardMode, DisplayMode, ERROR, Library, Resolution, Uuid,
+    AudioMode, ClipboardMode, Desktop, DisplayMode, ERROR, Library, Resolution, Uuid,
     control::{self, Action},
 };
 use bluevm_vmm::{CursorUpdate, DisplayState, Exit, Input, Reclaim};
@@ -84,6 +84,7 @@ fn preview(frame: &Frame) -> Vec<u8> {
 const RECLAIM_HELP: &str = "The guest needs the package qemu-guest-agent. You can also run this in the guest: sudo fstrim -av";
 
 struct Shared {
+    desktop: Option<Desktop>,
     display_mode: DisplayMode,
     resolution: Resolution,
     audio: AudioMode,
@@ -176,13 +177,17 @@ fn run() -> Result<()> {
     bluevm_core::log_to(Mutex::new(File::create(dir.join("runner.log"))?));
     let (tx, rx) = mpsc::channel();
     let state = Arc::new(Shared {
+        desktop: lease.vm.desktop(),
         display_mode: lease.vm.display,
         resolution: lease.vm.resolution,
         audio: lease.vm.audio,
         muted: Arc::new(AtomicBool::new(false)),
         clipboard: lease.vm.clipboard,
         clipboard_paused: Arc::new(AtomicBool::new(false)),
-        display: DisplayState::default(),
+        display: DisplayState {
+            dpi: console::system_dpi().into(),
+            ..Default::default()
+        },
         boot: 0.into(),
         frame: Mutex::new(None),
         cursor: Mutex::new(CursorState::default()),
@@ -351,6 +356,7 @@ mod tests {
         /// A running VM with a GPU, audio and a clipboard.
         pub(crate) fn sample(tx: mpsc::Sender<Input>) -> Self {
             Self {
+                desktop: None,
                 display_mode: DisplayMode::Gpu,
                 resolution: Resolution::HdPlus,
                 audio: AudioMode::On,

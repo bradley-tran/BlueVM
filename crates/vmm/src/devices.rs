@@ -437,9 +437,9 @@ impl Board {
                 buttons,
                 wheel,
             } => self.pci.tablet.push(x, y, buttons, wheel),
-            Input::Resize { width, height } => {
+            Input::Resize { width, height, dpi } => {
                 if let Some(gpu) = self.pci.gpu.as_mut() {
-                    gpu.request_resize(width, height, &*self.sink);
+                    gpu.request_resize(width, height, dpi, &*self.sink);
                     self.pci.sync_intx(&mut self.ioapic, &*self.sink);
                 }
             }

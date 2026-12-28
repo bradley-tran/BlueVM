@@ -437,6 +437,8 @@ fn drive(tx: &Sender<Input>, work: &Path, suspended: &AtomicU32) -> Result<()> {
     })
 }
 
+const TEST_DPI: u32 = 144;
+
 /// Start a VM and let `drive` control it until it powers off.
 pub(super) fn drive_vm(
     lib: &bluevm_core::Library,
@@ -445,7 +447,11 @@ pub(super) fn drive_vm(
 ) -> Result<()> {
     let (tx, rx) = channel();
     let suspended = AtomicU32::new(0);
-    let display = DisplayState::default();
+    // A host at 150%, which Xfce would not notice by itself.
+    let display = DisplayState {
+        dpi: TEST_DPI.into(),
+        ..Default::default()
+    };
     std::thread::scope(|scope| {
         let driver = scope.spawn(|| {
             let result = drive(&tx, &display, &suspended);
@@ -576,5 +582,44 @@ fn live_discard() -> Result<()> {
         eprintln!("{used} MiB on the host after writing 1280 and keeping 256");
         ensure!((256..400).contains(&used), "the host did not get its space");
         Ok(())
+    })
+}
+
+/// Xfce follows the host's DPI, until the user chooses another one.
+const SCALING: &str = r#"
+cd /mnt/shared/work
+mkdir running || exit
+trap 'touch /mnt/shared/work/finished' EXIT
+exec > output 2>&1
+set -ex
+until pid=$(pgrep -x xfsettingsd); do sleep 1; done
+user=$(ps -o user= -p $pid)
+run=/run/user/$(id -u $user)
+as() {
+    runuser -u $user -- env DISPLAY=:0 XAUTHORITY=/home/$user/.Xauthority \
+        XDG_RUNTIME_DIR=$run DBUS_SESSION_BUS_ADDRESS=unix:path=$run/bus "$@"
+}
+dpi() { [ $(as xfconf-query -c xsettings -p /Xft/DPI) = $1 ]; }
+until as xrdb -query | grep Xft.dpi; do sleep 1; done
+as xrdb -query | grep -P 'Xft.dpi:\t144$'
+dpi 144
+as xfconf-query -c xsettings -p /Xft/DPI -s 100
+sleep 6 # until xfconfd has written its file
+as systemctl --user restart xfconfd
+dpi 100
+as xfconf-query -c xsettings -p /Xft/DPI -r
+dpi 144
+echo passed
+"#;
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_ISO"]
+fn live_scaling() -> Result<()> {
+    supervised("tests::suspend::live_scaling", [2], 150, |dir, cpus| {
+        live_script(dir, cpus, SCALING, |tx, work, _| {
+            start_script(tx, work)?;
+            wait("the script", 60, || work.join("finished").exists())
+        })
+        .map(drop)
     })
 }
