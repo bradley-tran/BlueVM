@@ -12,6 +12,7 @@ iced.workspace = true
 rfd.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_UI_Shell"] }
 
 [dev-dependencies]
 serde_json.workspace = true

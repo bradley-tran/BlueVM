@@ -1,4 +1,5 @@
 use super::*;
+use bluevm_core::InstallerId;
 use std::{
     path::Path,
     process::Command,
@@ -75,6 +76,7 @@ fn whp_secondary_exit() -> Result<()> {
 fn live_boot() -> Result<()> {
     boot_matrix(
         "tests::live_boot",
+        InstallerId::Debian,
         bluevm_core::Network::offline(),
         bluevm_core::AudioMode::Off,
     )
@@ -85,6 +87,29 @@ fn live_boot() -> Result<()> {
 fn live_boot_nat() -> Result<()> {
     boot_matrix(
         "tests::live_boot_nat",
+        InstallerId::Debian,
+        bluevm_core::Network::default(),
+        bluevm_core::AudioMode::On,
+    )
+}
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_UBUNTU_ISO"]
+fn ubuntu_live_boot() -> Result<()> {
+    boot_matrix(
+        "tests::ubuntu_live_boot",
+        InstallerId::Ubuntu,
+        bluevm_core::Network::offline(),
+        bluevm_core::AudioMode::Off,
+    )
+}
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_UBUNTU_ISO"]
+fn ubuntu_live_boot_nat() -> Result<()> {
+    boot_matrix(
+        "tests::ubuntu_live_boot_nat",
+        InstallerId::Ubuntu,
         bluevm_core::Network::default(),
         bluevm_core::AudioMode::On,
     )
@@ -92,17 +117,28 @@ fn live_boot_nat() -> Result<()> {
 
 fn boot_matrix(
     test: &str,
+    installer: InstallerId,
     config: bluevm_core::Network,
     audio: bluevm_core::AudioMode,
 ) -> Result<()> {
-    supervised(test, 1..=bluevm_core::MAX_CPUS, 180, |dir, cpus| {
-        check_boot(
-            config,
-            audio,
-            bluevm_core::Library::at(dir.to_owned())?,
-            cpus,
-        )
-    })
+    supervised(
+        test,
+        1..=bluevm_core::MAX_CPUS,
+        if installer == InstallerId::Ubuntu {
+            300
+        } else {
+            180
+        },
+        |dir, cpus| {
+            check_boot(
+                installer,
+                config,
+                audio,
+                bluevm_core::Library::at(dir.to_owned())?,
+                cpus,
+            )
+        },
+    )
 }
 // Run each hardware case in a child so a stuck WHP call or worker join
 // cannot defeat the timeout. The parent owns the disposable disk.
@@ -149,6 +185,7 @@ fn supervised(
 }
 
 fn check_boot(
+    installer: InstallerId,
     config: bluevm_core::Network,
     audio_mode: bluevm_core::AudioMode,
     lib: bluevm_core::Library,
@@ -159,7 +196,7 @@ fn check_boot(
     let expect_shares = expect_nic;
     let share_dir = if expect_shares {
         let dir = tempfile::tempdir()?;
-        std::fs::write(dir.path().join("marker.txt"), b"bluevm-v07")?;
+        std::fs::write(dir.path().join("marker.txt"), b"bluevm-v08")?;
         Some(dir)
     } else {
         None
@@ -174,7 +211,11 @@ fn check_boot(
             }]
         })
         .unwrap_or_default();
-    let iso = std::env::var_os("BLUEVM_TEST_ISO").context("BLUEVM_TEST_ISO")?;
+    let variable = match installer {
+        InstallerId::Debian => "BLUEVM_TEST_ISO",
+        InstallerId::Ubuntu => "BLUEVM_TEST_UBUNTU_ISO",
+    };
+    let iso = std::env::var_os(variable).context(variable)?;
     let resolution = bluevm_core::Resolution::ALL[(cpus as usize - 1) % 3];
     let (width, height) = resolution.dimensions();
     let vm = lib.create(
@@ -182,7 +223,7 @@ fn check_boot(
         iso.into(),
         bluevm_core::Resources {
             cpus,
-            memory_mib: 4096,
+            memory_mib: None,
             resolution,
             audio: audio_mode,
         },
@@ -190,6 +231,8 @@ fn check_boot(
         config,
         shares_cfg,
     )?;
+    assert_eq!(vm.installer_id, installer);
+    assert_eq!(vm.memory_mib, installer.image().default_memory_mib);
     let mut lease = lib.acquire(vm.id)?;
     let (tx, rx) = std::sync::mpsc::channel();
     let mut has_pixels = false;
@@ -238,7 +281,12 @@ fn check_boot(
                 || (topo("Max. logical packages:", 1)
                     && topo("Max. threads per core:", 1)
                     && topo("Num. cores per package:", cpus)))
-            && output.contains(&format!("vesafb: mode is {width}x{height}x32"))
+            && match installer {
+                InstallerId::Debian =>
+                    output.contains(&format!("vesafb: mode is {width}x{height}x32")),
+                InstallerId::Ubuntu =>
+                    output.contains("simpledrm") && output.contains("boot=casper"),
+            }
             && output.contains("[1af4:1052]")
             && output.contains("[1af4:1059]") == expect_audio
             && output.contains("[1af4:105a]") == expect_shares
@@ -249,7 +297,7 @@ fn check_boot(
             && output.contains("[1af4:1000]") == expect_nic
             && output.contains("systemd[1]:")
             && !output.contains("Kernel panic"),
-        "Debian live boot failed. Guest serial output follows\n{output}"
+        "{installer:?} live boot failed. Guest serial output follows\n{output}"
     );
     Ok(())
 }

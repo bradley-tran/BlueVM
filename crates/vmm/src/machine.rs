@@ -18,6 +18,11 @@ use windows_sys::Win32::System::Memory::{
 pub const LOW_LIMIT: usize = 0xc000_0000;
 pub const HIGH_BASE: usize = 0x1_0000_0000;
 pub const FB_BASE: usize = 0xd000_0000;
+// Linux 7 probes the AMD chipset at 0xfed803c0 on Ryzen even without a
+// matching PCI function. Give it a private, initially zeroed register page
+// in the MMIO hole. Keep it outside guest RAM, DMA and the framebuffer.
+const FCH_BASE: usize = 0xfed8_0000;
+const FCH_LEN: usize = 4096;
 #[derive(Clone, Copy)]
 pub struct Framebuffer {
     pub width: usize,
@@ -98,7 +103,7 @@ impl Ram {
         let ptr = unsafe {
             VirtualAlloc(
                 std::ptr::null(),
-                len + display.mapped_len,
+                len + display.mapped_len + FCH_LEN,
                 MEM_RESERVE | MEM_COMMIT,
                 PAGE_READWRITE,
             )
@@ -115,6 +120,7 @@ impl Ram {
             (0, 0, low, 7),
             (low, HIGH_BASE, self.len - low, 7),
             (self.len, FB_BASE, self.display.mapped_len, 3),
+            (self.len + self.display.mapped_len, FCH_BASE, FCH_LEN, 3),
         ] {
             if size != 0 {
                 // SAFETY: Machine drops the partition before freeing the backing storage.
@@ -313,6 +319,7 @@ mod tests {
         assert!(m.put(m.len as u64 - 1, &[1, 2]).is_err());
         assert!(m.read::<8>(u64::MAX).is_err());
         assert!(m.read::<1>(FB_BASE as u64).is_err());
+        assert!(m.read::<4>(FCH_BASE as u64 + 0x3c0).is_err());
         assert!(m.load_index(1).is_err());
         assert!(m.store_index(m.len as u64, 0).is_err());
         m.store_index(0x1002, 0x1234).unwrap();
