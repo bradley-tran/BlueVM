@@ -13,7 +13,9 @@ use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
 
 /// Change this whenever a saved device or the file layout changes. Guest
 /// memory is only valid together with exactly these devices.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
+/// v0.16 and v0.17. Everything that their states lack has a default.
+const OLDEST_FORMAT: u32 = 2;
 const MAGIC: [u8; 8] = *b"BLUEVMST";
 const USED: [u8; 8] = *b"BLUEVMXX";
 const PAGE: usize = 4096;
@@ -244,7 +246,7 @@ impl<T: DeserializeOwned> Reader<T> {
         let long = |at: usize| u64::from_le_bytes(page[at..at + 8].try_into().unwrap());
         ensure!(page[..8] == MAGIC, DAMAGED);
         ensure!(
-            word(8) == FORMAT,
+            (OLDEST_FORMAT..=FORMAT).contains(&word(8)),
             "another version of BlueVM saved this state. Resume it with that version"
         );
         let (crc, at, size) = (word(12), long(16), long(24));
@@ -485,9 +487,14 @@ mod tests {
         let mut unfinished = good.clone();
         unfinished[..PAGE].fill(0);
         assert!(load(&unfinished).is_err());
-        let mut newer = good;
-        newer[8] += 1;
-        let error = load(&newer).unwrap_err().to_string();
-        assert!(error.contains("another version"), "{error}");
+        for format in [OLDEST_FORMAT as u8 - 1, FORMAT as u8 + 1] {
+            let mut other = good.clone();
+            other[8] = format;
+            let error = load(&other).unwrap_err().to_string();
+            assert!(error.contains("another version"), "{error}");
+        }
+        let mut older = good;
+        older[8] = OLDEST_FORMAT as u8;
+        load(&older).unwrap();
     }
 }

@@ -1,0 +1,225 @@
+//! Changes that a VM can take while it runs.
+use crate::{Forward, Library, NetworkMode, SharedFolder, Uuid, Vm, share::resolve_host_dir};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Edit {
+    /// Everything that the manager can change in a running VM.
+    Replace {
+        forwards: Vec<Forward>,
+        shares: Vec<SharedFolder>,
+    },
+    /// Only a stopped VM can change the mode.
+    Network {
+        mode: NetworkMode,
+        forwards: Option<Vec<Forward>>,
+    },
+    AddForward(Forward),
+    RemoveForward(Forward),
+    AddShare(SharedFolder),
+    UpdateShare {
+        name: String,
+        path: Option<PathBuf>,
+        read_only: Option<bool>,
+    },
+    RemoveShare(String),
+}
+
+fn make_absolute(path: &mut PathBuf) -> Result<()> {
+    // Windows ignores spaces at the end. A blank path would become the current
+    // directory.
+    ensure!(
+        path.to_str().is_none_or(|p| !p.trim().is_empty()),
+        "enter a host folder path"
+    );
+    *path = std::path::absolute(&path)
+        .with_context(|| format!("locate shared folder {}", path.display()))?;
+    Ok(())
+}
+
+impl Edit {
+    /// The runner has another working directory, so it needs complete paths.
+    pub(crate) fn absolute(mut self) -> Result<Self> {
+        match &mut self {
+            Self::Replace { shares, .. } => {
+                for share in shares {
+                    make_absolute(&mut share.path)?;
+                }
+            }
+            Self::AddShare(share) => make_absolute(&mut share.path)?,
+            Self::UpdateShare {
+                path: Some(path), ..
+            } => make_absolute(path)?,
+            _ => (),
+        }
+        Ok(self)
+    }
+}
+
+impl Vm {
+    /// The configuration after an edit. `dir` is the VM's own directory.
+    pub fn edited(&self, edit: Edit, dir: &Path) -> Result<Self> {
+        let mut vm = self.clone();
+        let find = |name: &str| {
+            self.shares
+                .iter()
+                .position(|s| s.name.to_lowercase() == name.to_lowercase())
+                .with_context(|| format!("no shared folder named {name}"))
+        };
+        match edit {
+            Edit::Replace { forwards, shares } => {
+                vm.network.forwards = forwards;
+                vm.shares = shares;
+            }
+            Edit::Network { mode, forwards } => {
+                vm.network.mode = mode;
+                if let Some(forwards) = forwards {
+                    vm.network.forwards = forwards;
+                }
+            }
+            Edit::AddForward(rule) => vm.network.forwards.push(rule),
+            Edit::RemoveForward(rule) => {
+                vm.network.forwards.retain(|f| *f != rule);
+                ensure!(vm.network != self.network, "no forward {rule}");
+            }
+            Edit::AddShare(share) => vm.shares.push(share),
+            Edit::UpdateShare {
+                name,
+                path,
+                read_only,
+            } => {
+                ensure!(
+                    path.is_some() || read_only.is_some(),
+                    "specify --path, --read-only or --read-write"
+                );
+                let share = &mut vm.shares[find(&name)?];
+                share.path = path.unwrap_or_else(|| share.path.clone());
+                share.read_only = read_only.unwrap_or(share.read_only);
+            }
+            Edit::RemoveShare(name) => {
+                vm.shares.remove(find(&name)?);
+            }
+        }
+        vm.validate()?;
+        for share in &mut vm.shares {
+            // Folders that were accepted before can be missing for now, for
+            // example on a drive that is not plugged in.
+            let known = self
+                .shares
+                .iter()
+                .any(|s| s.path == share.path && (share.read_only || !s.read_only));
+            if !known {
+                share.path = resolve_host_dir(&share.path, dir, share.read_only)?;
+            }
+        }
+        Ok(vm)
+    }
+}
+
+impl Library {
+    /// Change a stopped VM. `control::edit` also changes running ones.
+    pub fn apply(&self, id: Uuid, edit: Edit) -> Result<Vm> {
+        let mut lease = self.edit(id)?;
+        lease.vm = lease.vm.edited(edit, &lease.dir)?;
+        lease.save()?;
+        Ok(lease.vm)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::sample;
+    use std::fs;
+
+    #[test]
+    fn edits_check_the_result_and_keep_the_original() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("vm");
+        let docs = root.path().join("docs");
+        fs::create_dir_all(&dir)?;
+        fs::create_dir(&docs)?;
+        let vm = sample();
+        let share = |name: &str, path: &Path, read_only| SharedFolder {
+            name: name.into(),
+            path: path.into(),
+            read_only,
+        };
+        let ssh: Forward = "2222:22".parse()?;
+        let dns: Forward = "5353:53/udp".parse()?;
+
+        let vm = vm.edited(Edit::AddForward(ssh), &dir)?;
+        let vm = vm.edited(Edit::AddForward(dns), &dir)?;
+        assert_eq!(vm.network.forwards, [ssh, dns]);
+        assert!(vm.edited(Edit::AddForward(ssh), &dir).is_err());
+        // The protocol belongs to the rule.
+        let tcp = Forward {
+            protocol: crate::Protocol::Tcp,
+            ..dns
+        };
+        let error = vm.edited(Edit::RemoveForward(tcp), &dir).unwrap_err();
+        assert!(error.to_string().starts_with("no forward 127.0.0.1:5353"));
+        let vm = vm.edited(Edit::RemoveForward(ssh), &dir)?;
+        assert_eq!(vm.network.forwards, [dns]);
+
+        let vm = vm.edited(Edit::AddShare(share("Docs", &docs, true)), &dir)?;
+        let docs = vm.shares[0].path.clone();
+        for bad in [
+            share("docs", &docs, true),
+            share("own", &dir, true),
+            share("parent", root.path(), false),
+            share("missing", &root.path().join("missing"), true),
+        ] {
+            assert!(vm.edited(Edit::AddShare(bad), &dir).is_err());
+        }
+
+        // Folders on a drive that is gone do not get in the way.
+        fs::remove_dir(&docs)?;
+        let read_only = |read_only| Edit::UpdateShare {
+            name: "DOCS".into(),
+            path: None,
+            read_only: Some(read_only),
+        };
+        vm.edited(Edit::AddForward(ssh), &dir)?;
+        vm.edited(read_only(true), &dir)?;
+        assert!(vm.edited(read_only(false), &dir).is_err());
+        let replaced = vm.edited(
+            Edit::Replace {
+                forwards: vec![ssh],
+                shares: vec![
+                    share("Parent", root.path(), true),
+                    share("Renamed", &docs, true),
+                ],
+            },
+            &dir,
+        )?;
+        assert_eq!(replaced.network.forwards, [ssh]);
+        assert_eq!(replaced.shares.len(), 2);
+        let empty = vm.edited(Edit::RemoveShare("docs".into()), &dir)?;
+        assert!(empty.shares.is_empty());
+        assert!(empty.edited(read_only(true), &dir).is_err());
+        assert_eq!(vm.shares.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn runner_gets_absolute_paths() -> Result<()> {
+        let update = |path: &str| {
+            Edit::UpdateShare {
+                name: "x".into(),
+                path: Some(path.into()),
+                read_only: None,
+            }
+            .absolute()
+        };
+        let Edit::UpdateShare { path, .. } = update("docs")? else {
+            unreachable!()
+        };
+        assert_eq!(path, Some(std::env::current_dir()?.join("docs")));
+        assert!(update("").is_err());
+        assert!(update("  ").is_err());
+        Ok(())
+    }
+}

@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod edits;
 mod growth;
 mod suspend;
 
@@ -673,7 +674,7 @@ fn check_boot(
     let mut resumed_at = Instant::now();
     let result = loop {
         // Like a new runner process, start over with everything on the host.
-        let mut lease = lib.acquire(vm.id)?;
+        let lease = lib.acquire(vm.id)?;
         let network = NetworkSession::new(&lease.vm)?;
         let audio = AudioSession::new(&lease.vm, Arc::new(AtomicBool::new(false)));
         let shares = ShareSession::new(&lease.vm)?;
@@ -686,8 +687,9 @@ fn check_boot(
             std::fs::create_dir(&blocker)?;
         }
         let entries = std::cell::Cell::new(0);
+        let lease = Mutex::new(lease);
         let exit = run(
-            &mut lease,
+            &lease,
             &network,
             &audio,
             &shares,
@@ -743,7 +745,7 @@ fn check_boot(
             break exit;
         }
         assert!(!blocked);
-        let saved = lease.vm.suspended.as_ref().unwrap();
+        let saved = lease.into_inner().unwrap().vm.suspended.unwrap();
         eprintln!("Suspended to {} MiB", saved.bytes >> 20);
         resumed += 1;
         resumed_at = Instant::now();
@@ -794,7 +796,7 @@ fn check_boot(
             && output.contains("[1af4:1044]")
             && output.contains("[1af4:1052]")
             && output.contains("[1af4:1059]") == expect_audio
-            && output.contains("[1af4:105a]") == expect_shares
+            && output.contains("[1af4:105a]")
             && output.contains("[1af4:1043]")
             && output.contains("Run /init")
             && output.contains("[vda]")

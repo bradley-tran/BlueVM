@@ -69,6 +69,7 @@ Use a name or UUID. Run `bluevm --help` for options. Add `--json` for machine-re
 .\bluevm.exe console Debian
 .\bluevm.exe restart Debian
 .\bluevm.exe suspend Debian
+.\bluevm.exe forward add Debian 2222:22
 .\bluevm.exe reclaim Debian
 .\bluevm.exe stop Debian
 .\bluevm.exe set Debian --disk 64
@@ -95,12 +96,12 @@ Suspend saves the memory of a running VM to disk and stops it. Resume continues 
 - **Disk space:** the saved memory is stored beside the virtual disk and needs up to the size of the VM's RAM. Memory that the guest never used takes no space. If there is not enough space, the VM continues to run, and the manager and `last-error.txt` give the reason.
 - **Privacy:** the file `saved.state` holds the guest's memory without encryption, which can include passwords and keys. BlueVM deletes it when the VM resumes.
 - **Settings, snapshots and clones** need a VM that is shut down, not suspended. Resume it and shut it down first, or discard its saved state.
-- **Network:** open connections end. The guest keeps its address, and TCP forwards work again after the resume.
+- **Network:** open connections end. The guest keeps its address, and port forwards work again after the resume.
 - **Shared folders:** files that the guest had open are opened again. If Windows has deleted, renamed or replaced such a file in the meantime, the guest gets an I/O error for it.
 - **Clock:** BlueVM sets the guest's clock after a resume if the guest runs the QEMU guest agent. Fedora Workstation includes it. On Debian and Ubuntu, run `sudo apt install qemu-guest-agent` once. Without the agent, the clock is behind until the guest synchronizes it.
 - **Same PC:** a saved state only resumes on the same processor, with the disk exactly as it was. BlueVM refuses anything else and keeps the saved state.
 
-**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it. v0.16 and v0.17 refuse a state from v0.15 and keep it, so you can still resume it with v0.15. v0.17 resumes VMs that were suspended with v0.16.
+**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it. v0.16 and newer refuse a state from v0.15 and keep it, so you can still resume it with v0.15. v0.18 resumes VMs that were suspended with v0.16 or v0.17, but those versions refuse a state from v0.18.
 
 ## Clone a VM
 
@@ -115,7 +116,7 @@ Boot the installed system once so BlueVM recognizes it, then shut down the guest
 
 Use a name or UUID for the source and snapshot. The clone inherits the source's **current settings**, even when copying an older snapshot. Override them with `--cpus`, `--memory`, `--display`, `--resolution`, `--audio`, `--clipboard` and `--network` using the same values as `create`. The installer profile and disk capacity stay the same. You can clone and boot without the ISO.
 
-The clone gets its own VM ID, virtual MAC address and independent sparse RAW disk with no snapshot history. You can delete either VM without affecting the other. BlueVM clears shared folders and TCP forwards. Add them separately after cloning.
+The clone gets its own VM ID, virtual MAC address and independent sparse RAW disk with no snapshot history. You can delete either VM without affecting the other. BlueVM clears shared folders and port forwards. Add them separately after cloning.
 
 **Linux identities are copied.** Both disks contain the same hostname, machine ID, accounts, credentials and SSH host keys. If the clone needs a separate identity, start with networking and clipboard off and change the guest settings before connecting it.
 
@@ -305,7 +306,7 @@ Choose **Settings → Clipboard** in the manager or pass `--clipboard <bidirecti
 
 ## Shared folders
 
-Share Windows directories with a guest using an aggregate `virtio-fs` PCI device (`1af4:105a`, mount tag `bluevm`). **VMs created with v0.1–v0.6 start with no shared folders** until you add them. Changes require a stopped VM and take effect at the next start.
+Share Windows directories with a guest using an aggregate `virtio-fs` PCI device (`1af4:105a`, mount tag `bluevm`). **VMs created with v0.1–v0.6 start with no shared folders** until you add them. You can add, change and remove folders while the VM runs or after you have shut it down, but not while it is suspended.
 
 New shared folders default to **Read-only**. Switch a folder to **Read-write** explicitly when the guest needs to modify or delete Windows files. Up to 16 folders can be attached per VM.
 
@@ -321,7 +322,9 @@ In **New VM** or **Settings**, open **Shared folders**, choose **Add shared fold
 .\bluevm.exe share remove Debian docs
 ```
 
-- When a VM has at least one shared folder, BlueVM passes `systemd.mount-extra=bluevm:/mnt/shared:virtiofs:defaults,nofail` to the guest so the share root mounts automatically at `/mnt/shared` without editing `/etc/fstab`. Each folder appears at `/mnt/shared/<name>`.
+- BlueVM passes `systemd.mount-extra=bluevm:/mnt/shared:virtiofs:defaults,nofail` to every guest, so the share root mounts automatically at `/mnt/shared` without editing `/etc/fstab`. Each folder appears at `/mnt/shared/<name>`. Without shared folders, `/mnt/shared` is empty.
+- **In a running guest, changes take effect at once.** An open file manager may only show them after a refresh. If you remove a folder or choose another Windows path for it, programs with open files there get the error `Stale file handle`. If you make a folder read-only, programs can no longer write to files that they had open. Close files in the guest first, so that nothing unsaved is lost.
+- A VM that was suspended with v0.17 or older while it had no shared folders gets its first one after the guest restarts.
 - If you need to mount manually inside the guest, run `sudo mkdir -p /mnt/shared && sudo mount -t virtiofs bluevm /mnt/shared`.
 - Read-only folders strip write permission bits and reject writes with `EROFS` on the host, including writes attempted as `root`.
 - Host symlinks and NTFS junctions are exposed as symbolic links and are never traversed outside the anchored share directory on Windows. Sharing a VM's own storage directory is disallowed, and a writable share cannot be an ancestor of the VM's storage directory.
@@ -329,17 +332,28 @@ In **New VM** or **Settings**, open **Shared folders**, choose **Add shared fold
 
 ## Networking
 
-New VMs use **NAT** from the first live boot. **VMs created with v0.1 stay offline** until you enable NAT. Shut down the VM before changing **Settings → Network**. **Off** removes the adapter and disables all saved forwards. You can also select `--network nat` or `--network off` during CLI creation.
+New VMs use **NAT** from the first live boot. **VMs created with v0.1 stay offline** until you enable NAT. Shut down the VM before you switch between **NAT** and **Off**. **Off** removes the adapter and disables all saved forwards. You can also select `--network nat` or `--network off` during CLI creation.
 
 Each VM has its own virtual Ethernet network. DHCP assigns `10.0.2.2/24` with gateway `10.0.2.1`. [OpenVMM Consomme](https://openvmm.dev/guide/reference/backends/consomme.html) uses Windows sockets for outbound IPv4 traffic and provides DNS. No additional network driver or virtual switch is required. Guests can reach LAN services accessible through the host. Choose **Off** for workloads that should have no network access.
 
 ### Connect from Windows over SSH
 
-1. In **New VM** or **Settings**, choose **NAT** and **Add TCP forward**. Enter host port `2222` and guest port `22`. Save and start the VM.
+1. In **New VM** or **Settings**, choose **NAT** and **Add port forward**. Leave the protocol at **TCP** and enter host port `2222` and guest port `22`. Save, and start the VM if it is not running.
 2. In the installed guest, turn on the SSH server. On Debian or Ubuntu, run `sudo apt update`, then `sudo apt install openssh-server`, and check it with `systemctl status ssh`. On Fedora, run `sudo systemctl enable --now sshd`.
 3. From Windows, run `ssh -p 2222 username@127.0.0.1` with your guest login name.
 
-The CLI also accepts repeated `--forward HOST:GUEST` options on `create` and `network`. Supplying rules replaces the entire list. Changing the mode alone preserves the list.
+### Port forwards
+
+You can add and remove forwards while the VM runs or after you have shut it down, but not while it is suspended. Use **Settings** in the manager or the CLI. A forward is for TCP unless it ends in `/udp`:
+
+```powershell
+.\bluevm.exe forward add Debian 8080:80
+.\bluevm.exe forward add Debian 5353:53/udp
+.\bluevm.exe forward list Debian
+.\bluevm.exe forward remove Debian 8080:80
+```
+
+`create` and `network` accept repeated `--forward HOST:GUEST[/udp]` options. Supplying rules replaces the entire list. Changing the mode alone preserves the list.
 
 ```powershell
 .\bluevm.exe network Debian nat --forward 2222:22 --forward 8080:80
@@ -349,17 +363,21 @@ The CLI also accepts repeated `--forward HOST:GUEST` options on `create` and `ne
 .\bluevm.exe network Debian nat --clear-forwards
 ```
 
-Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local processes can connect, so use authentication on guest services. Ports must be 1–65535, with unique host ports and unique guest ports per VM. Choose different host ports for concurrently running VMs. A busy port stops startup and the error identifies the rule to change. The runner keeps its ports across guest restarts and releases them on exit.
+Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local processes can connect, so use authentication on guest services. Ports must be 1–65535, with unique host ports and unique guest ports per VM and protocol. Choose different host ports for concurrently running VMs. If a port is busy, the VM does not start, or a running VM keeps its current settings. The error names the rule to change. The runner keeps its ports across guest restarts and releases them on exit.
+
+- **Removing a TCP forward stops new connections only.** Open connections continue until they end. Until then, Windows may not let another program use the host port.
+- **UDP packets can carry up to 1,472 bytes.** BlueVM drops larger ones.
+- **With UDP, the Windows program has to send first.** The guest can then answer it until five minutes after its last packet.
 
 ## Limits and troubleshooting
 
 - BlueVM directly boots Linux with a `virtio-gpu` 2D display (or optional fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices.
-- Keep `/boot` on ext4. Debian and Ubuntu need it on the root partition. Disk encryption, LVM, guests other than Linux, firmware boot, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), microphone/audio capture, per-endpoint host audio selection, live shared-folder hotplug, rich-text/HTML or file drag-and-drop clipboard transfers, USB and live snapshots are outside v0.17.
+- Keep `/boot` on ext4. Debian and Ubuntu need it on the root partition. Disk encryption, LVM, guests other than Linux, firmware boot, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), microphone/audio capture, per-endpoint host audio selection, rich-text/HTML or file drag-and-drop clipboard transfers, USB and live snapshots are outside v0.18.
 - All 1–8 vCPU guests require WHP Local APIC (`xAPIC`) emulation. BlueVM provides a 24-pin Intel `82093AA` I/O APIC (`0xfec0_0000`), ACPI `DSDT` `_PRT` INTx routing (GSIs 16–23), and per-device MSI-X vectors across all vCPUs. All Virtio devices use the modern Virtio 1.0 PCI transport, including multi-queue `virtio-blk` (`1af4:1042`, one queue and vector per vCPU on `/dev/vda`), `virtio-net` (`1af4:1041`, split RX/TX vectors), and `virtio-rng` (`1af4:1044`, host entropy via Windows `BCryptGenRandom`). CPU hotplug and affinity controls are unavailable.
-- Networking supports IPv4 NAT and local TCP forwards. IPv6 forwarding, UDP port forwards, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
+- Networking supports IPv4 NAT and local TCP and UDP forwards. IPv6 forwarding, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.
 - A first boot can take several minutes on slower hosts. If the display stays blank, check `serial.log` and `last-error.txt` in the directory reported by `info`. Set `RUST_LOG=info` before starting for more detail in `runner.log`.
-- The default library is `%LOCALAPPDATA%\BlueVM\VMs\<uuid>`. Set `BLUEVM_HOME` in both clients to use a different parent of `VMs`. Settings and deletion require a stopped VM. Windows releases the runner's file locks on process exit.
+- The default library is `%LOCALAPPDATA%\BlueVM\VMs\<uuid>`. Set `BLUEVM_HOME` in both clients to use a different parent of `VMs`. Deletion and all settings except port forwards and shared folders require a stopped VM. Windows releases the runner's file locks on process exit.
 - If verification fails, check the exact ISO edition, version and checksum. Before installation you can replace a moved ISO through **Settings** with a copy of the same image. Older Debian media may move to the [Debian CD archive](https://cdimage.debian.org/mirror/cdimage/archive/). If an installed disk becomes unreadable, preserve the disk before trying to recover it.
 
 ## Code organization

@@ -329,7 +329,7 @@ saved! {
 pub struct SavedBoard {
     clock: Duration,
     fields: Fields,
-    pci: SavedPci,
+    pub pci: SavedPci,
 }
 impl Board {
     pub fn new(pci: Pci, serial: File, sink: Arc<dyn InterruptSink>) -> Self {

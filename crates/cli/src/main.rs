@@ -1,9 +1,9 @@
 use anyhow::{Result, ensure};
 use bluevm_core::{
-    AudioMode, ClipboardMode, DEFAULT_CPUS, DISCARD_WARNING, DisplayMode, ERROR, Forward,
+    AudioMode, ClipboardMode, DEFAULT_CPUS, DISCARD_WARNING, DisplayMode, ERROR, Edit, Forward,
     GUEST_SHARE_ROOT, INSTALLERS, Library, MAX_CPUS, Network, NetworkMode, Resolution, Resources,
     SharedFolder, UNVERIFIED_WARNING, Vm,
-    control::{self, Action},
+    control::{self, Action, Applied},
     cpu_warning, size_label,
 };
 use clap::{Parser, Subcommand};
@@ -13,6 +13,7 @@ use std::{
     path::PathBuf,
 };
 mod cloning;
+mod forward;
 mod share;
 mod snapshot;
 
@@ -37,6 +38,9 @@ enum Command {
     /// Manage host–guest shared folders (mounted at /mnt/shared).
     #[command(subcommand)]
     Share(share::Command),
+    /// Manage port forwards from 127.0.0.1 to the guest.
+    #[command(subcommand)]
+    Forward(forward::Command),
     /// List supported installation images, download links and checksums.
     Images,
     /// Check an installation ISO and provision an empty VM.
@@ -75,8 +79,8 @@ enum Command {
         /// Use user-mode IPv4 NAT or leave the VM offline.
         #[arg(long, default_value = "nat", value_name = "nat|off")]
         network: NetworkMode,
-        /// Forward a localhost TCP port. Repeat for more ports.
-        #[arg(long, value_name = "HOST:GUEST")]
+        /// Forward a localhost port. TCP unless it ends in /udp. Repeat for more ports.
+        #[arg(long, value_name = "HOST:GUEST[/udp]")]
         forward: Vec<Forward>,
         /// Share a Windows directory read-only at /mnt/shared/<NAME>. Repeat for more folders.
         #[arg(long, value_name = "NAME=PATH")]
@@ -110,15 +114,16 @@ enum Command {
         #[arg(long)]
         disk: Option<u32>,
     },
-    /// Change a stopped VM's network. Omitted forwarding rules are preserved.
+    /// Change a VM's network. Omitted forwarding rules are preserved.
+    /// While the VM runs, only its forwards can change.
     Network {
         name: String,
         #[arg(value_name = "nat|off")]
         mode: NetworkMode,
-        /// Replace all saved localhost TCP forwards. Repeat for more ports.
-        #[arg(long, value_name = "HOST:GUEST")]
+        /// Replace all port forwards. TCP unless it ends in /udp. Repeat for more ports.
+        #[arg(long, value_name = "HOST:GUEST[/udp]")]
         forward: Vec<Forward>,
-        /// Remove all saved TCP forwards.
+        /// Remove all port forwards.
         #[arg(long, conflicts_with = "forward")]
         clear_forwards: bool,
     },
@@ -193,6 +198,17 @@ fn warn_resources(vm: &Vm, json: bool) {
             eprintln!("Warning: {warning}");
         }
     }
+}
+/// Say when a change takes effect. Returns whether the guest already sees it.
+fn report(applied: &Applied, json: bool) -> bool {
+    match applied {
+        Applied::Later(text) if json => eprintln!("{}", json!({"warning":text})),
+        _ if json => (),
+        Applied::Stopped => println!("The change applies from the next start."),
+        Applied::Live => println!("The change is active now."),
+        Applied::Later(text) => println!("{text}"),
+    }
+    *applied == Applied::Live
 }
 async fn show(lib: &Library, vm: &Vm, json: bool) {
     warn_resources(vm, json);
@@ -299,7 +315,8 @@ async fn execute(args: Args) -> Result<()> {
             let vm = cloning::execute(&lib, args, json).await?;
             show(&lib, &vm, json).await
         }
-        Command::Share(command) => share::execute(&lib, command, json)?,
+        Command::Share(command) => share::execute(&lib, command, json).await?,
+        Command::Forward(command) => forward::execute(&lib, command, json).await?,
         Command::Create {
             name,
             iso,
@@ -372,9 +389,11 @@ async fn execute(args: Args) -> Result<()> {
             forward,
             clear_forwards,
         } => {
-            let rules = (clear_forwards || !forward.is_empty()).then_some(forward);
-            let vm = lib.configure_network(lib.find(&name)?.id, mode, rules)?;
-            show(&lib, &vm, json).await
+            let forwards = (clear_forwards || !forward.is_empty()).then_some(forward);
+            let id = lib.find(&name)?.id;
+            let applied = control::edit(&lib, id, Edit::Network { mode, forwards }).await?;
+            report(&applied, json);
+            show(&lib, &lib.get(id)?, json).await
         }
         Command::List => {
             let machines = lib.list()?;

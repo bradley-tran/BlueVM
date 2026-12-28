@@ -1,10 +1,13 @@
 //! Modern Virtio 1.0 network device (`1af4:1041`) with per-VM user-mode NAT
 //! and split RX/TX MSI-X interrupts.
 use crate::{
+    ask,
     ioapic::InterruptSink,
+    lock,
     machine::Ram,
     pci::extract,
     state::saved,
+    udp::{Ends, Relay},
     virtio::{
         DRIVER_OK, DeviceSpec, FAILED, FEATURES_OK, NEEDS_RESET, NO_VECTOR, PciCore, PciStep, Ring,
         VIRTIO_F_VERSION_1, VIRTIO_RING_F_INDIRECT_DESC,
@@ -12,16 +15,16 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use async_channel::{Receiver, Sender, bounded};
-use bluevm_core::{Forward, Network, NetworkMode, Uuid, Vm};
-use consomme::{ChecksumState, Client, Consomme, ConsommeParams, MIN_MTU};
+use bluevm_core::{Forward, Network, NetworkMode, Protocol, Uuid, Vm};
+use consomme::{ChecksumState, Client, Consomme, ConsommeParams, IpVersion, MIN_MTU};
 use pal_async::{DefaultDriver, DefaultPool, driver::Driver};
 use serde::{Deserialize, Serialize};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Socket, Type};
 use std::{
     future::poll_fn,
     net::{Ipv4Addr, SocketAddrV4},
     pin::pin,
-    sync::Arc,
+    sync::{Arc, Mutex, mpsc::SyncSender},
     thread::{self, JoinHandle},
 };
 
@@ -39,7 +42,7 @@ const DEVICE: usize = 64;
 const VIRTIO_NET_F_MAC: u64 = 1 << 5;
 const OFFERED: u64 = VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC | VIRTIO_NET_F_MAC;
 
-const NO_OFFLOAD: ChecksumState = ChecksumState {
+pub const NO_OFFLOAD: ChecksumState = ChecksumState {
     ipv4: false,
     tcp: false,
     udp: false,
@@ -48,11 +51,55 @@ const NO_OFFLOAD: ChecksumState = ChecksumState {
     gso: None,
 };
 
+/// A forward and the socket that is bound to its host port.
+pub(crate) type Port = (Forward, Socket);
+
 /// Holds the original bound sockets across guest reboots. Each boot gets a
 /// fresh stack and duplicate socket handles, so old TCP flows cannot leak in.
 pub struct NetworkSession {
     mac: Option<[u8; 6]>,
-    ports: Vec<(Forward, Socket)>,
+    live: Mutex<Live>,
+}
+
+struct Live {
+    ports: Vec<Port>,
+    /// The NAT thread of the current boot.
+    worker: Option<Sender<Event>>,
+}
+
+/// Bind the host ports. Sockets that are already held are used again, because
+/// Windows can refuse to bind a port while old connections to it are open.
+fn bind(rules: &[Forward], held: &[Port]) -> Result<Vec<Port>> {
+    let open = |rule: Forward| -> std::io::Result<Socket> {
+        let same = |f: &Forward| (f.protocol, f.host) == (rule.protocol, rule.host);
+        if let Some((_, socket)) = held.iter().find(|(f, _)| same(f)) {
+            return socket.try_clone();
+        }
+        let (kind, protocol) = match rule.protocol {
+            Protocol::Tcp => (Type::STREAM, socket2::Protocol::TCP),
+            Protocol::Udp => (Type::DGRAM, socket2::Protocol::UDP),
+        };
+        let socket = Socket::new(Domain::IPV4, kind, Some(protocol))?;
+        socket.set_exclusive_address(true)?;
+        socket.bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, rule.host.get()).into())?;
+        Ok(socket)
+    };
+    rules
+        .iter()
+        .map(|&rule| {
+            let socket = open(rule).with_context(|| {
+                format!("cannot bind {rule}. Free the host port or change the forward")
+            })?;
+            Ok((rule, socket))
+        })
+        .collect()
+}
+
+fn duplicate((rule, socket): &Port) -> Result<Port> {
+    let copy = socket
+        .try_clone()
+        .with_context(|| format!("duplicate socket for {rule}"))?;
+    Ok((*rule, copy))
 }
 
 impl NetworkSession {
@@ -62,31 +109,57 @@ impl NetworkSession {
 
     fn bind(id: Uuid, network: &Network) -> Result<Self> {
         network.validate()?;
-        if network.mode == NetworkMode::Off {
-            return Ok(Self {
-                mac: None,
-                ports: Vec::new(),
-            });
-        }
-        let mut mac = [0x02; 6];
-        mac[1..].copy_from_slice(&id.as_bytes()[..5]);
-        let mut ports = Vec::new();
-        for &rule in &network.forwards {
-            let socket = (|| -> std::io::Result<_> {
-                let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
-                socket.set_exclusive_address(true)?;
-                socket.bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, rule.host.get()).into())?;
-                Ok(socket)
-            })()
-            .with_context(|| {
-                format!("cannot bind {rule}. Free the host port or change the forward")
-            })?;
-            ports.push((rule, socket));
-        }
+        let (mac, ports) = if network.mode == NetworkMode::Off {
+            (None, Vec::new())
+        } else {
+            let mut mac = [0x02; 6];
+            mac[1..].copy_from_slice(&id.as_bytes()[..5]);
+            (Some(mac), bind(&network.forwards, &[])?)
+        };
         Ok(Self {
-            mac: Some(mac),
-            ports,
+            mac,
+            live: Mutex::new(Live {
+                ports,
+                worker: None,
+            }),
         })
+    }
+
+    /// Bind the host ports for new forwards. Nothing changes before `commit`.
+    pub(crate) fn prepare(&self, forwards: &[Forward]) -> Result<Vec<Port>> {
+        match self.mac {
+            Some(_) => bind(forwards, &lock(&self.live).ports),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Switch to other forwards. Open TCP connections continue. After an error
+    /// the next boot of the guest still gets the new ones.
+    pub(crate) fn commit(&self, ports: Vec<Port>) -> Result<()> {
+        let mut live = lock(&self.live);
+        // Keeps the old host ports until the NAT has let go of them.
+        let old = std::mem::replace(&mut live.ports, ports);
+        let has = |ports: &[Port], rule| ports.iter().any(|(f, _)| *f == rule);
+        let close: Vec<_> = old
+            .iter()
+            .map(|(rule, _)| *rule)
+            .filter(|&rule| !has(&live.ports, rule))
+            .collect();
+        let open = live
+            .ports
+            .iter()
+            .filter(|(rule, _)| !has(&old, *rule))
+            .map(duplicate)
+            .collect::<Result<Vec<_>>>()?;
+        let Some(worker) = &live.worker else {
+            return Ok(());
+        };
+        if close.is_empty() && open.is_empty() {
+            return Ok(());
+        }
+        ask(worker, |reply| Event::Forwards { close, open, reply })
+            .context("the network is busy")?
+            .unwrap_or(Ok(()))
     }
 
     pub(crate) fn adapter(&self, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Option<Net>> {
@@ -96,31 +169,33 @@ impl NetworkSession {
         params.client_mac.0 = mac;
         params.advertise_routable_ipv6 = false;
         params.allow_host_local_access = false;
+        let ends = Ends {
+            gateway: (params.gateway_mac.0, params.gateway_ip),
+            guest: (mac, params.client_ip),
+        };
 
         let mut pool = DefaultPool::new();
         let (tx, events) = bounded(256);
         let (frames, rx) = bounded(256);
-        let mut client = Host {
-            driver: pool.driver(),
-            frames,
-            wake,
+        let mut nat = Nat {
+            client: Host {
+                driver: pool.driver(),
+                frames,
+                wake,
+            },
+            stack: Consomme::new(params),
+            udp: Relay::new(ends),
         };
-        let mut stack = Consomme::new(params);
-        for (rule, socket) in &self.ports {
-            let handle = socket
-                .try_clone()
-                .with_context(|| format!("duplicate socket for {rule}"))?;
-            stack
-                .access(&mut client)
-                .bind_tcp_port(handle, rule.guest.get())
-                .with_context(|| format!("cannot listen on {rule}"))?;
-            tracing::info!(%rule, "forwarding TCP");
+        let mut live = lock(&self.live);
+        for port in &live.ports {
+            nat.open(duplicate(port)?)?;
         }
         let worker = thread::Builder::new()
             .name("bluevm-nat".into())
             .spawn(move || {
-                pool.run_until(client.serve(stack, events));
+                pool.run_until(nat.serve(events));
             })?;
+        live.worker = Some(tx.clone());
         tracing::info!(?mac, "IPv4 NAT ready");
         Ok(Some(Net::new(Nic {
             mac,
@@ -140,6 +215,11 @@ struct Host {
 enum Event {
     Packet(Vec<u8>),
     RxSpace,
+    Forwards {
+        close: Vec<Forward>,
+        open: Vec<Port>,
+        reply: SyncSender<Result<()>>,
+    },
 }
 
 // Consomme can autodetect host IPv6 support. Limit both directions explicitly.
@@ -171,22 +251,74 @@ impl Client for Host {
     }
 }
 
-impl Host {
-    async fn serve(mut self, mut stack: Consomme, events: Receiver<Event>) {
+struct Nat {
+    client: Host,
+    stack: Consomme,
+    udp: Relay,
+}
+
+impl Nat {
+    fn open(&mut self, (rule, socket): Port) -> Result<()> {
+        let context = || format!("cannot listen on {rule}");
+        match rule.protocol {
+            Protocol::Tcp => self
+                .stack
+                .access(&mut self.client)
+                .bind_tcp_port(socket, rule.guest.get())
+                .with_context(context)?,
+            Protocol::Udp => self
+                .udp
+                .open(&self.client.driver, rule, socket.into())
+                .with_context(context)?,
+        }
+        tracing::info!(%rule, "forwarding");
+        Ok(())
+    }
+
+    fn close(&mut self, rule: Forward) {
+        match rule.protocol {
+            // Only fails for a forward that could not be opened.
+            Protocol::Tcp => {
+                let mut stack = self.stack.access(&mut self.client);
+                let _ = stack.unbind_tcp_port(IpVersion::Ipv4, rule.guest.get());
+            }
+            Protocol::Udp => self.udp.close(rule),
+        }
+        tracing::info!(%rule, "stopped forwarding");
+    }
+
+    async fn serve(mut self, events: Receiver<Event>) {
         while !events.is_closed() {
             let mut next = pin!(events.recv());
             let event = poll_fn(|cx| {
-                stack.access(&mut self).poll(cx);
+                self.stack.access(&mut self.client).poll(cx);
+                self.udp.poll(cx, &mut self.client);
                 next.as_mut().poll(cx)
             })
             .await;
             match event {
                 Ok(Event::Packet(frame)) => {
-                    if let Err(e) = stack.access(&mut self).send(&frame, &NO_OFFLOAD) {
+                    if self.udp.send(&frame) {
+                        continue;
+                    }
+                    let mut stack = self.stack.access(&mut self.client);
+                    if let Err(e) = stack.send(&frame, &NO_OFFLOAD) {
                         tracing::debug!(error=%e, "dropped outbound Ethernet packet");
                     }
                 }
                 Ok(Event::RxSpace) => (),
+                Ok(Event::Forwards { close, open, reply }) => {
+                    // The stack has one forward for each guest port, so the old
+                    // ones have to go first.
+                    for rule in close {
+                        self.close(rule);
+                    }
+                    let mut result = Ok(());
+                    for port in open {
+                        result = result.and(self.open(port));
+                    }
+                    let _ = reply.send(result);
+                }
                 Err(_) => break,
             }
         }

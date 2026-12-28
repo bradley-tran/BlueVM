@@ -5,6 +5,8 @@ pub mod control;
 pub use cloning::{CLONE_WARNING, CloneOptions, CloneProgress};
 mod disk;
 pub use disk::Disk;
+mod edit;
+pub use edit::Edit;
 mod grow;
 pub use grow::{host_bytes, size_label};
 mod snapshot;
@@ -18,7 +20,7 @@ use anyhow::{Context, Result, bail, ensure};
 pub use installer::{
     Candidate, CustomIso, INSTALLERS, Installer, InstallerId, UNVERIFIED_WARNING, detect_iso,
 };
-pub use network::{Forward, Network, NetworkMode};
+pub use network::{Forward, Network, NetworkMode, Protocol};
 use serde::{Deserialize, Serialize};
 pub use share::{
     GUEST_SHARE_ROOT, MAX_SHARES, SHARE_TAG, ShareAccess, SharedFolder, suggest_share_name,
@@ -546,20 +548,6 @@ impl Library {
         }
         Ok(vm)
     }
-    pub fn configure_network(
-        &self,
-        id: Uuid,
-        mode: NetworkMode,
-        forwards: Option<Vec<Forward>>,
-    ) -> Result<Vm> {
-        let mut lease = self.edit(id)?;
-        lease.vm.network.mode = mode;
-        if let Some(rules) = forwards {
-            lease.vm.network.forwards = rules;
-        }
-        lease.save()?;
-        Ok(lease.vm)
-    }
     #[allow(clippy::too_many_arguments)]
     pub fn set_resources(
         &self,
@@ -634,78 +622,6 @@ impl Library {
             lease.vm.iso = path;
         }
         lease.grow(disk_gib)
-    }
-    pub fn add_share(&self, id: Uuid, mut share: SharedFolder) -> Result<Vm> {
-        let mut lease = self.edit(id)?;
-        validate_share_name(&share.name)?;
-        ensure!(
-            lease.vm.shares.len() < MAX_SHARES,
-            "at most {MAX_SHARES} shared folders per VM"
-        );
-        ensure!(
-            !lease
-                .vm
-                .shares
-                .iter()
-                .any(|s| s.name.to_lowercase() == share.name.to_lowercase()),
-            "duplicate shared folder name '{}'",
-            share.name
-        );
-        share.path = share::resolve_host_dir(&share.path, &lease.dir, share.read_only)?;
-        lease.vm.shares.push(share);
-        lease.save()?;
-        Ok(lease.vm)
-    }
-    pub fn update_share(
-        &self,
-        id: Uuid,
-        name: &str,
-        path: Option<PathBuf>,
-        read_only: Option<bool>,
-    ) -> Result<Vm> {
-        ensure!(
-            path.is_some() || read_only.is_some(),
-            "specify --path, --read-only or --read-write"
-        );
-        let mut lease = self.edit(id)?;
-        let index = lease
-            .vm
-            .shares
-            .iter()
-            .position(|s| s.name.to_lowercase() == name.to_lowercase())
-            .with_context(|| format!("no shared folder named {name}"))?;
-        let target_path = path
-            .clone()
-            .unwrap_or_else(|| lease.vm.shares[index].path.clone());
-        let target_ro = read_only.unwrap_or(lease.vm.shares[index].read_only);
-        let resolved = if path.is_some() || !target_ro {
-            Some(share::resolve_host_dir(
-                &target_path,
-                &lease.dir,
-                target_ro,
-            )?)
-        } else {
-            None
-        };
-        let entry = &mut lease.vm.shares[index];
-        if let Some(p) = resolved {
-            entry.path = p;
-        }
-        entry.read_only = target_ro;
-        lease.save()?;
-        Ok(lease.vm)
-    }
-    pub fn remove_share(&self, id: Uuid, name: &str) -> Result<Vm> {
-        let mut lease = self.edit(id)?;
-        let index = lease
-            .vm
-            .shares
-            .iter()
-            .position(|s| s.name.to_lowercase() == name.to_lowercase())
-            .with_context(|| format!("no shared folder named {name}"))?;
-        lease.vm.shares.remove(index);
-        lease.save()?;
-        Ok(lease.vm)
     }
     pub fn delete(&self, id: Uuid) -> Result<()> {
         let _guard = lock(&self.0.join("inventory.lock"))?;
@@ -901,7 +817,11 @@ mod tests {
         let lease = lib.acquire(id)?;
         assert!(lib.delete(id).is_err());
         assert!(lib.acquire(id).is_err());
-        assert!(lib.configure_network(id, NetworkMode::Off, None).is_err());
+        let network_off = Edit::Network {
+            mode: NetworkMode::Off,
+            forwards: None,
+        };
+        assert!(lib.apply(id, network_off.clone()).is_err());
         assert!(
             lib.settings(
                 id,
@@ -1072,14 +992,15 @@ mod tests {
         )?;
         assert_eq!(updated.clipboard, ClipboardMode::GuestToHost);
         assert_eq!(lib.get(id)?.network, network);
-        lib.configure_network(id, NetworkMode::Off, None)?;
+        lib.apply(id, network_off)?;
         assert_eq!(lib.get(id)?.network.forwards, vec![rule]);
-        assert!(
-            lib.configure_network(id, NetworkMode::Nat, Some(vec![rule, rule]))
-                .is_err()
-        );
+        let nat = |forwards| Edit::Network {
+            mode: NetworkMode::Nat,
+            forwards: Some(forwards),
+        };
+        assert!(lib.apply(id, nat(vec![rule, rule])).is_err());
         assert_eq!(lib.get(id)?.network.mode, NetworkMode::Off);
-        lib.configure_network(id, NetworkMode::Nat, Some(vec![]))?;
+        lib.apply(id, nat(vec![]))?;
         assert_eq!(lib.get(id)?.network, Network::default());
         assert_eq!(lib.get(id)?.cpus, 5);
         assert_eq!(lib.find("test")?.memory_mib, 3072);
@@ -1088,65 +1009,44 @@ mod tests {
         fs::create_dir(&share_dir)?;
         let other_dir = root.join("share-other");
         fs::create_dir(&other_dir)?;
-        let updated = lib.add_share(
-            id,
-            SharedFolder {
-                name: "Docs".into(),
-                path: share_dir.clone(),
+        let add = |name: &str, path: &Path| {
+            Edit::AddShare(SharedFolder {
+                name: name.into(),
+                path: path.into(),
                 read_only: true,
-            },
-        )?;
+            })
+        };
+        let update = |name: &str, path, read_only| Edit::UpdateShare {
+            name: name.into(),
+            path,
+            read_only,
+        };
+        let remove = |name: &str| Edit::RemoveShare(name.into());
+        let updated = lib.apply(id, add("Docs", &share_dir))?;
         assert_eq!(updated.shares.len(), 1);
         assert!(updated.shares[0].read_only);
-        assert!(
-            lib.add_share(
-                id,
-                SharedFolder {
-                    name: "docs".into(),
-                    path: other_dir.clone(),
-                    read_only: true,
-                },
-            )
-            .is_err()
-        );
-        let updated = lib.update_share(id, "DOCS", Some(other_dir), Some(false))?;
+        assert!(lib.apply(id, add("docs", &other_dir)).is_err());
+        let updated = lib.apply(id, update("DOCS", Some(other_dir), Some(false)))?;
         assert!(!updated.shares[0].read_only);
-        let updated = lib.update_share(id, "docs", None, Some(true))?;
+        let updated = lib.apply(id, update("docs", None, Some(true)))?;
         assert!(updated.shares[0].read_only);
-        assert!(lib.update_share(id, "docs", None, None).is_err());
-        assert!(lib.update_share(id, "missing", None, Some(true)).is_err());
+        assert!(lib.apply(id, update("docs", None, None)).is_err());
+        assert!(lib.apply(id, update("missing", None, Some(true))).is_err());
         // Busy lease blocks share mutations.
         let lease = lib.acquire(id)?;
-        assert!(
-            lib.add_share(
-                id,
-                SharedFolder {
-                    name: "extra".into(),
-                    path: share_dir.clone(),
-                    read_only: true,
-                },
-            )
-            .is_err()
-        );
-        assert!(lib.update_share(id, "docs", None, Some(false)).is_err());
-        assert!(lib.remove_share(id, "docs").is_err());
+        assert!(lib.apply(id, add("extra", &share_dir)).is_err());
+        assert!(lib.apply(id, update("docs", None, Some(false))).is_err());
+        assert!(lib.apply(id, remove("docs")).is_err());
         drop(lease);
-        let updated = lib.remove_share(id, "DOCS")?;
+        let updated = lib.apply(id, remove("DOCS"))?;
         assert!(updated.shares.is_empty());
-        assert!(lib.remove_share(id, "docs").is_err());
+        assert!(lib.apply(id, remove("docs")).is_err());
         // Deleting a shared folder after saving does not break list() or get().
-        lib.add_share(
-            id,
-            SharedFolder {
-                name: "Gone".into(),
-                path: share_dir.clone(),
-                read_only: true,
-            },
-        )?;
+        lib.apply(id, add("Gone", &share_dir))?;
         fs::remove_dir(&share_dir)?;
         assert_eq!(lib.list()?.len(), 1);
         assert_eq!(lib.get(id)?.shares.len(), 1);
-        lib.remove_share(id, "Gone")?;
+        lib.apply(id, remove("Gone"))?;
 
         lib.delete(id)?;
         assert!(lib.list()?.is_empty());

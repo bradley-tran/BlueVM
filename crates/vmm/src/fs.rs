@@ -5,12 +5,12 @@ use crate::{
     ioapic::InterruptSink,
     machine::Ram,
     pci::extract,
-    share_fs::SavedShares,
+    share_fs::{SavedShares, ShareVolume},
     state::saved,
     virtio::{DeviceSpec, NO_VECTOR, PciCore, PciStep},
 };
 use anyhow::{Context, Result, ensure};
-use bluevm_core::SHARE_TAG;
+use bluevm_core::{SHARE_TAG, SharedFolder};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -55,6 +55,8 @@ pub(crate) enum FsCmd {
         max_reply: usize,
     },
     Reset,
+    /// Switch to these folders. The volumes are those that are new.
+    Update(Vec<SharedFolder>, Vec<ShareVolume>, SyncSender<()>),
     Save(SyncSender<Result<SavedShares>>),
     Restore(Box<SavedShares>, SyncSender<Result<()>>),
 }
@@ -654,7 +656,7 @@ impl Fs {
 mod tests {
     use super::*;
     use crate::{pci::Pci, serial::Serial, share::ShareSession};
-    use bluevm_core::{AudioMode, Network, Resolution, SharedFolder, Uuid, Vm};
+    use bluevm_core::{AudioMode, Network, Resolution, Uuid, Vm};
     use fuse::protocol::*;
     use std::{
         collections::VecDeque,
@@ -982,9 +984,7 @@ mod tests {
             },
         ]);
         let session = ShareSession::new(&vm)?;
-        let mut fs_dev = session
-            .device(Arc::new(|| {}))?
-            .context("expected Fs device")?;
+        let mut fs_dev = session.device(Arc::new(|| {}))?;
         let ram = Ram::new(8 << 20)?;
         configure_device(&mut fs_dev, &ram, OFFERED);
 
@@ -1393,7 +1393,7 @@ mod tests {
             read_only: true,
         }]);
         let session = ShareSession::new(&vm)?;
-        let mut fs_dev = session.device(Arc::new(|| {}))?.context("expected Fs")?;
+        let mut fs_dev = session.device(Arc::new(|| {}))?;
         let ram = Ram::new(8 << 20)?;
         configure_device(&mut fs_dev, &ram, OFFERED);
         assert_eq!(
@@ -1472,6 +1472,26 @@ mod tests {
     }
 
     impl Guest {
+        fn new(mut dev: Fs) -> Result<Self> {
+            let ram = Ram::new(8 << 20)?;
+            configure_device(&mut dev, &ram, OFFERED);
+            let init = fuse_init_msg(1);
+            roundtrip(&mut dev, &ram, REQUESTQ, &init, 256, false);
+            Ok(Self {
+                dev,
+                ram,
+                unique: 1,
+            })
+        }
+
+        /// The contents of the directory with the shared folders.
+        fn folders(&mut self) -> Vec<String> {
+            let fh = self.open(FUSE_OPENDIR, 1, lx::O_RDONLY);
+            let mut names = self.list(1, fh, 0, 4096).0;
+            assert_eq!(names.drain(..2).collect::<Vec<_>>(), [".", ".."]);
+            names
+        }
+
         fn call(&mut self, opcode: u32, node: u64, payload: &[u8]) -> (i32, Vec<u8>) {
             self.unique += 1;
             let req = fuse_req(opcode, self.unique, node, payload);
@@ -1547,21 +1567,8 @@ mod tests {
             read_only,
         };
         let vm = make_vm(vec![share("rw", &rw, false), share("ro", &ro, true)]);
-        let device = |vm: &Vm| -> Result<Fs> {
-            ShareSession::new(vm)?
-                .device(Arc::new(|| {}))?
-                .context("no device")
-        };
-        let mut dev = device(&vm)?;
-        let ram = Ram::new(8 << 20)?;
-        configure_device(&mut dev, &ram, OFFERED);
-        let init = fuse_init_msg(1);
-        roundtrip(&mut dev, &ram, REQUESTQ, &init, 256, false);
-        let mut guest = Guest {
-            dev,
-            ram,
-            unique: 1,
-        };
+        let device = |vm: &Vm| ShareSession::new(vm)?.device(Arc::new(|| {}));
+        let mut guest = Guest::new(device(&vm)?)?;
 
         let root = guest.lookup(1, "rw");
         let mut open = std::collections::HashMap::new();
@@ -1591,7 +1598,13 @@ mod tests {
         let (mut names, offset) = guest.list(many.0, many.1, 0, 512);
         assert!(names.len() > 5 && names.len() < 30, "{names:?}");
 
-        let saved = serde_json::to_vec(&guest.dev.save()?)?;
+        let mut saved = serde_json::to_value(guest.dev.save()?)?;
+        // As in v0.17, which did not store where each folder is.
+        assert_eq!(
+            saved["shares"].as_object_mut().unwrap().remove("slots"),
+            Some(serde_json::json!([0, 1]))
+        );
+        let saved = serde_json::to_vec(&saved)?;
         // Nothing keeps the files open while the VM is suspended.
         guest.dev = Fs::new(Box::new(MockBackend(Default::default())));
         fs::remove_file(path("gone"))?;
@@ -1655,5 +1668,121 @@ mod tests {
         let fresh = guest.open(FUSE_OPEN, open["keep"].0, lx::O_RDONLY);
         assert!(open.values().all(|&(_, fh)| fh != fresh));
         Ok(())
+    }
+
+    #[test]
+    fn folders_change_while_the_guest_runs() -> Result<()> {
+        const ESTALE: i32 = 116;
+        let host = tempfile::tempdir()?;
+        let share = |name: &str, dir: &str, read_only| SharedFolder {
+            name: name.into(),
+            path: host.path().join(dir),
+            read_only,
+        };
+        for dir in ["one", "two"] {
+            fs::create_dir(host.path().join(dir))?;
+            fs::write(host.path().join(dir).join("file"), dir)?;
+        }
+        let change = |session: &ShareSession, shares: &[SharedFolder]| {
+            session.commit(session.prepare(shares)?)
+        };
+        // The first folder can come after the start.
+        let session = ShareSession::new(&make_vm(vec![]))?;
+        let mut guest = Guest::new(session.device(Arc::new(|| {}))?)?;
+        assert!(guest.folders().is_empty());
+        let one = share("one", "one", false);
+        change(&session, std::slice::from_ref(&one))?;
+        assert_eq!(guest.folders(), ["one"]);
+        let root = guest.lookup(1, "one");
+        let file = guest.lookup(root, "file");
+        let fh = guest.open(FUSE_OPEN, file, lx::O_RDWR);
+        let dir_fh = guest.open(FUSE_OPENDIR, root, lx::O_RDONLY);
+        assert_eq!(guest.write(file, fh, 3, b"!"), 0);
+
+        // A folder that cannot be opened changes nothing.
+        let two = share("two", "two", true);
+        let missing = share("missing", "missing", true);
+        assert!(change(&session, &[two.clone(), missing]).is_err());
+        assert_eq!(guest.folders(), ["one"]);
+        assert_eq!(guest.read(file, fh), (0, b"one!".to_vec()));
+
+        change(&session, &[one.clone(), two.clone()])?;
+        assert_eq!(guest.folders(), ["one", "two"]);
+        // A listing that has begun continues after the folder it returned last.
+        let list_fh = guest.open(FUSE_OPENDIR, 1, lx::O_RDONLY);
+        let (names, next) = guest.list(1, list_fh, 0, 100);
+        assert_eq!(names, [".", "..", "one"]);
+
+        // Removing a folder closes its files at once, although the guest still
+        // has them open.
+        let moved = host.path().join("moved");
+        assert!(fs::rename(&one.path, &moved).is_err());
+        change(&session, std::slice::from_ref(&two))?;
+        fs::rename(&one.path, &moved)?;
+        assert_eq!(guest.list(1, list_fh, next, 100).0, ["two"]);
+        assert_eq!(guest.folders(), ["two"]);
+        assert_eq!(guest.read(file, fh).0, -ESTALE);
+        assert_eq!(guest.write(file, fh, 0, b"x"), -ESTALE);
+        let listing = read_in(dir_fh, 0, 512);
+        assert_eq!(guest.call(FUSE_READDIR, root, &listing).0, -ESTALE);
+        assert_eq!(guest.call(FUSE_LOOKUP, root, b"file\0").0, -ESTALE);
+        assert_eq!(guest.call(FUSE_LOOKUP, 1, b"one\0").0, -lx::ENOENT);
+        assert_eq!(guest.call(FUSE_GETATTR, root, &[0; 16]).0, -ESTALE);
+        for (opcode, node, fh) in [(FUSE_RELEASE, file, fh), (FUSE_RELEASEDIR, root, dir_fh)] {
+            guest.ok(opcode, node, &read_in(fh, 0, 0)[..24]);
+        }
+
+        // The same name and another path is a new folder.
+        let one = share("one", "moved", false);
+        change(&session, &[one.clone(), two.clone()])?;
+        assert_eq!(guest.folders(), ["two", "one"]);
+        let new_root = guest.lookup(1, "one");
+        assert_ne!(new_root, root);
+        let file = guest.lookup(new_root, "file");
+        let fh = guest.open(FUSE_OPEN, file, lx::O_RDWR);
+        assert_eq!(guest.write(file, fh, 4, b"!"), 0);
+        assert_eq!(guest.call(FUSE_LOOKUP, root, b"file\0").0, -ESTALE);
+
+        // Without write access, files that are already open cannot be written
+        // either. Everything else continues.
+        let read_only = share("one", "moved", true);
+        change(&session, &[read_only, two.clone()])?;
+        assert_eq!(guest.write(file, fh, 0, b"x"), -lx::EROFS);
+        assert_eq!(guest.read(file, fh), (0, b"one!!".to_vec()));
+        let writable = (lx::O_RDWR as u64).to_le_bytes();
+        assert_eq!(guest.call(FUSE_OPEN, file, &writable).0, -lx::EROFS);
+        change(&session, &[one.clone(), two.clone()])?;
+        assert_eq!(guest.write(file, fh, 0, b"x"), -lx::EROFS);
+        assert_eq!(guest.lookup(new_root, "file"), file);
+        let fh = guest.open(FUSE_OPEN, file, lx::O_RDWR);
+        assert_eq!(guest.write(file, fh, 0, b"O"), 0);
+
+        // One slot is empty now, and the next runner gets another order.
+        let saved = serde_json::to_vec(&guest.dev.save()?)?;
+        guest.dev = Fs::new(Box::new(MockBackend(Default::default())));
+        let session = ShareSession::new(&make_vm(vec![one.clone(), two.clone()]))?;
+        guest.dev = session.device(Arc::new(|| {}))?;
+        guest
+            .dev
+            .restore(serde_json::from_slice(&saved)?, &guest.ram)?;
+        assert_eq!(guest.folders(), ["two", "one"]);
+        assert_eq!(guest.read(file, fh), (0, b"One!!".to_vec()));
+        assert_eq!(guest.lookup(new_root, "file"), file);
+        change(&session, std::slice::from_ref(&one))?;
+        assert_eq!(guest.folders(), ["one"]);
+        assert_eq!(guest.write(file, fh, 0, b"o"), 0);
+
+        // A change without a guest counts for the next one.
+        drop(guest);
+        change(&session, std::slice::from_ref(&two))?;
+        let mut guest = Guest::new(session.device(Arc::new(|| {}))?)?;
+        assert_eq!(guest.folders(), ["two"]);
+        drop(guest);
+
+        // A guest from an older version may not have the device.
+        session.no_device();
+        let error = change(&session, &[one]).unwrap_err();
+        assert!(error.to_string().contains("without support"), "{error}");
+        change(&session, &[])
     }
 }

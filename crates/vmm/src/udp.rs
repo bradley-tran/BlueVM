@@ -1,0 +1,427 @@
+//! UDP port forwards.
+//!
+//! Consomme can receive for the guest, but the guest's answer would leave from
+//! another port than the client wrote to, and most clients ignore that. Here
+//! the answer goes out through the socket that received the question.
+use crate::net::NO_OFFLOAD;
+use bluevm_core::Forward;
+use consomme::Client;
+use pal_async::{
+    driver::Driver,
+    interest::{InterestSlot, PollEvents},
+    socket::PolledSocket,
+};
+use std::{
+    collections::HashMap,
+    io::{self, ErrorKind},
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    task::{Context, Poll},
+    time::{Duration, Instant},
+};
+
+const ETHERNET: usize = 14;
+const IP: usize = 20;
+const UDP: usize = 8;
+/// More would need IP fragments, which the NAT does not support.
+const MAX_PAYLOAD: usize = 1500 - IP - UDP;
+const PROTOCOL: u8 = 17;
+/// The guest can answer a client for this long after its last packet. Without
+/// a limit it could write to any UDP port on Windows' loopback address.
+const ANSWER_TIME: Duration = Duration::from_secs(5 * 60);
+
+/// Both ends of the virtual network, as in the NAT's own packets.
+pub struct Ends {
+    pub gateway: ([u8; 6], Ipv4Addr),
+    pub guest: ([u8; 6], Ipv4Addr),
+}
+
+struct Rule {
+    forward: Forward,
+    socket: PolledSocket<UdpSocket>,
+    /// Until when each client gets answers, by its port on 127.0.0.1.
+    clients: HashMap<u16, Instant>,
+}
+
+pub struct Relay {
+    ends: Ends,
+    rules: Vec<Rule>,
+}
+
+/// The Internet checksum over 16-bit words.
+fn checksum(parts: &[&[u8]]) -> u16 {
+    // Only the last part can have an odd length.
+    let words = parts.iter().flat_map(|part| part.chunks(2));
+    let mut sum: u32 = words
+        .map(|w| u32::from(w[0]) << 8 | u32::from(w.get(1).copied().unwrap_or(0)))
+        .sum();
+    while sum > 0xffff {
+        sum = (sum >> 16) + (sum & 0xffff);
+    }
+    !sum as u16
+}
+
+fn word(bytes: &[u8], at: usize) -> u16 {
+    u16::from_be_bytes([bytes[at], bytes[at + 1]])
+}
+
+/// A complete UDP packet in an Ethernet frame.
+struct Datagram<'a> {
+    source: (Ipv4Addr, u16),
+    target: (Ipv4Addr, u16),
+    payload: &'a [u8],
+}
+
+impl<'a> Datagram<'a> {
+    fn parse(frame: &'a [u8]) -> Option<Self> {
+        let ip = frame.get(ETHERNET..)?;
+        if ip.len() < IP || frame[12..14] != [8, 0] || ip[0] >> 4 != 4 || ip[9] != PROTOCOL {
+            return None;
+        }
+        // Fragments have an offset or the flag for more of them.
+        if word(ip, 6) & 0x3fff != 0 {
+            return None;
+        }
+        let header = usize::from(ip[0] & 15) * 4;
+        let udp = ip.get(header..usize::from(word(ip, 2)))?;
+        if header < IP || udp.len() < UDP {
+            return None;
+        }
+        let address = |at: usize| Ipv4Addr::new(ip[at], ip[at + 1], ip[at + 2], ip[at + 3]);
+        Some(Self {
+            source: (address(12), word(udp, 0)),
+            target: (address(16), word(udp, 2)),
+            payload: udp.get(UDP..usize::from(word(udp, 4)))?,
+        })
+    }
+
+    fn frame(&self, source: [u8; 6], target: [u8; 6]) -> Vec<u8> {
+        let udp_len = (UDP + self.payload.len()) as u16;
+        let mut ip = [0; IP];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&(IP as u16 + udp_len).to_be_bytes());
+        ip[6] = 0x40; // Don't fragment.
+        ip[8] = 64;
+        ip[9] = PROTOCOL;
+        ip[12..16].copy_from_slice(&self.source.0.octets());
+        ip[16..20].copy_from_slice(&self.target.0.octets());
+        let sum = checksum(&[&ip]);
+        ip[10..12].copy_from_slice(&sum.to_be_bytes());
+
+        let mut udp = [0; UDP];
+        udp[..2].copy_from_slice(&self.source.1.to_be_bytes());
+        udp[2..4].copy_from_slice(&self.target.1.to_be_bytes());
+        udp[4..6].copy_from_slice(&udp_len.to_be_bytes());
+        let pseudo = [0, PROTOCOL, udp[4], udp[5]];
+        // Zero means that there is no checksum.
+        let sum = match checksum(&[&ip[12..], &pseudo, &udp, self.payload]) {
+            0 => 0xffff,
+            sum => sum,
+        };
+        udp[6..].copy_from_slice(&sum.to_be_bytes());
+        [&target[..], &source, &[8, 0], &ip, &udp, self.payload].concat()
+    }
+}
+
+impl Relay {
+    pub fn new(ends: Ends) -> Self {
+        Self {
+            ends,
+            rules: Vec::new(),
+        }
+    }
+
+    pub fn open(
+        &mut self,
+        driver: &dyn Driver,
+        forward: Forward,
+        socket: UdpSocket,
+    ) -> io::Result<()> {
+        self.rules.push(Rule {
+            forward,
+            socket: PolledSocket::new(driver, socket)?,
+            clients: HashMap::new(),
+        });
+        Ok(())
+    }
+
+    pub fn close(&mut self, forward: Forward) {
+        self.rules.retain(|rule| rule.forward != forward);
+    }
+
+    /// Pass on what clients sent, for as long as the guest has room.
+    pub fn poll(&mut self, cx: &mut Context<'_>, client: &mut impl Client) {
+        let mut buffer = [0; MAX_PAYLOAD];
+        for rule in &mut self.rules {
+            while client.rx_mtu() != 0 {
+                let received =
+                    rule.socket
+                        .poll_io(cx, InterestSlot::Read, PollEvents::IN, |socket| {
+                            socket.get().recv_from(&mut buffer)
+                        });
+                let (len, from) = match received {
+                    Poll::Pending => break,
+                    Poll::Ready(Ok(received)) => received,
+                    Poll::Ready(Err(error)) if is_about_one_packet(&error) => continue,
+                    Poll::Ready(Err(error)) => {
+                        tracing::warn!(%error, rule = %rule.forward, "cannot receive UDP packets");
+                        break;
+                    }
+                };
+                // The guest only sees the client's port, which is not unique
+                // across all loopback addresses.
+                if from.ip() != Ipv4Addr::LOCALHOST {
+                    continue;
+                }
+                rule.clients
+                    .insert(from.port(), Instant::now() + ANSWER_TIME);
+                let datagram = Datagram {
+                    source: (self.ends.gateway.1, from.port()),
+                    target: (self.ends.guest.1, rule.forward.guest.get()),
+                    payload: &buffer[..len],
+                };
+                let frame = datagram.frame(self.ends.gateway.0, self.ends.guest.0);
+                client.recv(&frame, &NO_OFFLOAD);
+            }
+        }
+    }
+
+    /// Take a frame from the guest if it answers a client.
+    pub fn send(&mut self, frame: &[u8]) -> bool {
+        if self.rules.is_empty() {
+            return false;
+        }
+        let Some(datagram) = Datagram::parse(frame) else {
+            return false;
+        };
+        let ((from, guest), (to, port)) = (datagram.source, datagram.target);
+        if (from, to) != (self.ends.guest.1, self.ends.gateway.1) {
+            return false;
+        }
+        let Some(rule) = self
+            .rules
+            .iter()
+            .find(|rule| rule.forward.guest.get() == guest)
+        else {
+            return false;
+        };
+        if rule
+            .clients
+            .get(&port)
+            .is_none_or(|&end| end < Instant::now())
+        {
+            return false;
+        }
+        let client = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        // As on any network, a packet can get lost.
+        if let Err(error) = rule.socket.get().send_to(datagram.payload, client) {
+            tracing::debug!(%error, rule = %rule.forward, "dropped UDP answer");
+        }
+        true
+    }
+}
+
+/// Windows reports here that an earlier answer found no listener, or that a
+/// packet was too large for the buffer. The next packet can still be good.
+fn is_about_one_packet(error: &io::Error) -> bool {
+    const WSAEMSGSIZE: i32 = 10040;
+    error.kind() == ErrorKind::ConnectionReset || error.raw_os_error() == Some(WSAEMSGSIZE)
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use anyhow::Result;
+    use consomme::ChecksumState;
+    use pal_async::{DefaultDriver, DefaultPool, timer::PolledTimer};
+    use std::future::poll_fn;
+
+    const GATEWAY: ([u8; 6], Ipv4Addr) = ([1; 6], Ipv4Addr::new(10, 0, 2, 1));
+    const GUEST: ([u8; 6], Ipv4Addr) = ([2; 6], Ipv4Addr::new(10, 0, 2, 2));
+
+    /// What a guest finds in a packet: the client's port, its own port and the
+    /// payload.
+    pub fn received(frame: &[u8]) -> (u16, u16, Vec<u8>) {
+        let datagram = Datagram::parse(frame).expect("a UDP packet");
+        let (ip, udp) = frame[ETHERNET..].split_at(IP);
+        assert_eq!(checksum(&[ip]), 0);
+        let len = (udp.len() as u16).to_be_bytes();
+        assert_eq!(
+            checksum(&[&ip[12..], &[0, PROTOCOL, len[0], len[1]], udp]),
+            0
+        );
+        assert_eq!((datagram.source.0, datagram.target.0), (GATEWAY.1, GUEST.1));
+        let (client, guest) = (datagram.source.1, datagram.target.1);
+        (client, guest, datagram.payload.to_vec())
+    }
+
+    /// A packet from the guest to a port of the gateway.
+    pub fn answer(from: u16, to: u16, payload: &[u8]) -> Vec<u8> {
+        let datagram = Datagram {
+            source: (GUEST.1, from),
+            target: (GATEWAY.1, to),
+            payload,
+        };
+        datagram.frame(GUEST.0, GATEWAY.0)
+    }
+
+    struct Guest {
+        driver: DefaultDriver,
+        frames: Vec<Vec<u8>>,
+        room: usize,
+    }
+
+    impl Client for Guest {
+        fn driver(&self) -> &dyn Driver {
+            &self.driver
+        }
+        fn recv(&mut self, frame: &[u8], _: &ChecksumState) {
+            self.room -= 1;
+            self.frames.push(frame.to_vec());
+        }
+        fn rx_mtu(&mut self) -> usize {
+            self.room
+        }
+    }
+
+    impl Guest {
+        /// Poll until `count` packets are there, or for a short while.
+        async fn wait(&mut self, relay: &mut Relay, count: usize) -> Vec<(u16, u16, Vec<u8>)> {
+            let mut timer = PolledTimer::new(&self.driver);
+            let end = Instant::now() + Duration::from_secs(if count == 0 { 0 } else { 5 });
+            while self.frames.len() < count && Instant::now() < end {
+                let mut tick = std::pin::pin!(timer.sleep(Duration::from_millis(50)));
+                poll_fn(|cx| {
+                    let before = self.frames.len();
+                    relay.poll(cx, self);
+                    if self.frames.len() > before {
+                        return Poll::Ready(());
+                    }
+                    std::future::Future::poll(tick.as_mut(), cx).map(|_| ())
+                })
+                .await;
+            }
+            let frames = std::mem::take(&mut self.frames);
+            frames.iter().map(|frame| received(frame)).collect()
+        }
+    }
+
+    fn client() -> Result<UdpSocket> {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        socket.set_read_timeout(Some(Duration::from_millis(500)))?;
+        Ok(socket)
+    }
+
+    fn port(socket: &UdpSocket) -> u16 {
+        socket.local_addr().unwrap().port()
+    }
+
+    fn read(socket: &UdpSocket) -> io::Result<Vec<u8>> {
+        let mut buffer = [0; 2048];
+        let len = socket.recv(&mut buffer)?;
+        Ok(buffer[..len].to_vec())
+    }
+
+    #[test]
+    fn answers_only_reach_recent_clients() -> Result<()> {
+        DefaultPool::run_with(async |driver: DefaultDriver| {
+            let mut guest = Guest {
+                driver: driver.clone(),
+                frames: Vec::new(),
+                room: 100,
+            };
+            let mut relay = Relay::new(Ends {
+                gateway: GATEWAY,
+                guest: GUEST,
+            });
+            assert!(!relay.send(&answer(53, 1, b"")));
+            let forward: Forward = "5353:53/udp".parse()?;
+            let host = client()?;
+            let address = host.local_addr()?;
+            relay.open(&driver, forward, host)?;
+
+            // Both are connected, so they only accept answers from the port
+            // that they write to.
+            let (one, two) = (client()?, client()?);
+            one.connect(address)?;
+            two.connect(address)?;
+            one.send(b"one")?;
+            assert_eq!(
+                guest.wait(&mut relay, 1).await,
+                [(port(&one), 53, b"one".to_vec())]
+            );
+            two.send(b"two")?;
+            assert_eq!(
+                guest.wait(&mut relay, 1).await,
+                [(port(&two), 53, b"two".to_vec())]
+            );
+            assert!(relay.send(&answer(53, port(&one), b"1")));
+            assert!(relay.send(&answer(53, port(&two), b"")));
+            assert_eq!(read(&one)?, b"1");
+            assert_eq!(read(&two)?, b"");
+
+            // Everything else on this address stays out of reach.
+            let other = client()?;
+            assert!(!relay.send(&answer(53, port(&other), b"x")));
+            assert!(!relay.send(&answer(54, port(&one), b"x")));
+            let mut wrong = answer(53, port(&one), b"x");
+            wrong[ETHERNET + 19] = 3;
+            assert!(!relay.send(&wrong));
+            let mut fragment = answer(53, port(&one), b"x");
+            fragment[ETHERNET + 6] = 0x20;
+            assert!(!relay.send(&fragment));
+            for client in relay.rules[0].clients.values_mut() {
+                *client = Instant::now();
+            }
+            assert!(!relay.send(&answer(53, port(&one), b"x")));
+            for silent in [&one, &other] {
+                assert!(read(silent).is_err());
+            }
+
+            // The answer to a client that has gone causes an error here.
+            two.send(b"two")?;
+            assert_eq!(guest.wait(&mut relay, 1).await.len(), 1);
+            let gone = port(&two);
+            drop(two);
+            assert!(relay.send(&answer(53, gone, b"x")));
+            one.send(&[1; MAX_PAYLOAD + 1])?;
+            one.send(&[2; MAX_PAYLOAD])?;
+            let packets = guest.wait(&mut relay, 1).await;
+            assert_eq!(packets, [(port(&one), 53, vec![2; MAX_PAYLOAD])]);
+            assert!(relay.send(&answer(53, port(&one), &[3; MAX_PAYLOAD])));
+            assert_eq!(read(&one)?, [3; MAX_PAYLOAD]);
+
+            // Packets wait until the guest has room.
+            guest.room = 1;
+            one.send(b"a")?;
+            one.send(b"b")?;
+            assert_eq!(guest.wait(&mut relay, 1).await.len(), 1);
+            guest.room = 1;
+            assert_eq!(guest.wait(&mut relay, 1).await[0].2, b"b");
+
+            relay.close(forward);
+            assert!(!relay.send(&answer(53, port(&one), b"x")));
+            drop(client()?);
+            UdpSocket::bind(address)?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn damaged_packets_are_ignored() {
+        let packet = answer(53, 1000, b"data");
+        assert!(Datagram::parse(&packet).is_some());
+        for len in 0..packet.len() {
+            assert!(Datagram::parse(&packet[..len]).is_none(), "{len}");
+        }
+        for (at, value) in [(12, 0x86), (14, 0x65), (14, 0x44), (14, 0x4f), (23, 6)] {
+            let mut bad = packet.clone();
+            bad[at] = value;
+            assert!(Datagram::parse(&bad).is_none(), "{at}");
+        }
+        for len in [0u16, 7, 13, 0xffff] {
+            let mut bad = packet.clone();
+            bad[ETHERNET + IP + 4..][..2].copy_from_slice(&len.to_be_bytes());
+            assert!(Datagram::parse(&bad).is_none(), "{len}");
+        }
+    }
+}

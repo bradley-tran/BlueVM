@@ -31,6 +31,11 @@ impl Saved {
     pub fn iso(&self) -> bool {
         self.iso
     }
+
+    /// Before v0.18 only VMs with shared folders had the device for them.
+    pub fn has_shares(&self) -> bool {
+        self.board.pci.fs.is_some()
+    }
 }
 
 /// What stays the same for as long as the guest lives, across suspends.

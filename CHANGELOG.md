@@ -1,5 +1,15 @@
 # Revision history of BlueVM
 
+## 0.18.0 -- 2026-12-24
+
+- Change port forwards and shared folders while a VM runs. Use **Settings** in the manager, `bluevm share`, `bluevm network` or the new `bluevm forward list|add|remove`. The guest does not have to restart, and the changes also survive a restart. All other settings still need a shutdown. See [Port forwards](README.md#port-forwards) and [Shared folders](README.md#shared-folders).
+- Removing a TCP forward only stops new connections. Open ones, such as an SSH session, continue. Removing a shared folder takes effect at once. Windows can then rename or eject it, and guest programs with open files there get an error.
+- Forward UDP ports, for example with `bluevm forward add <vm> 5353:53/udp`.
+- Fix a guest that stops early in its boot with `IO-APIC + timer doesn't work!` while the PC is busy. With all processors under load, 10 of 20 starts of Linux Mint failed before this change. Now all 20 succeed.
+- **Every VM now has the folder `/mnt/shared`**, even without shared folders. It is empty until you add one.
+- VMs that you suspended with v0.16 or v0.17 resume in v0.18. If such a VM had no shared folders, the first one that you add appears after the guest restarts, and BlueVM says so.
+- **Resume and shut down suspended VMs before you go back to an older version.** v0.16 and v0.17 refuse a state that v0.18 has saved. v0.17 and older ignore UDP forwards, and remove them when they save a VM, for example when they suspend it. Existing VMs need no changes.
+
 ## 0.17.0 -- 2026-12-24
 
 - Stop the picture from flashing black while something moves. The console skipped the guest's picture until each new frame had reached the graphics card. In captures of a moving picture, up to 44% of the time was black. Now none is.
