@@ -18,6 +18,45 @@ pub(super) fn check_write_budget() -> io::Result<()> {
 }
 
 #[test]
+fn clone_error_does_not_publish_a_partial_disk() -> Result<()> {
+    use crate::{CloneOptions, Library, Vm};
+    let temp = tempfile::tempdir()?;
+    let lib = Library::at(temp.path().to_owned())?;
+    let vm: Vm = serde_json::from_value(serde_json::json!({
+        "id": Uuid::new_v4(), "name":"Test", "version":1, "disk_gib":16,
+        "iso":"missing.iso", "installed":true, "memory_mib":4096
+    }))?;
+    let id = lib.insert(vm)?.id;
+    let lease = lib.acquire(id)?;
+    let disk = lease.disk()?;
+    disk.write_at(0, &[7; 512])?;
+    disk.write_at((16 << 30) - 512, &[8; 512])?;
+    disk.close()?;
+    drop(lease);
+    WRITES_LEFT.set(Some(1));
+    let copy = lib.clone_vm(
+        id,
+        CloneOptions {
+            name: "Copy".into(),
+            ..Default::default()
+        },
+        |_| std::ops::ControlFlow::Continue(()),
+    );
+    assert_eq!(WRITES_LEFT.replace(None), Some(0));
+    assert_eq!(
+        copy.unwrap_err()
+            .downcast_ref::<io::Error>()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::StorageFull
+    );
+    assert_eq!(lib.list()?.len(), 1);
+    assert_eq!(fs::read_dir(temp.path())?.count(), 2);
+    assert!(!lib.busy(id));
+    Ok(())
+}
+
+#[test]
 fn out_of_space_removes_partial_child() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
@@ -67,6 +106,12 @@ fn branching_and_recovery() -> Result<()> {
     let mut read = vec![0; SIZE as usize];
     sealed.read_at(0, &mut read)?;
     assert_eq!(read.iter().zip(&expected).position(|(a, b)| a != b), None);
+    let file = File::create_new(dir.join("clone.raw"))?;
+    file.set_len(SIZE)?;
+    let raw = Disk::raw(file)?;
+    sealed.flatten(&raw, |_| Ok(()))?;
+    raw.close()?;
+    assert_eq!(fs::read(dir.join("clone.raw"))?, expected);
     sealed.child(dir, vm, b, false)?;
     drop(sealed);
     let child = open(&[a, b], true)?;

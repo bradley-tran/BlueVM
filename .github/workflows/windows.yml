@@ -15,7 +15,7 @@ jobs:
       - run: cargo +stable clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo +stable test --workspace --locked
       - run: ./scripts/package.ps1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: BlueVM-windows-x64
           path: target/BlueVM-*-windows-x64.zip

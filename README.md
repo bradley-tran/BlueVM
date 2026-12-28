@@ -41,6 +41,27 @@ Closing either window or exiting the CLI leaves the VM running in the current Wi
 
 Use `stop Debian --force` only when necessary. It cuts power and can lose guest data. `delete Debian` permanently removes a stopped VM and its disk after name confirmation. `--yes` skips the prompt.
 
+## Clone a VM
+
+Boot the installed system once so BlueVM recognizes it, then shut down the guest. Choose **Clone VM** in the manager to copy its current disk, or open **Snapshots** and choose **Clone** beside a saved state. Pick a unique name, adjust the settings and choose **Clone VM**. The new VM starts out stopped.
+
+```powershell
+.\bluevm.exe clone Debian Debian-Dev
+.\bluevm.exe clone Debian Debian-Test --snapshot clean-install
+.\bluevm.exe clone Ubuntu Ubuntu-Lab --cpus 4 --memory 8192 --network off
+.\bluevm.exe clone Debian Debian-Copy --clipboard off --json
+```
+
+Use a name or UUID for the source and snapshot. The clone inherits the source's **current settings**, even when copying an older snapshot. Override them with `--cpus`, `--memory`, `--display`, `--resolution`, `--audio`, `--clipboard` and `--network` using the same values as `create`. The installer profile and disk capacity stay the same. You can clone and boot without the ISO.
+
+The clone gets its own VM ID, virtual MAC address and independent sparse RAW disk with no snapshot history. You can delete either VM without affecting the other. BlueVM clears shared folders and TCP forwards. Add them separately after cloning.
+
+**Linux identities are copied.** Both disks contain the same hostname, machine ID, accounts, credentials and SSH host keys. If the clone needs a separate identity, start with networking and clipboard off and change the guest settings before connecting it.
+
+Allow up to the virtual disk capacity in free space. Progress includes empty regions skipped on sparse disks. The source stays busy while the initiating client copies the disk. Use **Cancel** or press **Ctrl+C** in the CLI. Closing the manager asks before canceling. With `--json`, stdout contains the same result as `info --json` on success. Warnings and errors go to stderr.
+
+BlueVM publishes the new VM only after the copy finishes. If the client is forcibly terminated, a partial `.cloning-<uuid>` directory may remain in the library. It stays hidden from the manager and CLI. After confirming no copies are running, inspect the directory and remove only the abandoned staging directory to reclaim space. If a disk needs log recovery, boot the source and shut it down cleanly before trying again.
+
 ## Disk snapshots
 
 Use a snapshot to undo changes to an installed system. Boot the installed disk once so BlueVM can recognize it, then shut down the guest cleanly. Open **Snapshots** in the manager, enter a name and choose **Create snapshot**. You can list snapshots while running. Creating, restoring, deleting and consolidating require a stopped VM.
@@ -192,7 +213,7 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 ## Limits and troubleshooting
 
 - BlueVM directly boots Linux with a `virtio-gpu` 2D display (or optional fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices.
-- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, 3D GPU acceleration, microphone/audio capture, per-endpoint host audio selection, live shared-folder hotplug, rich-text/HTML or file drag-and-drop clipboard transfers, USB, live snapshots and saved memory are outside v0.11.
+- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, 3D GPU acceleration, microphone/audio capture, per-endpoint host audio selection, live shared-folder hotplug, rich-text/HTML or file drag-and-drop clipboard transfers, USB, live snapshots and saved memory are outside v0.12.
 - All 1–8 vCPU guests require WHP Local APIC (`xAPIC`) emulation. BlueVM provides a 24-pin Intel `82093AA` I/O APIC (`0xfec0_0000`), ACPI `DSDT` `_PRT` INTx routing (GSIs 16–23), and per-device MSI-X vectors across all vCPUs. All Virtio devices use the modern Virtio 1.0 PCI transport, including multi-queue `virtio-blk` (`1af4:1042`, one queue and vector per vCPU on `/dev/vda`), `virtio-net` (`1af4:1041`, split RX/TX vectors), and `virtio-rng` (`1af4:1044`, host entropy via Windows `BCryptGenRandom`). CPU hotplug and affinity controls are unavailable.
 - Networking supports IPv4 NAT and local TCP forwards. IPv6 forwarding, UDP port forwards, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.
@@ -214,7 +235,7 @@ cargo test --workspace --locked
 .\scripts\package.ps1
 ```
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.11.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.12.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
 On a WHP host with enough free RAM for a 6 GiB guest, run the hardware tests separately. The live tests boot both installers at all eight CPU counts with **Virtio GPU** + NAT + audio On + bidirectional clipboard + a temporary shared folder and **Software framebuffer** + Off + audio Off + clipboard Off + no shares, rotating through all three resolutions. Each boot runs in a child process with a three-minute Debian or five-minute Ubuntu timeout. Tests check Linux CPU discovery, I/O APIC discovery (`IOAPIC[0]`), modern `virtio-blk` (`1af4:1042`), `virtio-net` (`1af4:1041`), `virtio-rng` (`1af4:1044`), display PCI ID (`1af4:1050` when using Virtio GPU), audio PCI ID, virtio-fs PCI ID, virtio-console PCI ID (`1af4:1043` when clipboard is enabled), both block devices, the tablet PCI ID, the expected display driver, framebuffer dimensions, visible output and systemd startup.
 
@@ -229,6 +250,8 @@ The boot checks stop at systemd. For release validation, complete each graphical
 Use a separate disposable VM for each image. After installation, shut down and make the ISO unavailable. Boot the same disk at 1, 2, 4 and 8 vCPUs. Verify `nproc` and the contents of a persistent file after each boot.
 
 Test an installed v0.4 Debian VM and a fresh Ubuntu VM. For each, create a snapshot, change a persistent file, update the kernel and rebuild its initrd. Boot the modified disk, then restore the original snapshot. Verify the original file and boot image. Restore the automatic snapshot and consolidate. Verify the modified system again. Check both clients and confirm that deleting a shared ancestor leaves the remaining branches usable.
+
+For each installed test guest, clone the current disk and an older snapshot without the ISO. Verify their different file contents and settings. Boot the source and clone together, check their MAC addresses and NAT connectivity, and make distinct persistent changes. Shut down and delete the disposable source and all its snapshots, then reboot the clones. Check cancellation in both clients and confirm the source still boots.
 
 Run CPU-bound workers on all eight cores for 30 minutes while verifying disk writes and transferring checksummed data over SSH. Confirm that the workers execute concurrently and check for stalls, kernel errors or mismatched data. Run ten consecutive restarts, then verify graceful shutdown. Test force-off separately on a disposable VM.
 

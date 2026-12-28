@@ -11,6 +11,7 @@ use std::{
     io::{self, Write},
     path::PathBuf,
 };
+mod cloning;
 mod share;
 mod snapshot;
 
@@ -30,6 +31,8 @@ enum Command {
     /// Manage offline copy-on-write disk snapshots.
     #[command(subcommand)]
     Snapshot(snapshot::Command),
+    /// Copy a stopped installation or snapshot to an independent VM.
+    Clone(cloning::Args),
     /// Manage host–guest shared folders (mounted at /mnt/shared).
     #[command(subcommand)]
     Share(share::Command),
@@ -247,6 +250,10 @@ async fn execute(args: Args) -> Result<()> {
     match args.command {
         Command::Doctor | Command::Images => unreachable!(),
         Command::Snapshot(command) => snapshot::execute(&lib, command, json)?,
+        Command::Clone(args) => {
+            let vm = cloning::execute(&lib, args, json).await?;
+            show(&lib, &vm, json).await
+        }
         Command::Share(command) => share::execute(&lib, command, json)?,
         Command::Create {
             name,

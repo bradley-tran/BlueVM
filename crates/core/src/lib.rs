@@ -1,5 +1,7 @@
 //! Shared, per-user BlueVM inventory. A file lock, never a saved PID, owns a VM.
+mod cloning;
 pub mod control;
+pub use cloning::{CLONE_WARNING, CloneOptions, CloneProgress};
 mod disk;
 pub use disk::Disk;
 mod snapshot;
@@ -18,15 +20,10 @@ pub use share::{
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
-    os::windows::io::AsRawHandle,
     path::{Path, PathBuf},
 };
 pub use uuid::Uuid;
-use windows_sys::Win32::System::{
-    IO::DeviceIoControl,
-    Ioctl::FSCTL_SET_SPARSE,
-    Threading::{GetCurrentProcess, GetProcessAffinityMask},
-};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
 pub const DISK: &str = "disk.raw";
 pub const LOG: &str = "serial.log";
 pub const ERROR: &str = "last-error.txt";
@@ -244,6 +241,8 @@ pub enum InventoryError {
     Missing(String),
     #[error("a VM named {0} already exists")]
     Duplicate(String),
+    #[error("clone canceled")]
+    CloneCanceled,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Vm {
@@ -456,39 +455,23 @@ impl Library {
         vm.validate()?;
         self.insert(vm)
     }
-    fn insert(&self, vm: Vm) -> Result<Vm> {
-        let _guard = lock(&self.0.join("inventory.lock"))?;
+    fn check_new_name(&self, name: &str) -> Result<()> {
         if self
             .list()?
             .iter()
-            .any(|v| v.name.to_lowercase() == vm.name.to_lowercase())
+            .any(|v| v.name.to_lowercase() == name.to_lowercase())
         {
-            return Err(InventoryError::Duplicate(vm.name).into());
+            return Err(InventoryError::Duplicate(name.to_owned()).into());
         }
+        Ok(())
+    }
+    fn insert(&self, vm: Vm) -> Result<Vm> {
+        let _guard = lock(&self.0.join("inventory.lock"))?;
+        self.check_new_name(&vm.name)?;
         let dir = self.dir(vm.id);
         fs::create_dir(&dir)?;
         let result = (|| -> Result<()> {
-            let disk = File::create_new(dir.join(DISK))?;
-            let mut bytes = 0;
-            // SAFETY: synchronous control on the newly-created file with no input/output buffers.
-            let ok = unsafe {
-                DeviceIoControl(
-                    disk.as_raw_handle(),
-                    FSCTL_SET_SPARSE,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null_mut(),
-                    0,
-                    &mut bytes,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok == 0 {
-                return Err(std::io::Error::last_os_error())
-                    .context("sparse disk creation failed, use NTFS");
-            }
-            disk.set_len(u64::from(vm.disk_gib) << 30)?;
-            drop(disk);
+            Disk::create_sparse(&dir, vm.disk_gib)?;
             Lease {
                 vm: vm.clone(),
                 dir: dir.clone(),
