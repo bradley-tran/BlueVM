@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 license = "GPL-3.0-only"
 rust-version = "1.97"
@@ -62,8 +62,9 @@ debug = 0
 [profile.dev.package.sha2]
 opt-level = 3
 
+# The device emulation loop and guest memory copies also run in the debug runner.
 [profile.dev.package.bluevm-vmm]
-opt-level = 1
+opt-level = 3
 
 [profile.release]
 strip = "debuginfo"

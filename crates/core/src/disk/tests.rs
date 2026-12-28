@@ -3,8 +3,107 @@ use std::time::Instant;
 
 const SIZE: u64 = 8 << 20;
 
+#[test]
+fn positioned_writes_handle_short_transfers_and_errors() -> Result<()> {
+    let mut calls = Vec::new();
+    write_all_at(0x1_0000_0000, b"abcde", |offset, data| {
+        calls.push((offset, data.to_vec()));
+        match calls.len() {
+            1 => Err(io::ErrorKind::Interrupted.into()),
+            _ => Ok(data.len().min(3)),
+        }
+    })?;
+    assert_eq!(
+        calls,
+        [
+            (0x1_0000_0000, b"abcde".to_vec()),
+            (0x1_0000_0000, b"abcde".to_vec()),
+            (0x1_0000_0003, b"de".to_vec()),
+        ]
+    );
+    assert_eq!(
+        write_all_at(0, &[1], |_, _| Ok(0)).unwrap_err().kind(),
+        io::ErrorKind::WriteZero
+    );
+    let error = write_all_at(0, &[1, 2], |offset, _| {
+        if offset == 0 {
+            Ok(1)
+        } else {
+            Err(io::ErrorKind::StorageFull.into())
+        }
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    Ok(())
+}
+
+#[test]
+fn sparse_raw_writes_persist_after_reopen() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let vm = Uuid::new_v4();
+    let disk = Disk::create_sparse(temp.path(), 5)?;
+    assert!(disk.is_raw());
+    let high = disk.capacity() - 512;
+    disk.write_at(high, &[7; 512])?;
+    disk.write_at(512, &[9; 512])?;
+    disk.flush()?;
+    disk.close()?;
+    let disk = Disk::open(temp.path(), vm, high + 512, &[], false, false)?;
+    for (offset, value) in [(0, 0), (512, 9), (high, 7)] {
+        let mut buf = [0; 512];
+        disk.read_at(offset, &mut buf)?;
+        assert_eq!(buf, [value; 512]);
+    }
+    Ok(())
+}
+
 thread_local! {
     static WRITES_LEFT: std::cell::Cell<Option<usize>> = const {std::cell::Cell::new(None)};
+    static SYNCS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+    static FAIL_SYNC: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
+
+pub(super) fn record_sync() -> io::Result<()> {
+    SYNCS.set(SYNCS.get() + 1);
+    if FAIL_SYNC.replace(false) {
+        return Err(io::ErrorKind::StorageFull.into());
+    }
+    Ok(())
+}
+
+#[test]
+fn only_a_successful_flush_covers_unchanged_exclusive_raw_data() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let vm = Uuid::new_v4();
+    Disk::create_sparse(dir.path(), 1)?.close()?;
+    let disk = Disk::open(dir.path(), vm, 1 << 30, &[], true, false)?;
+    SYNCS.set(0);
+    disk.flush()?;
+    disk.read_at(0, &mut [0; 512])?;
+    disk.flush()?;
+    assert_eq!(SYNCS.get(), 1);
+    disk.write_at(0, &[1; 512])?;
+    FAIL_SYNC.set(true);
+    assert!(disk.flush().is_err());
+    disk.flush()?;
+    disk.flush()?;
+    assert_eq!(SYNCS.get(), 3);
+    WRITES_LEFT.set(Some(0));
+    assert!(disk.write_at(0, &[2; 512]).is_err());
+    WRITES_LEFT.set(None);
+    disk.flush()?;
+    assert_eq!(SYNCS.get(), 4);
+    disk.close()?;
+    assert_eq!(SYNCS.get(), 5);
+    // Disk::raw does not guarantee exclusive access. A second handle can
+    // modify the file between any two flush requests.
+    let file = tempfile::tempfile()?;
+    let disk = Disk::raw(file.try_clone()?)?;
+    disk.flush()?;
+    file.set_len(512)?;
+    disk.flush()?;
+    assert_eq!(SYNCS.get(), 7);
+    Ok(())
 }
 
 pub(super) fn check_write_budget() -> io::Result<()> {
@@ -88,6 +187,7 @@ fn branching_and_recovery() -> Result<()> {
     open(&[], false)?.child(dir, vm, a, false)?;
     let mut expected = original.clone();
     let mut first = open(&[a], true)?;
+    assert!(!first.is_raw());
     let mut seed = 13_u32;
     for i in 0..64 {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);

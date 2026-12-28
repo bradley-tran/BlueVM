@@ -62,6 +62,14 @@ Allow up to the virtual disk capacity in free space. Progress includes empty reg
 
 BlueVM publishes the new VM only after the copy finishes. If the client is forcibly terminated, a partial `.cloning-<uuid>` directory may remain in the library. It stays hidden from the manager and CLI. After confirming no copies are running, inspect the directory and remove only the abandoned staging directory to reclaim space. If a disk needs log recovery, boot the source and shut it down cleanly before trying again.
 
+## Virtual disk writes
+
+Fresh VMs and independent clones use a sparse RAW system disk. Starting in v0.13, BlueVM gathers guest writes directly into reusable buffers. When the guest submits several writes together, the disk worker combines adjacent ranges and wakes the VM once per batch. Each batch holds up to 32 requests or 1 MiB. Larger requests run individually.
+
+Writes still use Windows file caching. Guest flushes wait for earlier writes across all queues. On an exclusively opened RAW disk, a successful host flush also covers later flush requests until the next write attempt. A failed flush must be retried. BlueVM always flushes the system disk at shutdown. No configuration or disk conversion is required. VMs with snapshot layers keep their existing VHDX write path.
+
+To inspect disk activity, set `$env:RUST_LOG='bluevm=info,bluevm_vmm::block=debug'` before launching BlueVM. After shutdown, check `runner.log` for request counts, host writes, merges, worker wakeups, queue stalls and total flush time. The system disk has `ro=false`.
+
 ## Disk snapshots
 
 Use a snapshot to undo changes to an installed system. Boot the installed disk once so BlueVM can recognize it, then shut down the guest cleanly. Open **Snapshots** in the manager, enter a name and choose **Create snapshot**. You can list snapshots while running. Creating, restoring, deleting and consolidating require a stopped VM.
@@ -213,7 +221,7 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 ## Limits and troubleshooting
 
 - BlueVM directly boots Linux with a `virtio-gpu` 2D display (or optional fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices.
-- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, 3D GPU acceleration, microphone/audio capture, per-endpoint host audio selection, live shared-folder hotplug, rich-text/HTML or file drag-and-drop clipboard transfers, USB, live snapshots and saved memory are outside v0.12.
+- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, 3D GPU acceleration, microphone/audio capture, per-endpoint host audio selection, live shared-folder hotplug, rich-text/HTML or file drag-and-drop clipboard transfers, USB, live snapshots and saved memory are outside v0.13.
 - All 1–8 vCPU guests require WHP Local APIC (`xAPIC`) emulation. BlueVM provides a 24-pin Intel `82093AA` I/O APIC (`0xfec0_0000`), ACPI `DSDT` `_PRT` INTx routing (GSIs 16–23), and per-device MSI-X vectors across all vCPUs. All Virtio devices use the modern Virtio 1.0 PCI transport, including multi-queue `virtio-blk` (`1af4:1042`, one queue and vector per vCPU on `/dev/vda`), `virtio-net` (`1af4:1041`, split RX/TX vectors), and `virtio-rng` (`1af4:1044`, host entropy via Windows `BCryptGenRandom`). CPU hotplug and affinity controls are unavailable.
 - Networking supports IPv4 NAT and local TCP forwards. IPv6 forwarding, UDP port forwards, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.
@@ -235,7 +243,44 @@ cargo test --workspace --locked
 .\scripts\package.ps1
 ```
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.12.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The GUI and CLI start the `bluevm-runner.exe` beside them. After changing VM code, run `cargo build --workspace --locked` and start the VM again. Running `cargo run -p bluevm-gui` alone can leave an older runner in place. The debug profile optimizes the virtual machine monitor while keeping debug assertions enabled.
+
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.13.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
+
+### Measuring RAW write performance
+
+Use a disposable Debian Xfce installation with 2 vCPUs, 4096 MiB RAM and a 32 GiB disk. Install `fio` and `python3`, and ensure `build-essential`, `cmake` and `ninja-build` are absent. Cache the packages with `sudo apt-get -y --download-only --no-install-recommends install build-essential cmake ninja-build`. Copy [the benchmark script](scripts/bench-raw.sh) into the guest, then shut it down.
+
+For each measurement, clone that stopped guest and run `sudo bash bench-raw.sh` inside the fresh clone. The script times the offline package installation through the final `sync`, then runs four direct-I/O jobs against a temporary 256 MiB file in `/var/tmp`. Use the same host drive, alternate release builds within five pairs, and compare medians. Each measurement installs packages on its clone.
+
+On one Windows host, the initial v0.13 disk changes completed the cached install faster in all five pairs. The table shows medians from release builds before the subsequent guest memory and graphics optimizations. The automated test ran in the installed Debian 13.8 Xfce filesystem before desktop startup. It installed 12 packages from 29.3 MB of cached archives, including G++ 14. One v0.12 `fio` job stalled after the installation completed. We retained the original install timing and repeated the disk measurements on a fresh clone.
+
+| Workload | v0.12 | v0.13 |
+| --- | ---: | ---: |
+| Offline toolchain installation through sync | 12.021 s | 9.216 s |
+| 4 KiB random write, queue depth 16 | 48,309 IOPS | 58,289 IOPS |
+| 128 KiB sequential write, queue depth 16 | 1,102 MiB/s | 938 MiB/s |
+| 4 KiB random write, queue depth 1, mean latency | 75.03 µs | 74.81 µs |
+| Mean fsync latency after each 4 KiB write | 7.81 ms | 7.92 ms |
+
+Sequential throughput after installation fell 15% at the median, ranging from 752–1,126 MiB/s on v0.12 and 885–1,589 MiB/s on v0.13. Running only the sequential job on the same RAW disk in three separate pairs gave medians of 689 and 1,116 MiB/s respectively. The sequential result depends on the test conditions.
+
+### Measuring Ubuntu live media performance
+
+Compare debug runners on the same host drive. Start each run with a fresh disposable RAW disk, 4 vCPUs, 8 GiB of RAM, 1280×720 Virtio GPU and networking off. Boot Ubuntu Desktop 26.04.1 and let GNOME and the installer start. In the live session, mount an empty ext4 filesystem on the test disk at `/mnt`. Use a root Bash shell to time a file copy from the live image and a separate sequential write.
+
+```bash
+set -eu
+test "$(findmnt -n -o FSTYPE --mountpoint /mnt)" = ext4
+work=$(mktemp -d /mnt/bluevm-bench.XXXXXXXX)
+sync
+time { cp -ax /usr/bin /usr/share/doc "$work/"; sync; }
+time dd if=/dev/zero of="$work/data" bs=1M count=512 conv=fdatasync
+```
+
+Record both elapsed times separately. The copy includes decompression, file metadata, writes and the final sync. The sequential test measures a large write through the final data flush. Full installation also includes package configuration and may include downloads. Discard the test VM after the measurement.
+
+### Hardware checks
 
 On a WHP host with enough free RAM for a 6 GiB guest, run the hardware tests separately. The live tests boot both installers at all eight CPU counts with **Virtio GPU** + NAT + audio On + bidirectional clipboard + a temporary shared folder and **Software framebuffer** + Off + audio Off + clipboard Off + no shares, rotating through all three resolutions. Each boot runs in a child process with a three-minute Debian or five-minute Ubuntu timeout. Tests check Linux CPU discovery, I/O APIC discovery (`IOAPIC[0]`), modern `virtio-blk` (`1af4:1042`), `virtio-net` (`1af4:1041`), `virtio-rng` (`1af4:1044`), display PCI ID (`1af4:1050` when using Virtio GPU), audio PCI ID, virtio-fs PCI ID, virtio-console PCI ID (`1af4:1043` when clipboard is enabled), both block devices, the tablet PCI ID, the expected display driver, framebuffer dimensions, visible output and systemd startup.
 

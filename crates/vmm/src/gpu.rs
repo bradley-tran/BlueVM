@@ -108,13 +108,25 @@ impl PixelFormat {
 
     // Linux allocates XRGB dumb buffers even for ARGB cursor images. Keep
     // the X byte until the plane is known. take_frame makes scanout opaque.
-    #[inline]
-    fn to_rgba(self, src: [u8; 4]) -> [u8; 4] {
+    fn convert_to_rgba(self, row: &mut [u8]) {
+        let pixels = row.as_chunks_mut::<4>().0;
         match self {
-            Self::B8G8R8A8 | Self::B8G8R8X8 => [src[2], src[1], src[0], src[3]],
-            Self::A8R8G8B8 | Self::X8R8G8B8 => [src[1], src[2], src[3], src[0]],
-            Self::R8G8B8A8 | Self::R8G8B8X8 => src,
-            Self::A8B8G8R8 | Self::X8B8G8R8 => [src[3], src[2], src[1], src[0]],
+            Self::B8G8R8A8 | Self::B8G8R8X8 => {
+                for px in pixels {
+                    px.swap(0, 2);
+                }
+            }
+            Self::A8R8G8B8 | Self::X8R8G8B8 => {
+                for px in pixels {
+                    *px = [px[1], px[2], px[3], px[0]];
+                }
+            }
+            Self::R8G8B8A8 | Self::R8G8B8X8 => {}
+            Self::A8B8G8R8 | Self::X8B8G8R8 => {
+                for px in pixels {
+                    px.reverse();
+                }
+            }
         }
     }
 }
@@ -817,25 +829,18 @@ impl Transport {
                 if last_end > res.backing_len {
                     return err(RESP_ERR_INVALID_PARAMETER);
                 }
-                let mut row_buf = vec![0u8; copy_bytes as usize];
-                let format = res.format;
+                // The board lock also guards disk completions. Read straight
+                // into the resource and select the conversion once per row.
                 let res_stride = res.width as usize * 4;
                 let x_byte = rect.x as usize * 4;
                 for row in 0..rect.height {
                     let src_off = offset + u64::from(row) * row_stride;
-                    if read_backing(ram, &res.backing, src_off, &mut row_buf).is_err() {
+                    let dst_start = (rect.y as usize + row as usize) * res_stride + x_byte;
+                    let dst = &mut res.pixels[dst_start..dst_start + copy_bytes as usize];
+                    if read_backing(ram, &res.backing, src_off, dst).is_err() {
                         return err(RESP_ERR_UNSPEC);
                     }
-                    let dst_start = (rect.y as usize + row as usize) * res_stride + x_byte;
-                    let dst = &mut res.pixels[dst_start..dst_start + row_buf.len()];
-                    for (out_px, src_px) in dst
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(row_buf.as_chunks::<4>().0)
-                    {
-                        *out_px = format.to_rgba(*src_px);
-                    }
+                    res.format.convert_to_rgba(dst);
                 }
                 ok()
             }
@@ -1573,14 +1578,19 @@ mod tests {
             RESP_ERR_OUT_OF_MEMORY
         );
 
-        // Pixel format conversions
-        assert_eq!(PixelFormat::B8G8R8A8.to_rgba([1, 2, 3, 4]), [3, 2, 1, 4]);
-        assert_eq!(PixelFormat::A8R8G8B8.to_rgba([4, 3, 2, 1]), [3, 2, 1, 4]);
-        assert_eq!(PixelFormat::X8R8G8B8.to_rgba([4, 3, 2, 1]), [3, 2, 1, 4]);
-        assert_eq!(PixelFormat::R8G8B8A8.to_rgba([3, 2, 1, 4]), [3, 2, 1, 4]);
-        assert_eq!(PixelFormat::X8B8G8R8.to_rgba([4, 1, 2, 3]), [3, 2, 1, 4]);
-        assert_eq!(PixelFormat::A8B8G8R8.to_rgba([4, 1, 2, 3]), [3, 2, 1, 4]);
-        assert_eq!(PixelFormat::R8G8B8X8.to_rgba([3, 2, 1, 4]), [3, 2, 1, 4]);
+        for (format, mut row) in [
+            (PixelFormat::B8G8R8A8, [1, 2, 3, 4, 5, 6, 7, 8]),
+            (PixelFormat::B8G8R8X8, [1, 2, 3, 4, 5, 6, 7, 8]),
+            (PixelFormat::A8R8G8B8, [4, 3, 2, 1, 8, 7, 6, 5]),
+            (PixelFormat::X8R8G8B8, [4, 3, 2, 1, 8, 7, 6, 5]),
+            (PixelFormat::R8G8B8A8, [3, 2, 1, 4, 7, 6, 5, 8]),
+            (PixelFormat::R8G8B8X8, [3, 2, 1, 4, 7, 6, 5, 8]),
+            (PixelFormat::X8B8G8R8, [4, 1, 2, 3, 8, 5, 6, 7]),
+            (PixelFormat::A8B8G8R8, [4, 1, 2, 3, 8, 5, 6, 7]),
+        ] {
+            format.convert_to_rgba(&mut row);
+            assert_eq!(row, [3, 2, 1, 4, 7, 6, 5, 8], "{format:?}");
+        }
     }
 
     #[test]
