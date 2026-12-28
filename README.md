@@ -78,7 +78,7 @@ If an operation is interrupted, reopen the library and check `snapshot list`. Bl
 .\bluevm.exe info Debian --json
 ```
 
-Choose 1–8 vCPUs and 2048–16384 MiB of RAM. BlueVM warns if you select more vCPUs than the logical processors available to BlueVM on the host. You can still save the setting. If WHP rejects a configuration, BlueVM keeps your saved count and reports the error. Try a smaller count, or select one vCPU to use the original boot path.
+Choose 1–8 vCPUs and 2048–16384 MiB of RAM. BlueVM warns if you select more vCPUs than the logical processors available to BlueVM on the host. You can still save the setting. If WHP rejects a configuration, BlueVM keeps your saved count and reports the error. All 1–8 vCPU configurations run on WHP Local APIC (`xAPIC`) with an emulated 24-pin I/O APIC and MSI-X interrupt delivery.
 
 In either guest, run `nproc` to check the available CPU count and `lscpu -e` to see each core. Multi-CPU guests use one virtual socket with one thread per core. CPU changes take effect at the next start.
 
@@ -192,8 +192,8 @@ Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local process
 ## Limits and troubleshooting
 
 - BlueVM directly boots Linux with a `virtio-gpu` 2D display (or optional fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices.
-- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, 3D GPU acceleration, microphone/audio capture, per-endpoint host audio selection, live shared-folder hotplug, rich-text/HTML or file drag-and-drop clipboard transfers, USB, live snapshots and saved memory are outside v0.10.
-- Multi-CPU guests require WHP local APIC emulation. Linux starts the secondary processors and uses local APICs for timers and interprocessor interrupts. The legacy PIC routes device interrupts to CPU 0. CPU hotplug, affinity controls and an I/O APIC are unavailable.
+- Use one ext4 root with `/boot` inside it. Separate boot volumes, disk encryption, LVM, other guest systems, firmware boot, 3D GPU acceleration, microphone/audio capture, per-endpoint host audio selection, live shared-folder hotplug, rich-text/HTML or file drag-and-drop clipboard transfers, USB, live snapshots and saved memory are outside v0.11.
+- All 1–8 vCPU guests require WHP Local APIC (`xAPIC`) emulation. BlueVM provides a 24-pin Intel `82093AA` I/O APIC (`0xfec0_0000`), ACPI `DSDT` `_PRT` INTx routing (GSIs 16–23), and per-device MSI-X vectors across all vCPUs. All Virtio devices use the modern Virtio 1.0 PCI transport, including multi-queue `virtio-blk` (`1af4:1042`, one queue and vector per vCPU on `/dev/vda`), `virtio-net` (`1af4:1041`, split RX/TX vectors), and `virtio-rng` (`1af4:1044`, host entropy via Windows `BCryptGenRandom`). CPU hotplug and affinity controls are unavailable.
 - Networking supports IPv4 NAT and local TCP forwards. IPv6 forwarding, UDP port forwards, bridging and shared VM networks are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. Back up important disks while the VM is stopped.
 - A first boot can take several minutes on slower hosts. If the display stays blank, check `serial.log` and `last-error.txt` in the directory reported by `info`. Set `RUST_LOG=info` before starting for more detail in `runner.log`.
@@ -214,9 +214,9 @@ cargo test --workspace --locked
 .\scripts\package.ps1
 ```
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.10.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.11.0-windows-x64.zip` with binaries, source, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
-On a WHP host with enough free RAM for a 6 GiB guest, run the hardware tests separately. The live tests boot both installers at all eight CPU counts with **Virtio GPU** + NAT + audio On + bidirectional clipboard + a temporary shared folder and **Software framebuffer** + Off + audio Off + clipboard Off + no shares, rotating through all three resolutions. Each boot runs in a child process with a three-minute Debian or five-minute Ubuntu timeout. Tests check Linux CPU discovery, the network adapter, display PCI ID (`1af4:1050` when using Virtio GPU), audio PCI ID, virtio-fs PCI ID, virtio-console PCI ID (`1af4:1043` when clipboard is enabled), both block devices, the tablet PCI ID, the expected display driver, framebuffer dimensions, visible output and systemd startup.
+On a WHP host with enough free RAM for a 6 GiB guest, run the hardware tests separately. The live tests boot both installers at all eight CPU counts with **Virtio GPU** + NAT + audio On + bidirectional clipboard + a temporary shared folder and **Software framebuffer** + Off + audio Off + clipboard Off + no shares, rotating through all three resolutions. Each boot runs in a child process with a three-minute Debian or five-minute Ubuntu timeout. Tests check Linux CPU discovery, I/O APIC discovery (`IOAPIC[0]`), modern `virtio-blk` (`1af4:1042`), `virtio-net` (`1af4:1041`), `virtio-rng` (`1af4:1044`), display PCI ID (`1af4:1050` when using Virtio GPU), audio PCI ID, virtio-fs PCI ID, virtio-console PCI ID (`1af4:1043` when clipboard is enabled), both block devices, the tablet PCI ID, the expected display driver, framebuffer dimensions, visible output and systemd startup.
 
 ```powershell
 $env:BLUEVM_TEST_ISO = (Resolve-Path .\debian-live-13.8.0-amd64-xfce.iso).Path

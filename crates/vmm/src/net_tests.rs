@@ -1,5 +1,8 @@
 use super::*;
-use crate::{pci::Pci, queue::PAGE};
+use crate::{
+    ioapic::{Msi, TestSink},
+    virtio::MSIX_CAP_OFF,
+};
 use std::{
     net::TcpListener,
     time::{Duration, Instant},
@@ -7,6 +10,10 @@ use std::{
 
 fn available() -> Result<TcpListener> {
     Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?)
+}
+
+fn noop_wake() -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(|| {})
 }
 
 #[test]
@@ -21,7 +28,11 @@ fn local_forwards_are_exclusive_and_survive_reboot() -> Result<()> {
         mode: NetworkMode::Off,
         forwards: vec![rule, conflict],
     };
-    assert!(NetworkSession::bind(id, &config)?.adapter()?.is_none());
+    assert!(
+        NetworkSession::bind(id, &config)?
+            .adapter(noop_wake())?
+            .is_none()
+    );
     drop(reserved);
     config.mode = NetworkMode::Nat;
     let error = NetworkSession::bind(id, &config)
@@ -35,15 +46,16 @@ fn local_forwards_are_exclusive_and_survive_reboot() -> Result<()> {
     let mac = session.mac.unwrap();
     assert_eq!(mac[0] & 3, 2);
     for _ in 0..2 {
-        let nic = session.adapter()?.unwrap();
-        assert_eq!(mac, nic.mac);
+        let net = session.adapter(noop_wake())?.unwrap();
+        assert_eq!(mac, net.state.nic.mac);
         let stream = std::net::TcpStream::connect_timeout(&host, Duration::from_secs(2))?;
-        let syn = receive(&nic)?;
+        let syn = receive(&net.state.nic)?;
+        assert_eq!(&syn[10..12], &1u16.to_le_bytes());
         let tcp = HEADER + 14 + 20;
         assert_eq!(&syn[tcp + 2..tcp + 4], &rule.guest.get().to_be_bytes());
         assert_eq!(syn[tcp + 13] & 2, 2);
         drop(stream);
-        drop(nic);
+        drop(net);
         assert!(NetworkSession::bind(id, &config).is_err());
     }
     drop(session);
@@ -91,10 +103,15 @@ fn discover(mac: [u8; 6]) -> Vec<u8> {
 #[test]
 fn nat_dhcp_offer_and_ipv6_filter() -> Result<()> {
     let session = NetworkSession::bind(Uuid::new_v4(), &Network::default())?;
-    let nic = session.adapter()?.unwrap();
-    let mut frame = discover(nic.mac);
-    nic.tx.send_blocking(Event::Packet(frame.clone())).unwrap();
-    let response = receive(&nic)?;
+    let net = session.adapter(noop_wake())?.unwrap();
+    let mut frame = discover(net.state.nic.mac);
+    net.state
+        .nic
+        .tx
+        .send_blocking(Event::Packet(frame.clone()))
+        .unwrap();
+    let response = receive(&net.state.nic)?;
+    assert_eq!(&response[10..12], &1u16.to_le_bytes());
     let bootp = &response[HEADER + 42..];
     assert_eq!(&bootp[16..20], &[10, 0, 2, 2]);
     assert!(bootp[240..].windows(3).any(|w| w == [53, 1, 2]));
@@ -118,104 +135,122 @@ fn descriptor(r: &Ram, base: u64, address: u64, len: u32, flags: u16) -> Result<
     r.put(base + 14, &1u16.to_le_bytes())
 }
 
-fn post(r: &Ram, base: u64, count: u16) -> Result<()> {
-    r.put(base + 16 * u64::from(Q) + 2, &count.to_le_bytes())
-}
-
-fn pci_id(bus: &mut Pci, ram: &Ram, slot: u32) -> Result<u32> {
-    bus.access(ram, 0xcf8, 4, Some(0x8000_0000 | (slot << 11)))?;
-    Ok(bus.access(ram, 0xcfc, 4, None)?.0)
-}
-
 #[test]
-fn pci_slots_and_arp_round_trip() -> Result<()> {
+fn modern_net_msix_arp_round_trip_and_reset() -> Result<()> {
     let ram = Ram::new(8 << 20)?;
-    let file = tempfile::tempfile()?;
-    let mut offline = Pci::new(
-        bluevm_core::Disk::raw(file.try_clone()?)?,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-    )?;
-    assert_eq!(pci_id(&mut offline, &ram, 1)?, 0x10011af4);
-    assert_eq!(pci_id(&mut offline, &ram, 3)?, u32::MAX);
-    assert_eq!(pci_id(&mut offline, &ram, 5)?, u32::MAX);
-    assert_eq!(pci_id(&mut offline, &ram, 6)?, u32::MAX);
-    assert_eq!(pci_id(&mut offline, &ram, 7)?, u32::MAX);
-    assert_eq!(pci_id(&mut offline, &ram, 8)?, u32::MAX);
+    let sink = TestSink::new();
     let session = NetworkSession::bind(Uuid::new_v4(), &Network::default())?;
     let mac = session.mac.unwrap();
-    let mut bus = Pci::new(
-        bluevm_core::Disk::raw(file)?,
-        None,
-        session.adapter()?,
-        None,
-        None,
-        None,
-        None,
-    )?;
-    assert_eq!(pci_id(&mut bus, &ram, 2)?, u32::MAX);
-    assert_eq!(pci_id(&mut bus, &ram, 3)?, 0x10001af4);
-    assert_eq!(bus.access(&ram, 0x1200, 4, None)?.0, 1 << 5);
-    for (i, b) in mac.iter().enumerate() {
-        assert_eq!(
-            bus.access(&ram, 0x1214 + i as u16, 1, None)?.0,
-            u32::from(*b)
-        );
-    }
-    for index in 0..2 {
-        bus.access(&ram, 0x120e, 2, Some(index))?;
-        assert_eq!(bus.access(&ram, 0x120c, 2, None)?.0, u32::from(Q));
-        bus.access(&ram, 0x1208, 4, Some(1 + 2 * index))?;
-    }
-    bus.access(&ram, 0x1212, 1, Some(7))?;
+    let mut dev = session.adapter(noop_wake())?.unwrap();
 
+    assert_eq!(dev.pci(&ram, 0, 4, None, &sink), 0x1041_1af4);
+    for (i, b) in mac.iter().enumerate() {
+        assert_eq!(dev.io(&ram, DEVICE + i, 1, None, &sink), u32::from(*b));
+    }
+
+    // Enable MSI-X with split vectors: rx=1 (APIC 1, vec 0x51), tx=2 (APIC 2, vec 0x52).
+    dev.pci(&ram, MSIX_CAP_OFF + 2, 2, Some(0x8000), &sink);
+    for vec in 0..=2u64 {
+        dev.mmio(
+            vec * 16,
+            &mut (0xfee0_0000 | (vec << 12)).to_le_bytes(),
+            true,
+            &sink,
+        );
+        dev.mmio(
+            vec * 16 + 8,
+            &mut (0x4050u32 + vec as u32).to_le_bytes(),
+            true,
+            &sink,
+        );
+        dev.mmio(vec * 16 + 12, &mut 0u32.to_le_bytes(), true, &sink);
+    }
+
+    let f_lo = dev.io(&ram, 4, 4, None, &sink);
+    dev.io(&ram, 0, 4, Some(1), &sink);
+    let f_hi = dev.io(&ram, 4, 4, None, &sink);
+    for (off, w, v) in [
+        (20, 1, 3),
+        (8, 4, 0),
+        (12, 4, f_lo),
+        (8, 4, 1),
+        (12, 4, f_hi),
+        (20, 1, 11),
+    ] {
+        dev.io(&ram, off, w, Some(v), &sink);
+    }
+    for index in 0..2u32 {
+        let base = 0x10000 + u64::from(index) * 0x4000;
+        for (off, w, v) in [
+            (22, 2, index),
+            (24, 2, 16),
+            (26, 2, index + 1),
+            (32, 4, base as u32),
+            (40, 4, (base + 0x1000) as u32),
+            (48, 4, (base + 0x2000) as u32),
+            (28, 2, 1),
+        ] {
+            dev.io(&ram, off, w, Some(v), &sink);
+        }
+    }
+    dev.io(&ram, 20, 1, Some(15), &sink);
+
+    // Send ARP request on TX queue 1 -> expects MSI-X vector 2.
     let mut arp = vec![0xff; 6];
     arp.extend(mac);
     arp.extend([8, 6, 0, 1, 8, 0, 6, 4, 0, 1]);
     arp.extend(mac);
     arp.extend([10, 0, 2, 2, 0, 0, 0, 0, 0, 0, 10, 0, 2, 1]);
     ram.put(0x6000, &arp)?;
-    descriptor(&ram, 3 * PAGE, 0x5000, HEADER as u32, 1)?;
-    descriptor(&ram, 3 * PAGE + 16, 0x6000, arp.len() as u32, 0)?;
-    post(&ram, 3 * PAGE, 1)?;
-    assert_eq!(bus.access(&ram, 0x1210, 2, Some(1))?.1, Some(5));
-    assert_eq!(bus.access(&ram, 0x1213, 1, None)?.0, 1);
-    assert_eq!(bus.access(&ram, 0x1213, 1, None)?.0, 0);
-    assert_eq!(ram.read::<2>(4 * PAGE + 2)?, 1u16.to_le_bytes());
+    ram.put(0x5000, &[0u8; HEADER])?;
+    let tx_base = 0x14000;
+    descriptor(&ram, tx_base, 0x5000, HEADER as u32, 1)?;
+    descriptor(&ram, tx_base + 16, 0x6000, arp.len() as u32, 0)?;
+    ram.put(tx_base + 0x1004, &0u16.to_le_bytes())?;
+    ram.store_index(tx_base + 0x1002, 1)?;
+    dev.io(&ram, NOTIFY + 2, 2, Some(1), &sink);
+    assert_eq!(
+        sink.take(),
+        vec![Msi {
+            address: 0xfee0_2000,
+            data: 0x4052,
+        }]
+    );
 
-    // The reply must wait for posted buffers and then raise an IRQ even if
-    // there are no more device writes from the guest.
-    assert_eq!(bus.poll_network(&ram)?, None);
-    descriptor(&ram, PAGE, 0x7000, HEADER as u32, 3)?;
-    descriptor(&ram, PAGE + 16, 0x8000, 2048, 2)?;
-    post(&ram, PAGE, 1)?;
+    // Post RX buffer on queue 0 and wait for ARP reply -> expects MSI-X vector 1.
+    let rx_base = 0x10000;
+    descriptor(&ram, rx_base, 0x7000, HEADER as u32, 3)?;
+    descriptor(&ram, rx_base + 16, 0x8000, 2048, 2)?;
+    ram.put(rx_base + 0x1004, &0u16.to_le_bytes())?;
+    ram.store_index(rx_base + 0x1002, 1)?;
     let start = Instant::now();
-    while bus.poll_network(&ram)? != Some(5) {
+    let mut got = Vec::new();
+    while got.is_empty() {
         assert!(start.elapsed() < Duration::from_secs(5));
-        thread::sleep(Duration::from_millis(1));
+        dev.poll(&ram, &sink);
+        got = sink.take();
+        if got.is_empty() {
+            thread::sleep(Duration::from_millis(1));
+        }
     }
-    assert_eq!(ram.read::<HEADER>(0x7000)?, [0; HEADER]);
+    assert_eq!(
+        got,
+        vec![Msi {
+            address: 0xfee0_1000,
+            data: 0x4051,
+        }]
+    );
+    let mut expected_hdr = [0u8; HEADER];
+    expected_hdr[10..12].copy_from_slice(&1u16.to_le_bytes());
+    assert_eq!(ram.read::<HEADER>(0x7000)?, expected_hdr);
     assert_eq!(ram.read::<6>(0x8000)?, mac);
     assert_eq!(ram.read::<2>(0x8014)?, [0, 2]);
     assert_eq!(ram.read::<4>(0x801c)?, [10, 0, 2, 1]);
-    assert_eq!(u32::from_le_bytes(ram.read(2 * PAGE + 8)?), 52);
-    assert_eq!(bus.access(&ram, 0x1213, 1, None)?.0, 1);
+    assert_eq!(u32::from_le_bytes(ram.read(rx_base + 0x2008)?), 54);
 
-    // A bogus DMA address disables only the offending queue.
-    descriptor(&ram, 3 * PAGE, u64::MAX, 42, 0)?;
-    post(&ram, 3 * PAGE, 2)?;
-    bus.access(&ram, 0x1210, 2, Some(1))?;
-    assert_ne!(bus.access(&ram, 0x1212, 1, None)?.0 & 64, 0);
-    bus.access(&ram, 0x1212, 1, Some(0))?;
-    for index in 0..2 {
-        bus.access(&ram, 0x120e, 2, Some(index))?;
-        assert_eq!(bus.access(&ram, 0x1208, 4, None)?.0, 0);
-    }
-    assert_eq!(bus.access(&ram, 0x1213, 1, None)?.0, 0);
-    assert_eq!(pci_id(&mut bus, &ram, 1)?, 0x10011af4);
+    // Reset clears queue enable and vectors.
+    dev.io(&ram, 20, 1, Some(0), &sink);
+    assert_eq!(dev.io(&ram, 28, 2, None, &sink), 0);
+    assert_eq!(dev.io(&ram, 26, 2, None, &sink), u32::from(NO_VECTOR));
     Ok(())
 }

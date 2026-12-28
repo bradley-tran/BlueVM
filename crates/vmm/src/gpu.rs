@@ -1,13 +1,18 @@
-//! Modern virtio-gpu 2D PCI device (`1af4:1050`). All PCI capabilities use port
-//! I/O so device accesses follow the same CPU 0 serialization as the rest of
-//! the bus. Supports 2D scanout, synthesized EDID 1.4 with dynamic resize
+//! Modern virtio-gpu 2D PCI device (`1af4:1050`) with MSI-X and level INTx
+//! fallback. Supports 2D scanout, synthesized EDID 1.4 with dynamic resize
 //! events, and a hardware cursor plane.
-use crate::{CursorShape, CursorUpdate, machine::Ram, pci::extract};
+use crate::{
+    CursorShape, CursorUpdate,
+    ioapic::InterruptSink,
+    machine::Ram,
+    pci::extract,
+    virtio::{DeviceSpec, NO_VECTOR, PciCore, PciStep},
+};
 use anyhow::{Result, ensure};
 use bluevm_core::Resolution;
 use std::collections::HashMap;
 
-pub const IRQ: u8 = 15;
+pub const SLOT: u8 = 7;
 
 const VERSION_1: u64 = 1 << 32;
 const INDIRECT_DESC: u64 = 1 << 28;
@@ -33,7 +38,6 @@ const NOTIFY: usize = 56;
 const ISR: usize = 64;
 const DEVICE: usize = 68;
 const DEVICE_LEN: usize = 16;
-const PCI_CFG: usize = 0x84;
 
 const VIRTIO_GPU_EVENT_DISPLAY: u32 = 1;
 const VIRTIO_GPU_FLAG_FENCE: u32 = 1;
@@ -906,7 +910,13 @@ impl Transport {
         }
     }
 
-    fn process(&mut self, ram: &Ram, index: usize) -> Result<()> {
+    fn process(
+        &mut self,
+        pci: &mut PciCore,
+        ram: &Ram,
+        index: usize,
+        sink: &dyn InterruptSink,
+    ) -> Result<()> {
         if !self.enabled() || index >= NUM_QUEUES || !self.queues[index].enabled {
             return Ok(());
         }
@@ -944,7 +954,7 @@ impl Transport {
             completed = true;
         }
         if completed && self.queues[index].publish(ram)? {
-            self.isr |= 1;
+            pci.signal_queue(index, &mut self.isr, sink);
         }
         Ok(())
     }
@@ -961,7 +971,15 @@ impl Transport {
         self.events_read &= !u32::from_le_bytes(bytes);
     }
 
-    fn access(&mut self, ram: &Ram, off: usize, width: u8, write: Option<u32>) -> Result<u32> {
+    fn access(
+        &mut self,
+        pci: &mut PciCore,
+        ram: &Ram,
+        off: usize,
+        width: u8,
+        write: Option<u32>,
+        sink: &dyn InterruptSink,
+    ) -> Result<u32> {
         if off >= DEVICE {
             let dev_off = off - DEVICE;
             if let Some(v) = write {
@@ -981,7 +999,13 @@ impl Transport {
                     self.features =
                         (self.features & !(0xffff_ffffu64 << shift)) | (u64::from(v) << shift);
                 }
-                (20, 1) if v == 0 => self.reset(),
+                (16, 2) => {
+                    pci.set_config_vector(v as u16);
+                }
+                (20, 1) if v == 0 => {
+                    self.reset();
+                    pci.reset_vectors();
+                }
                 (20, 1) => {
                     self.status = v as u8 | (self.status & NEEDS_RESET);
                     if self.features & !OFFERED != 0 || self.features & VERSION_1 == 0 {
@@ -989,7 +1013,10 @@ impl Transport {
                     }
                 }
                 (22, 2) => self.selected = v as u16,
-                (NOTIFY..ISR, 2) => self.process(ram, v as usize)?,
+                (26, 2) if usize::from(self.selected) < NUM_QUEUES => {
+                    pci.set_queue_vector(usize::from(self.selected), v as u16);
+                }
+                (NOTIFY..ISR, 2) => self.process(pci, ram, v as usize, sink)?,
                 _ => {
                     if let Some(q) = self.queues.get_mut(usize::from(self.selected))
                         && !q.enabled
@@ -1024,12 +1051,17 @@ impl Transport {
             },
             8 => self.driver_select,
             12 if self.driver_select < 2 => (self.features >> (32 * self.driver_select)) as u32,
-            16 | 26 => 0xffff, // no MSI-X
+            16 => u32::from(pci.config_vector),
             18 => NUM_QUEUES as u32,
             20 => self.status.into(),
             21 => self.config_generation.into(),
             22 => self.selected.into(),
             24 => q.map_or(0, |q| q.size.into()),
+            26 => pci
+                .queue_vectors
+                .get(usize::from(self.selected))
+                .copied()
+                .map_or(u32::from(NO_VECTOR), u32::from),
             28 => q.map_or(0, |q| q.enabled.into()),
             30 => self.selected.into(),
             32 | 36 | 40 | 44 | 48 | 52 => q.map_or(0, |q| {
@@ -1069,41 +1101,28 @@ fn read_backing(ram: &Ram, segs: &[BackingSeg], start: u64, dst: &mut [u8]) -> R
 }
 
 pub struct Gpu {
-    config: [u8; 256],
-    probing: bool,
+    pci: PciCore,
     state: Transport,
 }
 
 impl Gpu {
     pub fn new(initial: Resolution) -> Self {
-        let mut c = [0u8; 256];
-        c[..4].copy_from_slice(&0x1050_1af4u32.to_le_bytes());
-        c[4] = 5; // I/O space + bus master
-        c[6] = 0x10; // capabilities list
-        c[8] = 1; // revision
-        c[10] = 0x80; // display controller, other
-        c[11] = 3;
-        c[16..20].copy_from_slice(&0x1601u32.to_le_bytes());
-        c[44..48].copy_from_slice(&0x0010_1af4u32.to_le_bytes());
-        c[52] = 0x40;
-        c[60] = IRQ;
-        c[61] = 1;
-        for (pos, next, kind, offset, len) in [
-            (0x40, 0x50, 1, 0, 56),
-            (0x50, 0x64, 2, NOTIFY, 4),
-            (0x64, 0x74, 3, ISR, 1),
-            (0x74, PCI_CFG as u8, 4, DEVICE, DEVICE_LEN as u8),
-            (PCI_CFG, 0, 5, 0, 0),
-        ] {
-            let size = if kind == 2 || kind == 5 { 20 } else { 16 };
-            c[pos..pos + 4].copy_from_slice(&[9, next, size, kind]);
-            c[pos + 8] = offset as u8;
-            c[pos + 12] = len;
-        }
-        c[0x60] = 2; // queue_notify_off multiplier
+        let pci = PciCore::new(DeviceSpec {
+            slot: SLOT,
+            device_id: 0x1050,
+            subsystem_id: 0x0010,
+            class: 3,
+            subclass: 0x80,
+            notify_off: NOTIFY,
+            notify_len: 4,
+            isr_off: ISR,
+            device_off: DEVICE,
+            device_len: DEVICE_LEN as u8,
+            num_queues: NUM_QUEUES,
+            num_vectors: 1 + NUM_QUEUES,
+        });
         Self {
-            config: c,
-            probing: false,
+            pci,
             state: Transport::new(initial),
         }
     }
@@ -1120,19 +1139,17 @@ impl Gpu {
         self.state.size_changed
     }
 
-    pub fn request_resize(&mut self, width: u32, height: u32) -> Option<u8> {
+    pub fn request_resize(&mut self, width: u32, height: u32, sink: &dyn InterruptSink) {
         let next = normalize_size(width, height);
         if next == self.state.preferred {
-            return None;
+            return;
         }
         self.state.preferred = next;
         self.state.events_read |= VIRTIO_GPU_EVENT_DISPLAY;
         self.state.config_generation = self.state.config_generation.wrapping_add(1);
         if self.state.enabled() {
-            self.state.isr |= 2;
-            return Some(IRQ);
+            self.pci.signal_config(&mut self.state.isr, sink);
         }
-        None
     }
 
     pub fn take_frame(&mut self, out: &mut Vec<u8>) -> Option<(u32, u32)> {
@@ -1183,9 +1200,20 @@ impl Gpu {
         })
     }
 
+    pub fn intx_asserted(&self) -> bool {
+        self.pci.intx_asserted(self.state.isr)
+    }
+
     pub fn offset(&self, port: u16) -> Option<usize> {
-        (self.config[4] & 1 != 0 && self.config[17] >= 0x10 && (port >> 8) as u8 == self.config[17])
-            .then_some(usize::from(port & 255))
+        self.pci.bar0_offset(port)
+    }
+
+    pub fn bar1_offset(&self, gpa: u64, len: usize) -> Option<u64> {
+        self.pci.bar1_offset(gpa, len)
+    }
+
+    pub fn mmio(&mut self, offset: u64, data: &mut [u8], write: bool, sink: &dyn InterruptSink) {
+        self.pci.mmio(offset, data, write, sink);
     }
 
     pub fn pci(
@@ -1194,46 +1222,15 @@ impl Gpu {
         off: usize,
         width: u8,
         write: Option<u32>,
-    ) -> (u32, Option<u8>) {
-        if off >= PCI_CFG + 16 && off + width as usize <= PCI_CFG + 20 {
-            let bar = self.config[PCI_CFG + 4];
-            let offset = extract(&self.config, PCI_CFG + 8, 4) as usize;
-            let len = extract(&self.config, PCI_CFG + 12, 4) as usize;
-            if bar != 0
-                || !matches!(len, 1 | 2 | 4)
-                || !offset.is_multiple_of(len)
-                || offset + len > DEVICE + DEVICE_LEN
-            {
-                return (u32::MAX, None);
-            }
-            if let Some(v) = write {
-                self.config[off..off + width as usize]
-                    .copy_from_slice(&v.to_le_bytes()[..width as usize]);
-            }
-            let data = write.map(|_| extract(&self.config, PCI_CFG + 16, len as u8));
-            let (value, irq) = self.io(ram, offset, len as u8, data);
-            if write.is_none() {
-                self.config[PCI_CFG + 16..PCI_CFG + 20].copy_from_slice(&value.to_le_bytes());
-            }
-            return (extract(&self.config, off, width), irq);
-        }
-        if let Some(v) = write {
-            match off {
-                4 => self.config[4] = v as u8 & 5,
-                16 if width == 4 => {
-                    self.probing = v & !3 == 0xffff_fffc;
-                    if !self.probing {
-                        self.config[16..20].copy_from_slice(&((v & 0xff00) | 1).to_le_bytes());
-                    }
-                }
-                60 if (3..16).contains(&v) => self.config[60] = v as u8,
-                _ => (),
+        sink: &dyn InterruptSink,
+    ) -> u32 {
+        match self.pci.pci_begin(off, width, write, sink) {
+            PciStep::Done(v) => v,
+            PciStep::Bar0 { offset, len, data } => {
+                let value = self.io(ram, offset, len, data, sink);
+                self.pci.pci_finish(off, width, write.is_some(), value)
             }
         }
-        if self.probing && off == 16 {
-            return (0xffff_ff01, None);
-        }
-        (extract(&self.config, off, width), None)
     }
 
     pub fn io(
@@ -1242,21 +1239,21 @@ impl Gpu {
         off: usize,
         width: u8,
         write: Option<u32>,
-    ) -> (u32, Option<u8>) {
-        if self.config[4] & 1 == 0 {
-            return (u32::MAX, None);
+        sink: &dyn InterruptSink,
+    ) -> u32 {
+        if !self.pci.io_enabled() {
+            return u32::MAX;
         }
-        let old = self.state.isr;
-        match self.state.access(ram, off, width, write) {
-            Ok(v) => (
-                v,
-                (old == 0 && self.state.isr != 0).then_some(self.config[60]),
-            ),
+        match self
+            .state
+            .access(&mut self.pci, ram, off, width, write, sink)
+        {
+            Ok(v) => v,
             Err(e) => {
                 tracing::warn!(offset = off, error = %e, "disabling invalid virtio-gpu device");
                 self.state.status |= NEEDS_RESET;
-                self.state.isr |= 2;
-                (0, (old == 0).then_some(self.config[60]))
+                self.pci.signal_config(&mut self.state.isr, sink);
+                0
             }
         }
     }
@@ -1285,37 +1282,39 @@ mod tests {
     }
 
     fn setup_gpu(ram: &Ram, features: u64) -> Gpu {
+        let sink = crate::ioapic::TestSink::new();
         let mut gpu = Gpu::new(Resolution::Hd);
         // Acknowledge features
-        gpu.io(ram, 20, 1, Some(3)); // ACK | DRIVER
-        gpu.io(ram, 8, 4, Some(0));
-        gpu.io(ram, 12, 4, Some((features & 0xffff_ffff) as u32));
-        gpu.io(ram, 8, 4, Some(1));
-        gpu.io(ram, 12, 4, Some((features >> 32) as u32));
-        gpu.io(ram, 20, 1, Some(11)); // + FEATURES_OK
+        gpu.io(ram, 20, 1, Some(3), &sink); // ACK | DRIVER
+        gpu.io(ram, 8, 4, Some(0), &sink);
+        gpu.io(ram, 12, 4, Some((features & 0xffff_ffff) as u32), &sink);
+        gpu.io(ram, 8, 4, Some(1), &sink);
+        gpu.io(ram, 12, 4, Some((features >> 32) as u32), &sink);
+        gpu.io(ram, 20, 1, Some(11), &sink); // + FEATURES_OK
         assert_eq!(
-            gpu.io(ram, 20, 1, None).0 & u32::from(FEATURES_OK),
+            gpu.io(ram, 20, 1, None, &sink) & u32::from(FEATURES_OK),
             u32::from(FEATURES_OK)
         );
         for (idx, size, desc, avail, used) in [
             (0u32, 16u32, CTRL_DESC, CTRL_AVAIL, CTRL_USED),
             (1u32, 16u32, CUR_DESC, CUR_AVAIL, CUR_USED),
         ] {
-            gpu.io(ram, 22, 2, Some(idx));
-            gpu.io(ram, 24, 2, Some(size));
-            gpu.io(ram, 32, 4, Some(desc as u32));
-            gpu.io(ram, 36, 4, Some((desc >> 32) as u32));
-            gpu.io(ram, 40, 4, Some(avail as u32));
-            gpu.io(ram, 44, 4, Some((avail >> 32) as u32));
-            gpu.io(ram, 48, 4, Some(used as u32));
-            gpu.io(ram, 52, 4, Some((used >> 32) as u32));
-            gpu.io(ram, 28, 2, Some(1));
+            gpu.io(ram, 22, 2, Some(idx), &sink);
+            gpu.io(ram, 24, 2, Some(size), &sink);
+            gpu.io(ram, 32, 4, Some(desc as u32), &sink);
+            gpu.io(ram, 36, 4, Some((desc >> 32) as u32), &sink);
+            gpu.io(ram, 40, 4, Some(avail as u32), &sink);
+            gpu.io(ram, 44, 4, Some((avail >> 32) as u32), &sink);
+            gpu.io(ram, 48, 4, Some(used as u32), &sink);
+            gpu.io(ram, 52, 4, Some((used >> 32) as u32), &sink);
+            gpu.io(ram, 28, 2, Some(1), &sink);
         }
-        gpu.io(ram, 20, 1, Some(15)); // + DRIVER_OK
+        gpu.io(ram, 20, 1, Some(15), &sink); // + DRIVER_OK
         gpu
     }
 
     fn send_cmd(gpu: &mut Gpu, ram: &Ram, queue: usize, req: &[u8], resp_len: usize) -> Vec<u8> {
+        let sink = crate::ioapic::TestSink::new();
         let (desc, avail, used) = if queue == CONTROLQ {
             (CTRL_DESC, CTRL_AVAIL, CTRL_USED)
         } else {
@@ -1333,9 +1332,9 @@ mod tests {
         ram.put(avail + 4 + u64::from(idx % 16) * 2, &0u16.to_le_bytes())
             .unwrap();
         ram.store_index(avail + 2, idx.wrapping_add(1)).unwrap();
-        let (_, irq) = gpu.io(ram, NOTIFY, 2, Some(queue as u32));
-        assert_eq!(irq, Some(IRQ));
-        assert_eq!(gpu.io(ram, ISR, 1, None).0, 1);
+        gpu.io(ram, NOTIFY, 2, Some(queue as u32), &sink);
+        assert!(gpu.intx_asserted());
+        assert_eq!(gpu.io(ram, ISR, 1, None, &sink), 1);
         assert_eq!(ram.load_index(used + 2).unwrap(), idx.wrapping_add(1));
         if resp_len > 0 {
             let mut out = vec![0u8; resp_len];
@@ -1347,6 +1346,7 @@ mod tests {
     }
 
     fn send_indirect_cmd(gpu: &mut Gpu, ram: &Ram, req: &[u8], resp_len: usize) -> Vec<u8> {
+        let sink = crate::ioapic::TestSink::new();
         let ind = 0x18000u64;
         let idx = ram.load_index(CTRL_AVAIL + 2).unwrap();
         ram.put(REQ_BUF, req).unwrap();
@@ -1361,8 +1361,8 @@ mod tests {
         .unwrap();
         ram.store_index(CTRL_AVAIL + 2, idx.wrapping_add(1))
             .unwrap();
-        gpu.io(ram, NOTIFY, 2, Some(CONTROLQ as u32));
-        gpu.io(ram, ISR, 1, None);
+        gpu.io(ram, NOTIFY, 2, Some(CONTROLQ as u32), &sink);
+        gpu.io(ram, ISR, 1, None, &sink);
         let mut out = vec![0u8; resp_len];
         ram.get(RESP_BUF, &mut out).unwrap();
         out
@@ -1408,26 +1408,31 @@ mod tests {
     #[test]
     fn pci_config_capabilities_and_events() {
         let ram = Ram::new(8 << 20).unwrap();
+        let sink = crate::ioapic::TestSink::new();
         let mut gpu = Gpu::new(Resolution::Hd);
-        assert_eq!(gpu.pci(&ram, 0, 4, None).0, 0x1050_1af4);
-        assert_eq!(gpu.pci(&ram, 44, 4, None).0, 0x0010_1af4);
-        assert_eq!(gpu.pci(&ram, 60, 1, None).0, u32::from(IRQ));
-        gpu.pci(&ram, 16, 4, Some(u32::MAX));
-        assert_eq!(gpu.pci(&ram, 16, 4, None).0, 0xffff_ff01);
-        gpu.pci(&ram, 16, 4, Some(0x1601));
+        assert_eq!(gpu.pci(&ram, 0, 4, None, &sink), 0x1050_1af4);
+        assert_eq!(gpu.pci(&ram, 44, 4, None, &sink), 0x0010_1af4);
+        assert_eq!(gpu.pci(&ram, 60, 1, None, &sink), 22); // GSI 16 + (7-1)
+        gpu.pci(&ram, 16, 4, Some(u32::MAX), &sink);
+        assert_eq!(gpu.pci(&ram, 16, 4, None, &sink), 0xffff_ff01);
+        gpu.pci(&ram, 16, 4, Some(0x1601), &sink);
         assert_eq!(gpu.offset(0x1600), Some(0));
         assert_eq!(gpu.offset(0x16ff), Some(255));
         assert_eq!(gpu.offset(0x1700), None);
         // Resize before DRIVER_OK updates config_generation & events_read without IRQ.
-        assert_eq!(gpu.request_resize(1600, 900), None);
-        assert_eq!(gpu.io(&ram, 21, 1, None).0, 1);
-        assert_eq!(gpu.io(&ram, DEVICE, 4, None).0, VIRTIO_GPU_EVENT_DISPLAY);
+        gpu.request_resize(1600, 900, &sink);
+        assert!(!gpu.intx_asserted());
+        assert_eq!(gpu.io(&ram, 21, 1, None, &sink), 1);
+        assert_eq!(
+            gpu.io(&ram, DEVICE, 4, None, &sink),
+            VIRTIO_GPU_EVENT_DISPLAY
+        );
         // Clear via byte write at offset DEVICE + 4.
-        gpu.io(&ram, DEVICE + 4, 1, Some(1));
-        assert_eq!(gpu.io(&ram, DEVICE, 4, None).0, 0);
-        // No-op resize returns None.
-        assert_eq!(gpu.request_resize(1600, 900), None);
-        assert_eq!(gpu.io(&ram, 21, 1, None).0, 1);
+        gpu.io(&ram, DEVICE + 4, 1, Some(1), &sink);
+        assert_eq!(gpu.io(&ram, DEVICE, 4, None, &sink), 0);
+        // No-op resize is ignored.
+        gpu.request_resize(1600, 900, &sink);
+        assert_eq!(gpu.io(&ram, 21, 1, None, &sink), 1);
     }
 
     #[test]
@@ -1552,9 +1557,11 @@ mod tests {
         send_cmd(&mut gpu, &ram, CONTROLQ, &disable, HDR_LEN);
         assert!(gpu.activated());
 
-        // Resize after DRIVER_OK raises IRQ 15
-        assert_eq!(gpu.request_resize(1920, 1080), Some(IRQ));
-        assert_eq!(gpu.io(&ram, ISR, 1, None).0, 2);
+        // Resize after DRIVER_OK asserts INTx config bit.
+        let sink = crate::ioapic::TestSink::new();
+        gpu.request_resize(1920, 1080, &sink);
+        assert!(gpu.intx_asserted());
+        assert_eq!(gpu.io(&ram, ISR, 1, None, &sink), 2);
 
         // Bounds guard: oversized resource fails with OUT_OF_MEMORY
         let mut huge = cmd_hdr(CMD_RESOURCE_CREATE_2D, 0, 0);

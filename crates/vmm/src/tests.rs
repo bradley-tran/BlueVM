@@ -39,6 +39,7 @@ fn whp_secondary_exit() -> Result<()> {
                 0x20,
             )?;
             let serial = tempfile::tempfile()?;
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
             let pci = pci::Pci::new(
                 bluevm_core::Disk::raw(tempfile::tempfile()?)?,
                 None,
@@ -47,12 +48,15 @@ fn whp_secondary_exit() -> Result<()> {
                 None,
                 None,
                 None,
+                cpus,
+                wake,
             )?;
-            let mut board = Board::new(pci, serial.try_clone()?);
+            let sink = Arc::new(ioapic::WhpInterruptSink(m.partition.clone()));
+            let board = Board::new(pci, serial.try_clone()?, sink);
             let (_tx, rx) = std::sync::mpsc::channel();
             let result = cpu::run(
                 &m,
-                &mut board,
+                board,
                 &rx,
                 &DisplayState::default(),
                 &mut |_, _, _| {},
@@ -61,15 +65,222 @@ fn whp_secondary_exit() -> Result<()> {
             );
             assert_eq!(serial.metadata()?.len(), 1);
             if fault {
-                let error = format!("{:#}", result.unwrap_err());
+                let error = format!("{:#}", result.err().unwrap());
                 assert!(
                     error.contains("vCPU 1 failed") && error.contains("unsupported I/O"),
                     "{error}"
                 );
             } else {
-                assert_eq!(result?, Exit::Reboot);
+                let (exit, board) = result?;
+                assert_eq!(exit, Exit::Reboot);
+                board.pci.close()?;
             }
         }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires WHP and CPU virtualization"]
+fn whp_ioapic_and_msix() -> Result<()> {
+    supervised("tests::whp_ioapic_and_msix", [2], 15, |_, cpus| {
+        use whp::abi::*;
+        let m = Machine::new(8, cpus, Default::default())?;
+        // CPU 0 enters 32-bit flat protected mode and spins.
+        m.ram.put(0x10000, &[0xeb, 0xfe])?;
+        m.enter(0x10000, 0)?;
+
+        // Shared GDT at 0x500 (same as Machine::enter: 0x10 = code, 0x18 = data)
+        // and GDTR pointer at 0x520.
+        m.ram.put(0x520, &31u16.to_le_bytes())?;
+        m.ram.put(0x522, &0x500u32.to_le_bytes())?;
+
+        // 32-bit IDT at 0x600 covering vectors 0x00..=0x41, IDTR pointer at 0x900.
+        let put_gate = |ram: &machine::Ram, vec: u8, handler: u32| -> Result<()> {
+            let mut gate = [0u8; 8];
+            gate[0..2].copy_from_slice(&(handler as u16).to_le_bytes());
+            gate[2..4].copy_from_slice(&0x10u16.to_le_bytes()); // code selector
+            gate[5] = 0x8e; // present, DPL=0, 32-bit interrupt gate
+            gate[6..8].copy_from_slice(&((handler >> 16) as u16).to_le_bytes());
+            ram.put(0x600 + u64::from(vec) * 8, &gate)
+        };
+        put_gate(&m.ram, 0x40, 0x20180)?; // I/O APIC level-triggered IRQ 4
+        put_gate(&m.ram, 0x41, 0x201c0)?; // virtio-rng MSI-X edge vector
+        m.ram.put(0x900, &((0x42u16 * 8 - 1).to_le_bytes()))?;
+        m.ram.put(0x902, &0x600u32.to_le_bytes())?;
+
+        // Pre-populate virtio-rng queue 0 descriptor/avail ring at 0x40000/0x41000.
+        let entropy_gpa = 0x43000u64;
+        m.ram.put(0x40000, &entropy_gpa.to_le_bytes())?;
+        m.ram.put(0x40008, &32u32.to_le_bytes())?;
+        m.ram.put(0x4000c, &2u16.to_le_bytes())?; // VRING_DESC_F_WRITE
+        m.ram.put(0x41002, &1u16.to_le_bytes())?; // avail.idx = 1
+        m.ram.put(0x41004, &0u16.to_le_bytes())?; // avail.ring[0] = 0
+
+        // Real-mode AP trampoline at 0x20000 -> protected mode at 0x20030.
+        let rm: [u8; 31] = [
+            0xfa, // cli
+            0x31, 0xc0, // xor ax, ax
+            0x8e, 0xd8, // mov ds, ax
+            0x0f, 0x01, 0x16, 0x20, 0x05, // lgdt [0x520]
+            0x0f, 0x01, 0x1e, 0x00, 0x09, // lidt [0x900]
+            0x0f, 0x20, 0xc0, // mov eax, cr0
+            0x0c, 0x01, // or al, 1
+            0x0f, 0x22, 0xc0, // mov cr0, eax
+            0x66, 0xea, 0x30, 0x00, 0x02, 0x00, 0x10, 0x00, // jmp 0x10:0x20030
+        ];
+        m.ram.put(0x20000, &rm)?;
+
+        let mut pm = Vec::new();
+        let emit_mov_m32 = |v: &mut Vec<u8>, addr: u32, imm: u32| {
+            v.extend_from_slice(&[0xc7, 0x05]);
+            v.extend_from_slice(&addr.to_le_bytes());
+            v.extend_from_slice(&imm.to_le_bytes());
+        };
+        let emit_out32 = |v: &mut Vec<u8>, port: u16, imm: u32| {
+            v.extend_from_slice(&[0x66, 0xba]);
+            v.extend_from_slice(&port.to_le_bytes());
+            v.push(0xb8);
+            v.extend_from_slice(&imm.to_le_bytes());
+            v.push(0xef);
+        };
+        let emit_out16 = |v: &mut Vec<u8>, port: u16, imm: u16| {
+            v.extend_from_slice(&[0x66, 0xba]);
+            v.extend_from_slice(&port.to_le_bytes());
+            v.extend_from_slice(&[0x66, 0xb8]);
+            v.extend_from_slice(&imm.to_le_bytes());
+            v.extend_from_slice(&[0x66, 0xef]);
+        };
+        let emit_out8 = |v: &mut Vec<u8>, port: u16, imm: u8| {
+            v.extend_from_slice(&[0x66, 0xba]);
+            v.extend_from_slice(&port.to_le_bytes());
+            v.extend_from_slice(&[0xb0, imm, 0xee]);
+        };
+        // Load flat data segments and stack.
+        pm.extend_from_slice(&[
+            0x66, 0xb8, 0x18, 0x00, // mov ax, 0x18
+            0x8e, 0xd8, // mov ds, ax
+            0x8e, 0xc0, // mov es, ax
+            0x8e, 0xd0, // mov ss, ax
+            0xbc, 0x00, 0x90, 0x00, 0x00, // mov esp, 0x9000
+        ]);
+        // Enable LAPIC spurious interrupt vector register (bit 8 = 1, vector 0xff).
+        emit_mov_m32(&mut pm, 0xfee0_00f0, 0x1ff);
+        // Program I/O APIC pin 4 (reg 0x18/0x19) -> vector 0x40, level-triggered, physical dest 1.
+        emit_mov_m32(&mut pm, 0xfec0_0000, 0x18);
+        emit_mov_m32(&mut pm, 0xfec0_0010, 0x0000_8040);
+        emit_mov_m32(&mut pm, 0xfec0_0000, 0x19);
+        emit_mov_m32(&mut pm, 0xfec0_0010, 0x0100_0000);
+        // Enable COM1 THRE interrupt (triggers I/O APIC pin 4 level-high).
+        emit_out8(&mut pm, 0x3f9, 0x02);
+        // Enable virtio-rng (slot 9) PCI IO+MEM+BM+INTxDisable (0x0407) and MSI-X (offset 0x98).
+        emit_out32(&mut pm, 0xcf8, 0x8000_4804);
+        emit_out16(&mut pm, 0xcfc, 0x0407);
+        emit_out32(&mut pm, 0xcf8, 0x8000_4898);
+        emit_out16(&mut pm, 0xcfe, 0x8000);
+        // Program BAR1 MSI-X table entry 1 (0xe000_9010) -> vector 0x41, physical dest APIC ID 1.
+        emit_mov_m32(&mut pm, 0xe000_9010, 0xfee0_1000);
+        emit_mov_m32(&mut pm, 0xe000_9014, 0);
+        emit_mov_m32(&mut pm, 0xe000_9018, 0x41);
+        emit_mov_m32(&mut pm, 0xe000_901c, 0);
+        // Configure virtio-rng BAR0 (0x1800): FEATURES_OK + queue 0 + MSI-X vector 1 + DRIVER_OK.
+        emit_out32(&mut pm, 0x1808, 1); // driver_feature_select = 1
+        emit_out32(&mut pm, 0x180c, 1); // VIRTIO_F_VERSION_1
+        emit_out8(&mut pm, 0x1814, 0x0b); // ACKNOWLEDGE | DRIVER | FEATURES_OK
+        emit_out16(&mut pm, 0x1816, 0); // queue_select = 0
+        emit_out16(&mut pm, 0x1818, 4); // queue_size = 4
+        emit_out16(&mut pm, 0x181a, 1); // queue_msix_vector = 1
+        emit_out32(&mut pm, 0x1820, 0x40000); // desc_lo
+        emit_out32(&mut pm, 0x1828, 0x41000); // avail_lo
+        emit_out32(&mut pm, 0x1830, 0x42000); // used_lo
+        emit_out16(&mut pm, 0x181c, 1); // queue_enable = 1
+        emit_out8(&mut pm, 0x1814, 0x0f); // DRIVER_OK
+        // Kick queue 0 -> fires MSI-X vector 0x41 to APIC ID 1 and fills entropy buffer.
+        emit_out16(&mut pm, 0x1838, 0);
+        // Wait atomically: keep IF=0 while checking both flags; `sti; hlt`
+        // keeps interrupts masked until `hlt` enters sleep (no lost wakeup).
+        let loop_off = pm.len();
+        pm.push(0xfa); // cli
+        pm.extend_from_slice(&[
+            0x80, 0x3d, 0x04, 0x00, 0x03, 0x00, 0x00, // cmp byte [0x30004], 0
+            0x74, 0x00, // je wait (patched below)
+            0x80, 0x3d, 0x08, 0x00, 0x03, 0x00, 0x00, // cmp byte [0x30008], 0
+            0x75, 0x00, // jne done (patched below)
+        ]);
+        let wait_off = pm.len();
+        pm.extend_from_slice(&[0xfb, 0xf4]); // sti; hlt
+        let jmp_rel = (loop_off as i32 - (pm.len() as i32 + 2)) as i8;
+        pm.extend_from_slice(&[0xeb, jmp_rel as u8]); // jmp loop
+        let done_off = pm.len();
+        pm[loop_off + 9] = (wait_off - (loop_off + 10)) as u8;
+        pm[loop_off + 18] = (done_off - (loop_off + 19)) as u8;
+        // ACPI PM1a S5 poweroff (0x604 = 0x2000).
+        emit_out16(&mut pm, 0x604, 0x2000);
+        pm.extend_from_slice(&[0xeb, 0xfe]);
+        assert!(pm.len() <= 0x150, "pm code too large: {}", pm.len());
+        m.ram.put(0x20030, &pm)?;
+
+        // ISR 0x40 at 0x20180: read COM1 IIR to deassert IRQ 4, mark [0x30004]=1, LAPIC EOI.
+        let mut isr40 = Vec::new();
+        isr40.extend_from_slice(&[0x50, 0x52]); // push eax, edx
+        isr40.extend_from_slice(&[0x66, 0xba, 0xfa, 0x03, 0xec]); // mov dx, 0x3fa; in al, dx
+        isr40.extend_from_slice(&[0xc6, 0x05, 0x04, 0x00, 0x03, 0x00, 0x01]); // mov byte [0x30004], 1
+        emit_mov_m32(&mut isr40, 0xfee0_00b0, 0); // LAPIC EOI (triggers ExitReason::ApicEoi)
+        isr40.extend_from_slice(&[0x5a, 0x58, 0xcf]); // pop edx, eax; iretd
+        m.ram.put(0x20180, &isr40)?;
+
+        // ISR 0x41 at 0x201c0: mark [0x30008]=1, LAPIC EOI.
+        let mut isr41 = Vec::new();
+        isr41.extend_from_slice(&[0xc6, 0x05, 0x08, 0x00, 0x03, 0x00, 0x01]); // mov byte [0x30008], 1
+        emit_mov_m32(&mut isr41, 0xfee0_00b0, 0);
+        isr41.push(0xcf); // iretd
+        m.ram.put(0x201c0, &isr41)?;
+
+        m.partition.interrupt(
+            WHvX64InterruptTypeSipi,
+            WHvX64InterruptDestinationModePhysical,
+            WHvX64InterruptTriggerModeEdge,
+            1,
+            0x20,
+        )?;
+        let serial = tempfile::tempfile()?;
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let pci = pci::Pci::new(
+            bluevm_core::Disk::raw(tempfile::tempfile()?)?,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            cpus,
+            wake,
+        )?;
+        let sink = Arc::new(ioapic::WhpInterruptSink(m.partition.clone()));
+        let board = Board::new(pci, serial, sink);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (exit, board) = cpu::run(
+            &m,
+            board,
+            &rx,
+            &DisplayState::default(),
+            &mut |_, _, _| {},
+            &mut |_| {},
+            || {},
+        )?;
+        assert_eq!(exit, Exit::Off);
+        board.pci.close()?;
+
+        let mut flags = [0u8; 8];
+        m.ram.get(0x30004, &mut flags)?;
+        assert_eq!(
+            flags[0], 1,
+            "CPU 1 did not receive I/O APIC level vector 0x40"
+        );
+        assert_eq!(flags[4], 1, "CPU 1 did not receive MSI-X vector 0x41");
+        let mut entropy = [0u8; 32];
+        m.ram.get(entropy_gpa, &mut entropy)?;
+        assert_ne!(entropy, [0u8; 32], "virtio-rng did not fill entropy buffer");
         Ok(())
     })
 }
@@ -325,6 +536,9 @@ fn check_boot(
                         }
                     }
             }
+            && output.contains("IOAPIC[0]")
+            && output.contains("[1af4:1042]")
+            && output.contains("[1af4:1044]")
             && output.contains("[1af4:1052]")
             && output.contains("[1af4:1059]") == expect_audio
             && output.contains("[1af4:105a]") == expect_shares
@@ -333,7 +547,7 @@ fn check_boot(
             && output.contains("[vda]")
             && output.contains("[vdb]")
             && output.contains("virtio_net") == expect_nic
-            && output.contains("[1af4:1000]") == expect_nic
+            && output.contains("[1af4:1041]") == expect_nic
             && output.contains("systemd[1]:")
             && !output.contains("Kernel panic"),
         "{installer:?} live boot failed. Guest serial output follows\n{output}"

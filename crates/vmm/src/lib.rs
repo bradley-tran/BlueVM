@@ -7,10 +7,12 @@ mod cpu;
 mod devices;
 mod fs;
 mod gpu;
+mod ioapic;
 mod machine;
+mod mmio;
 mod net;
 mod pci;
-mod queue;
+mod rng;
 mod serial;
 mod share;
 mod share_fs;
@@ -18,11 +20,13 @@ mod sound;
 mod tablet;
 mod topology;
 mod vdagent;
+mod virtio;
 use anyhow::{Context, Result, ensure};
 pub use audio::AudioSession;
 use bluevm_core::{DisplayMode, LOG, Lease};
 pub use clipboard::ClipboardSession;
 use devices::Board;
+use ioapic::WhpInterruptSink;
 use machine::Machine;
 pub use machine::{doctor, smoke_test};
 pub use net::NetworkSession;
@@ -132,38 +136,41 @@ pub fn run(
         }
         boot_thread.unpark();
     });
+    let sink = Arc::new(WhpInterruptSink(machine.partition.clone()));
     let gpu = (lease.vm.display == DisplayMode::Gpu).then(|| gpu::Gpu::new(lease.vm.resolution));
     let pci = pci::Pci::new(
         disk,
         iso,
-        network.adapter()?,
+        network.adapter(wake.clone())?,
         audio.device()?,
         shares.device(wake.clone())?,
         gpu,
-        clipboard.device(wake)?,
+        clipboard.device(wake.clone())?,
+        machine.cpus,
+        wake,
     )?;
     let serial = File::options()
         .create(true)
         .append(true)
         .open(lease.dir.join(LOG))?;
-    let mut board = Board::new(pci, serial);
+    let board = Board::new(pci, serial, sink);
     boot::load(&machine, &boot, lease.vm.display, shares.is_active())?;
     drop(boot);
     tracing::info!(id=%lease.vm.id,installed=lease.vm.installed,cpus=machine.cpus,display=?lease.vm.display,shares=shares.is_active(),clipboard=?lease.vm.clipboard,"starting VM");
-    let result = cpu::run(
+    let (result, board) = cpu::run(
         &machine,
-        &mut board,
+        board,
         rx,
         display,
         &mut present,
         &mut present_cursor,
         ready,
-    );
+    )?;
     display.tablet_ready.store(false, Ordering::Release);
     display.gpu_ready.store(false, Ordering::Release);
     display.clipboard_ready.store(false, Ordering::Release);
     board.pci.close().context("close system disk")?;
-    result
+    Ok(result)
 }
 
 #[cfg(test)]

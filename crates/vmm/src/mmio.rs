@@ -1,0 +1,989 @@
+//! x86-64 / x86-32 / x86-16 MMIO load/store instruction decoder and executor.
+use crate::machine::Ram;
+use anyhow::{Result, bail, ensure};
+use whp::{
+    Processor, Register64 as R, RegisterName, RegisterValue,
+    abi::{
+        WHV_MEMORY_ACCESS_CONTEXT, WHV_VP_EXIT_CONTEXT, WHvMemoryAccessWrite,
+        WHvTranslateGvaFlagValidateExecute, WHvTranslateGvaFlagValidateRead,
+    },
+};
+
+const GP_REGS: [R; 16] = [
+    R::Rax,
+    R::Rcx,
+    R::Rdx,
+    R::Rbx,
+    R::Rsp,
+    R::Rbp,
+    R::Rsi,
+    R::Rdi,
+    R::R8,
+    R::R9,
+    R::R10,
+    R::R11,
+    R::R12,
+    R::R13,
+    R::R14,
+    R::R15,
+];
+
+const FLAG_CF: u64 = 1 << 0;
+const FLAG_PF: u64 = 1 << 2;
+const FLAG_ZF: u64 = 1 << 6;
+const FLAG_SF: u64 = 1 << 7;
+const FLAG_OF: u64 = 1 << 11;
+
+#[derive(Debug, Clone, Copy)]
+enum AluOp {
+    Or,
+    And,
+    Xor,
+    Cmp,
+    Test,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Op {
+    /// MOV [mem], reg
+    StoreReg {
+        reg: usize,
+        high_byte: bool,
+        size: usize,
+    },
+    /// MOV reg, [mem]
+    LoadReg {
+        reg: usize,
+        high_byte: bool,
+        size: usize,
+    },
+    /// MOV [mem], imm
+    StoreImm { imm: u64, size: usize },
+    /// MOVZX reg, [mem]
+    Movzx {
+        reg: usize,
+        dst_size: usize,
+        mem_size: usize,
+    },
+    /// MOVSX / MOVSXD reg, [mem]
+    Movsx {
+        reg: usize,
+        dst_size: usize,
+        mem_size: usize,
+    },
+    /// XCHG [mem], reg
+    Xchg {
+        reg: usize,
+        high_byte: bool,
+        size: usize,
+    },
+    /// ALU [mem], reg (or TEST/CMP without writeback)
+    AluMemReg {
+        op: AluOp,
+        reg: usize,
+        high_byte: bool,
+        size: usize,
+    },
+    /// ALU reg, [mem] (or TEST/CMP without writeback)
+    AluRegMem {
+        op: AluOp,
+        reg: usize,
+        high_byte: bool,
+        size: usize,
+    },
+    /// ALU [mem], imm (or TEST/CMP without writeback)
+    AluMemImm { op: AluOp, imm: u64, size: usize },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Decoded {
+    op: Op,
+    len: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Mode {
+    is_64: bool,
+    default_op: usize,
+    default_addr: usize,
+}
+
+impl Mode {
+    fn from_ctx(ctx: &WHV_VP_EXIT_CONTEXT) -> Self {
+        let lma = ctx.ExecutionState.EferLma();
+        let attr = ctx.Cs.Attributes;
+        let cs_l = (attr & (1 << 13)) != 0;
+        let cs_d = (attr & (1 << 14)) != 0;
+        if lma && cs_l {
+            Self {
+                is_64: true,
+                default_op: 4,
+                default_addr: 8,
+            }
+        } else if cs_d {
+            Self {
+                is_64: false,
+                default_op: 4,
+                default_addr: 4,
+            }
+        } else {
+            Self {
+                is_64: false,
+                default_op: 2,
+                default_addr: 2,
+            }
+        }
+    }
+}
+
+fn read_bytes<'a>(bytes: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8]> {
+    let end = pos.checked_add(n).filter(|&e| e <= bytes.len());
+    let Some(end) = end else {
+        bail!("truncated MMIO instruction at offset {}", *pos);
+    };
+    let slice = &bytes[*pos..end];
+    *pos = end;
+    Ok(slice)
+}
+
+fn read_u8(bytes: &[u8], pos: &mut usize) -> Result<u8> {
+    Ok(read_bytes(bytes, pos, 1)?[0])
+}
+
+fn read_imm(bytes: &[u8], pos: &mut usize, size: usize, sign_extend: bool) -> Result<u64> {
+    let s = read_bytes(bytes, pos, size)?;
+    Ok(match size {
+        1 if sign_extend => i64::from(s[0] as i8) as u64,
+        1 => u64::from(s[0]),
+        2 if sign_extend => i64::from(i16::from_le_bytes([s[0], s[1]])) as u64,
+        2 => u64::from(u16::from_le_bytes([s[0], s[1]])),
+        4 if sign_extend => i64::from(i32::from_le_bytes([s[0], s[1], s[2], s[3]])) as u64,
+        4 => u64::from(u32::from_le_bytes([s[0], s[1], s[2], s[3]])),
+        _ => bail!("invalid immediate size {size}"),
+    })
+}
+
+fn skip_modrm_mem(bytes: &[u8], pos: &mut usize, addr_size: usize) -> Result<u8> {
+    let modrm = read_u8(bytes, pos)?;
+    let modu = modrm >> 6;
+    let rm = modrm & 7;
+    ensure!(modu != 3, "register operand in MMIO exit");
+    if addr_size == 2 {
+        match modu {
+            0 if rm == 6 => {
+                let _ = read_bytes(bytes, pos, 2)?;
+            }
+            1 => {
+                let _ = read_bytes(bytes, pos, 1)?;
+            }
+            2 => {
+                let _ = read_bytes(bytes, pos, 2)?;
+            }
+            _ => (),
+        }
+    } else {
+        let mut base = rm;
+        if rm == 4 {
+            let sib = read_u8(bytes, pos)?;
+            base = sib & 7;
+        }
+        match modu {
+            0 if base == 5 => {
+                let _ = read_bytes(bytes, pos, 4)?;
+            }
+            1 => {
+                let _ = read_bytes(bytes, pos, 1)?;
+            }
+            2 => {
+                let _ = read_bytes(bytes, pos, 4)?;
+            }
+            _ => (),
+        }
+    }
+    Ok(modrm)
+}
+
+fn decode(bytes: &[u8], mode: Mode) -> Result<Decoded> {
+    let mut pos = 0usize;
+    let mut op_override = false;
+    let mut addr_override = false;
+    let mut rex: Option<u8> = None;
+
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        match b {
+            0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0xf0 => {
+                pos += 1;
+            }
+            0x66 => {
+                op_override = true;
+                pos += 1;
+            }
+            0x67 => {
+                addr_override = true;
+                pos += 1;
+            }
+            0xf2 | 0xf3 => {
+                pos += 1;
+            }
+            0x40..=0x4f if mode.is_64 => {
+                // REX must immediately precede the opcode; treat as part of prefix run.
+                rex = Some(b);
+                pos += 1;
+            }
+            _ => break,
+        }
+    }
+
+    let has_rex = rex.is_some();
+    let rex_bits = rex.unwrap_or(0);
+    let rex_w = (rex_bits & 0x08) != 0;
+    let rex_r = usize::from((rex_bits & 0x04) != 0) << 3;
+
+    let op_size = if rex_w {
+        8
+    } else if op_override {
+        if mode.default_op == 4 { 2 } else { 4 }
+    } else {
+        mode.default_op
+    };
+    let addr_size = if mode.is_64 {
+        if addr_override { 4 } else { 8 }
+    } else if mode.default_addr == 4 {
+        if addr_override { 2 } else { 4 }
+    } else if addr_override {
+        4
+    } else {
+        2
+    };
+
+    let reg_field = |modrm: u8, size: usize| -> (usize, bool) {
+        let raw = ((modrm >> 3) & 7) as usize;
+        if size == 1 && !has_rex && (4..=7).contains(&raw) {
+            (raw - 4, true)
+        } else {
+            (raw | rex_r, false)
+        }
+    };
+
+    let opcode = read_u8(bytes, &mut pos)?;
+    let op = match opcode {
+        0x88 => {
+            let modrm = skip_modrm_mem(bytes, &mut pos, addr_size)?;
+            let (reg, high_byte) = reg_field(modrm, 1);
+            Op::StoreReg {
+                reg,
+                high_byte,
+                size: 1,
+            }
+        }
+        0x89 => {
+            let modrm = skip_modrm_mem(bytes, &mut pos, addr_size)?;
+            let (reg, _) = reg_field(modrm, op_size);
+            Op::StoreReg {
+                reg,
+                high_byte: false,
+                size: op_size,
+            }
+        }
+        0x8a => {
+            let modrm = skip_modrm_mem(bytes, &mut pos, addr_size)?;
+            let (reg, high_byte) = reg_field(modrm, 1);
+            Op::LoadReg {
+                reg,
+                high_byte,
+                size: 1,
+            }
+        }
+        0x8b => {
+            let modrm = skip_modrm_mem(bytes, &mut pos, addr_size)?;
+            let (reg, _) = reg_field(modrm, op_size);
+            Op::LoadReg {
+                reg,
+                high_byte: false,
+                size: op_size,
+            }
+        }
+        0xc6 => {
+            let modrm = skip_modrm_mem(bytes, &mut pos, addr_size)?;
+            ensure!((modrm >> 3) & 7 == 0, "unsupported 0xc6 extension");
+            let imm = read_imm(bytes, &mut pos, 1, false)?;
+            Op::StoreImm { imm, size: 1 }
+        }
+        0xc7 => {
+            let modrm = skip_modrm_mem(bytes, &mut pos, addr_size)?;
+            ensure!((modrm >> 3) & 7 == 0, "unsupported 0xc7 extension");
+            let imm_size = op_size.min(4);
+            let imm = read_imm(bytes, &mut pos, imm_size, op_size == 8)?;
+            Op::StoreImm { imm, size: op_size }
+        }
+        0xa0 => {
+            let _ = read_bytes(bytes, &mut pos, addr_size)?;
+            Op::LoadReg {
+                reg: 0,
+                high_byte: false,
+                size: 1,
+            }
+        }
+        0xa1 => {
+            let _ = read_bytes(bytes, &mut pos, addr_size)?;
+            Op::LoadReg {
+                reg: 0,
+                high_byte: false,
+                size: op_size,
+            }
+        }
+        0xa2 => {
+            let _ = read_bytes(bytes, &mut pos, addr_size)?;
+            Op::StoreReg {
+                reg: 0,
+                high_byte: false,
+                size: 1,
+            }
+        }
+        0xa3 => {
+            let _ = read_bytes(bytes, &mut pos, addr_size)?;
+            Op::StoreReg {
+                reg: 0,
+                high_byte: false,
+                size: op_size,
+            }
+        }
+        0x63 if mode.is_64 => {
+            let modrm = skip_modrm_mem(bytes, &mut pos, addr_size)?;
+            let (reg, _) = reg_field(modrm, op_size);
+            Op::Movsx {
+                reg,
+                dst_size: op_size,
+                mem_size: 4,
+            }
+        }
+        0x86 => {
+            let modrm = skip_modrm_mem(bytes, &mut pos, addr_size)?;
+            let (reg, high_byte) = reg_field(modrm, 1);
+            Op::Xchg {
+                reg,
+                high_byte,
+                size: 1,
+            }
+        }
+        0x87 => {
+            let modrm = skip_modrm_mem(bytes, &mut pos, addr_size)?;
+            let (reg, _) = reg_field(modrm, op_size);
+            Op::Xchg {
+                reg,
+                high_byte: false,
+                size: op_size,
+            }
+        }
+        0x08..=0x0b | 0x20..=0x23 | 0x30..=0x33 | 0x38..=0x3b | 0x84 | 0x85 => {
+            let (op_kind, size, mem_dst) = match opcode {
+                0x08 => (AluOp::Or, 1, true),
+                0x09 => (AluOp::Or, op_size, true),
+                0x0a => (AluOp::Or, 1, false),
+                0x0b => (AluOp::Or, op_size, false),
+                0x20 => (AluOp::And, 1, true),
+                0x21 => (AluOp::And, op_size, true),
+                0x22 => (AluOp::And, 1, false),
+                0x23 => (AluOp::And, op_size, false),
+                0x30 => (AluOp::Xor, 1, true),
+                0x31 => (AluOp::Xor, op_size, true),
+                0x32 => (AluOp::Xor, 1, false),
+                0x33 => (AluOp::Xor, op_size, false),
+                0x38 => (AluOp::Cmp, 1, true),
+                0x39 => (AluOp::Cmp, op_size, true),
+                0x3a => (AluOp::Cmp, 1, false),
+                0x3b => (AluOp::Cmp, op_size, false),
+                0x84 => (AluOp::Test, 1, true),
+                _ => (AluOp::Test, op_size, true),
+            };
+            let modrm = skip_modrm_mem(bytes, &mut pos, addr_size)?;
+            let (reg, high_byte) = reg_field(modrm, size);
+            if mem_dst {
+                Op::AluMemReg {
+                    op: op_kind,
+                    reg,
+                    high_byte,
+                    size,
+                }
+            } else {
+                Op::AluRegMem {
+                    op: op_kind,
+                    reg,
+                    high_byte,
+                    size,
+                }
+            }
+        }
+        0x80 | 0x81 | 0x83 => {
+            let modrm = skip_modrm_mem(bytes, &mut pos, addr_size)?;
+            let sub = (modrm >> 3) & 7;
+            let op_kind = match sub {
+                1 => AluOp::Or,
+                4 => AluOp::And,
+                6 => AluOp::Xor,
+                7 => AluOp::Cmp,
+                _ => bail!("unsupported ALU immediate group {opcode:#x} /{sub}"),
+            };
+            let (size, imm_size, sign_ext) = match opcode {
+                0x80 => (1, 1, false),
+                0x81 => (op_size, op_size.min(4), op_size == 8),
+                _ => (op_size, 1, true),
+            };
+            let imm = read_imm(bytes, &mut pos, imm_size, sign_ext)?;
+            Op::AluMemImm {
+                op: op_kind,
+                imm,
+                size,
+            }
+        }
+        0xf6 | 0xf7 => {
+            let modrm = skip_modrm_mem(bytes, &mut pos, addr_size)?;
+            let sub = (modrm >> 3) & 7;
+            ensure!(sub == 0, "unsupported group3 MMIO op {opcode:#x} /{sub}");
+            let (size, imm_size, sign_ext) = if opcode == 0xf6 {
+                (1, 1, false)
+            } else {
+                (op_size, op_size.min(4), op_size == 8)
+            };
+            let imm = read_imm(bytes, &mut pos, imm_size, sign_ext)?;
+            Op::AluMemImm {
+                op: AluOp::Test,
+                imm,
+                size,
+            }
+        }
+        0x0f => {
+            let op2 = read_u8(bytes, &mut pos)?;
+            let modrm = skip_modrm_mem(bytes, &mut pos, addr_size)?;
+            let (reg, _) = reg_field(modrm, op_size);
+            match op2 {
+                0xb6 => Op::Movzx {
+                    reg,
+                    dst_size: op_size,
+                    mem_size: 1,
+                },
+                0xb7 => Op::Movzx {
+                    reg,
+                    dst_size: op_size,
+                    mem_size: 2,
+                },
+                0xbe => Op::Movsx {
+                    reg,
+                    dst_size: op_size,
+                    mem_size: 1,
+                },
+                0xbf => Op::Movsx {
+                    reg,
+                    dst_size: op_size,
+                    mem_size: 2,
+                },
+                _ => bail!("unsupported 0x0f MMIO opcode {op2:#x}"),
+            }
+        }
+        other => bail!("unsupported MMIO opcode {other:#x}"),
+    };
+
+    Ok(Decoded { op, len: pos })
+}
+
+fn mask(size: usize) -> u64 {
+    if size >= 8 {
+        u64::MAX
+    } else {
+        (1u64 << (size * 8)) - 1
+    }
+}
+
+fn read_gp(gps: &[u64; 16], reg: usize, high_byte: bool, size: usize) -> u64 {
+    if high_byte {
+        (gps[reg] >> 8) & 0xff
+    } else {
+        gps[reg] & mask(size)
+    }
+}
+
+fn write_gp(gps: &mut [u64; 16], reg: usize, high_byte: bool, size: usize, value: u64) {
+    if high_byte {
+        gps[reg] = (gps[reg] & !0xff00) | ((value & 0xff) << 8);
+    } else if size == 8 {
+        gps[reg] = value;
+    } else if size == 4 {
+        // 32-bit GP writes zero-extend to 64 bits.
+        gps[reg] = value & 0xffff_ffff;
+    } else {
+        let m = mask(size);
+        gps[reg] = (gps[reg] & !m) | (value & m);
+    }
+}
+
+fn sign_extend(val: u64, from_size: usize) -> u64 {
+    match from_size {
+        1 => i64::from(val as i8) as u64,
+        2 => i64::from(val as i16) as u64,
+        4 => i64::from(val as i32) as u64,
+        _ => val,
+    }
+}
+
+fn set_szp(rflags: &mut u64, result: u64, size: usize) {
+    let m = mask(size);
+    let sign_bit = 1u64 << (size * 8 - 1);
+    let v = result & m;
+    *rflags &= !(FLAG_ZF | FLAG_SF | FLAG_PF);
+    if v == 0 {
+        *rflags |= FLAG_ZF;
+    }
+    if (v & sign_bit) != 0 {
+        *rflags |= FLAG_SF;
+    }
+    if (v as u8).count_ones().is_multiple_of(2) {
+        *rflags |= FLAG_PF;
+    }
+}
+
+fn eval_alu(op: AluOp, lhs: u64, rhs: u64, size: usize, rflags: &mut u64) -> Option<u64> {
+    let m = mask(size);
+    let a = lhs & m;
+    let b = rhs & m;
+    match op {
+        AluOp::Or => {
+            let r = a | b;
+            *rflags &= !(FLAG_CF | FLAG_OF);
+            set_szp(rflags, r, size);
+            Some(r)
+        }
+        AluOp::And => {
+            let r = a & b;
+            *rflags &= !(FLAG_CF | FLAG_OF);
+            set_szp(rflags, r, size);
+            Some(r)
+        }
+        AluOp::Xor => {
+            let r = a ^ b;
+            *rflags &= !(FLAG_CF | FLAG_OF);
+            set_szp(rflags, r, size);
+            Some(r)
+        }
+        AluOp::Test => {
+            let r = a & b;
+            *rflags &= !(FLAG_CF | FLAG_OF);
+            set_szp(rflags, r, size);
+            None
+        }
+        AluOp::Cmp => {
+            let r = a.wrapping_sub(b) & m;
+            let sign_bit = 1u64 << (size * 8 - 1);
+            *rflags &= !(FLAG_CF | FLAG_OF);
+            if a < b {
+                *rflags |= FLAG_CF;
+            }
+            if ((a ^ b) & (a ^ r) & sign_bit) != 0 {
+                *rflags |= FLAG_OF;
+            }
+            set_szp(rflags, r, size);
+            None
+        }
+    }
+}
+
+fn execute(
+    decoded: Decoded,
+    gpa: u64,
+    gps: &mut [u64; 16],
+    rflags: &mut u64,
+    mut bus: impl FnMut(u64, &mut [u8], bool) -> Result<()>,
+) -> Result<(Option<usize>, bool)> {
+    let old_flags = *rflags;
+    type Bus<'a> = &'a mut dyn FnMut(u64, &mut [u8], bool) -> Result<()>;
+    let read_mem = |bus: Bus<'_>, size: usize| -> Result<u64> {
+        let mut buf = [0u8; 8];
+        bus(gpa, &mut buf[..size], false)?;
+        Ok(u64::from_le_bytes(buf) & mask(size))
+    };
+    let write_mem = |bus: Bus<'_>, size: usize, val: u64| -> Result<()> {
+        let mut buf = val.to_le_bytes();
+        bus(gpa, &mut buf[..size], true)
+    };
+    let mut dirty_reg = None;
+    match decoded.op {
+        Op::StoreReg {
+            reg,
+            high_byte,
+            size,
+        } => {
+            let v = read_gp(gps, reg, high_byte, size);
+            write_mem(&mut bus, size, v)?;
+        }
+        Op::LoadReg {
+            reg,
+            high_byte,
+            size,
+        } => {
+            let v = read_mem(&mut bus, size)?;
+            write_gp(gps, reg, high_byte, size, v);
+            dirty_reg = Some(reg);
+        }
+        Op::StoreImm { imm, size } => {
+            write_mem(&mut bus, size, imm)?;
+        }
+        Op::Movzx {
+            reg,
+            dst_size,
+            mem_size,
+        } => {
+            let v = read_mem(&mut bus, mem_size)?;
+            write_gp(gps, reg, false, dst_size, v);
+            dirty_reg = Some(reg);
+        }
+        Op::Movsx {
+            reg,
+            dst_size,
+            mem_size,
+        } => {
+            let v = sign_extend(read_mem(&mut bus, mem_size)?, mem_size);
+            write_gp(gps, reg, false, dst_size, v);
+            dirty_reg = Some(reg);
+        }
+        Op::Xchg {
+            reg,
+            high_byte,
+            size,
+        } => {
+            let old = read_mem(&mut bus, size)?;
+            let new_val = read_gp(gps, reg, high_byte, size);
+            write_mem(&mut bus, size, new_val)?;
+            write_gp(gps, reg, high_byte, size, old);
+            dirty_reg = Some(reg);
+        }
+        Op::AluMemReg {
+            op,
+            reg,
+            high_byte,
+            size,
+        } => {
+            let lhs = read_mem(&mut bus, size)?;
+            let rhs = read_gp(gps, reg, high_byte, size);
+            if let Some(res) = eval_alu(op, lhs, rhs, size, rflags) {
+                write_mem(&mut bus, size, res)?;
+            }
+        }
+        Op::AluRegMem {
+            op,
+            reg,
+            high_byte,
+            size,
+        } => {
+            let lhs = read_gp(gps, reg, high_byte, size);
+            let rhs = read_mem(&mut bus, size)?;
+            if let Some(res) = eval_alu(op, lhs, rhs, size, rflags) {
+                write_gp(gps, reg, high_byte, size, res);
+                dirty_reg = Some(reg);
+            }
+        }
+        Op::AluMemImm { op, imm, size } => {
+            let lhs = read_mem(&mut bus, size)?;
+            if let Some(res) = eval_alu(op, lhs, imm, size, rflags) {
+                write_mem(&mut bus, size, res)?;
+            }
+        }
+    }
+    Ok((dirty_reg, *rflags != old_flags))
+}
+
+fn fetch_instruction(
+    vp: &Processor<'_>,
+    ram: &Ram,
+    ctx: &WHV_VP_EXIT_CONTEXT,
+    mem: &WHV_MEMORY_ACCESS_CONTEXT,
+) -> Result<(Vec<u8>, usize)> {
+    if mem.InstructionByteCount > 0 {
+        let count = usize::from(mem.InstructionByteCount).min(mem.InstructionBytes.len());
+        return Ok((mem.InstructionBytes[..count].to_vec(), count));
+    }
+    let gva_base = if ctx.ExecutionState.EferLma() && (ctx.Cs.Attributes & (1 << 13)) != 0 {
+        ctx.Rip
+    } else {
+        ctx.Cs.Base.wrapping_add(ctx.Rip)
+    };
+    let mut out = Vec::with_capacity(15);
+    while out.len() < 15 {
+        let gva = gva_base.wrapping_add(out.len() as u64);
+        let page_rem = (0x1000 - (gva & 0xfff)) as usize;
+        let take = (15 - out.len()).min(page_rem);
+        let gpa = match vp.translate_gva(
+            gva,
+            WHvTranslateGvaFlagValidateRead | WHvTranslateGvaFlagValidateExecute,
+        )? {
+            Ok(gpa) => gpa,
+            Err(_) if !out.is_empty() => break,
+            Err(code) => bail!("failed to translate instruction GVA {gva:#x}: {code:?}"),
+        };
+        let mut chunk = [0u8; 15];
+        ram.get(gpa, &mut chunk[..take])?;
+        out.extend_from_slice(&chunk[..take]);
+    }
+    let n = out.len();
+    Ok((out, n))
+}
+
+pub fn emulate(
+    vp: &Processor<'_>,
+    ram: &Ram,
+    ctx: &WHV_VP_EXIT_CONTEXT,
+    mem: &WHV_MEMORY_ACCESS_CONTEXT,
+    mut bus: impl FnMut(u64, &mut [u8], bool) -> Result<()>,
+) -> Result<()> {
+    let mode = Mode::from_ctx(ctx);
+    let (bytes, _) = fetch_instruction(vp, ram, ctx, mem)?;
+    let decoded = decode(&bytes, mode).map_err(|e| {
+        let is_write = mem.AccessInfo.AccessType() == WHvMemoryAccessWrite;
+        anyhow::anyhow!(
+            "MMIO decode failed at rip={:#x} gpa={:#x} write={is_write} bytes={:02x?}: {e}",
+            ctx.Rip,
+            mem.Gpa,
+            bytes
+        )
+    })?;
+
+    let mut names = [R::Rax.as_abi(); 16];
+    let mut values = [whp::abi::WHV_REGISTER_VALUE::default(); 16];
+    for (i, reg) in GP_REGS.iter().enumerate() {
+        names[i] = reg.as_abi();
+    }
+    vp.get_registers(&names, &mut values)?;
+    let mut gps = [0u64; 16];
+    for (i, val) in values.iter().enumerate() {
+        gps[i] = u64::from_abi(val);
+    }
+    let mut rflags = ctx.Rflags;
+
+    let (dirty_reg, flags_dirty) = execute(decoded, mem.Gpa, &mut gps, &mut rflags, &mut bus)?;
+
+    let next_rip = ctx.Rip.wrapping_add(decoded.len as u64);
+    let mut out_names = Vec::with_capacity(3);
+    let mut out_values = Vec::with_capacity(3);
+    if let Some(reg) = dirty_reg {
+        out_names.push(GP_REGS[reg].as_abi());
+        out_values.push(gps[reg].as_abi());
+    }
+    if flags_dirty {
+        out_names.push(R::Rflags.as_abi());
+        out_values.push(rflags.as_abi());
+    }
+    out_names.push(R::Rip.as_abi());
+    out_values.push(next_rip.as_abi());
+    vp.set_registers(&out_names, &out_values)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const M64: Mode = Mode {
+        is_64: true,
+        default_op: 4,
+        default_addr: 8,
+    };
+    const M32: Mode = Mode {
+        is_64: false,
+        default_op: 4,
+        default_addr: 4,
+    };
+
+    fn run_insn(
+        bytes: &[u8],
+        mode: Mode,
+        gps: &mut [u64; 16],
+        rflags: &mut u64,
+        mem: &mut [u8],
+    ) -> usize {
+        let decoded = decode(bytes, mode).unwrap();
+        execute(decoded, 0, gps, rflags, |_, data, write| {
+            if write {
+                mem[..data.len()].copy_from_slice(data);
+            } else {
+                data.copy_from_slice(&mem[..data.len()]);
+            }
+            Ok(())
+        })
+        .unwrap();
+        decoded.len
+    }
+
+    #[test]
+    fn mov_variants_and_zero_extension() {
+        let mut gps = [0u64; 16];
+        let mut rflags = 2u64;
+        let mut mem = [0u8; 8];
+
+        // mov dword ptr [rax], ebx
+        gps[3] = 0x1234_5678;
+        assert_eq!(
+            run_insn(&[0x89, 0x18], M64, &mut gps, &mut rflags, &mut mem),
+            2
+        );
+        assert_eq!(&mem[..4], &0x1234_5678u32.to_le_bytes());
+
+        // mov r9d, dword ptr [rsi] -> zero-extends R9
+        gps[9] = 0xffff_ffff_0000_0000;
+        assert_eq!(
+            run_insn(&[0x44, 0x8b, 0x0e], M64, &mut gps, &mut rflags, &mut mem),
+            3
+        );
+        assert_eq!(gps[9], 0x1234_5678);
+
+        // mov qword ptr [rdi+0x10], r8
+        gps[8] = 0x0123_4567_89ab_cdef;
+        assert_eq!(
+            run_insn(
+                &[0x4c, 0x89, 0x47, 0x10],
+                M64,
+                &mut gps,
+                &mut rflags,
+                &mut mem
+            ),
+            4
+        );
+        assert_eq!(u64::from_le_bytes(mem), 0x0123_4567_89ab_cdef);
+
+        // mov word ptr [rax], 0xbeef
+        mem = [0; 8];
+        assert_eq!(
+            run_insn(
+                &[0x66, 0xc7, 0x00, 0xef, 0xbe],
+                M64,
+                &mut gps,
+                &mut rflags,
+                &mut mem
+            ),
+            5
+        );
+        assert_eq!(&mem[..2], &[0xef, 0xbe]);
+
+        // mov byte ptr [rax], 0x42
+        assert_eq!(
+            run_insn(&[0xc6, 0x00, 0x42], M64, &mut gps, &mut rflags, &mut mem),
+            3
+        );
+        assert_eq!(mem[0], 0x42);
+
+        // movzx eax, byte ptr [rdx]
+        mem[0] = 0xfe;
+        gps[0] = 0xffff_ffff_ffff_ffff;
+        assert_eq!(
+            run_insn(&[0x0f, 0xb6, 0x02], M64, &mut gps, &mut rflags, &mut mem),
+            3
+        );
+        assert_eq!(gps[0], 0xfe);
+
+        // movsx rax, byte ptr [rdx]
+        assert_eq!(
+            run_insn(
+                &[0x48, 0x0f, 0xbe, 0x02],
+                M64,
+                &mut gps,
+                &mut rflags,
+                &mut mem
+            ),
+            4
+        );
+        assert_eq!(gps[0], (-2i64) as u64);
+
+        // movsxd rax, dword ptr [rdx]
+        mem[..4].copy_from_slice(&(-5i32).to_le_bytes());
+        assert_eq!(
+            run_insn(&[0x48, 0x63, 0x02], M64, &mut gps, &mut rflags, &mut mem),
+            3
+        );
+        assert_eq!(gps[0], (-5i64) as u64);
+    }
+
+    #[test]
+    fn high_byte_vs_rex_byte_and_moffs() {
+        let mut gps = [0u64; 16];
+        let mut rflags = 2u64;
+        let mut mem = [0u8; 8];
+
+        // mov [rax], ah (no REX: reg=4 -> AH)
+        gps[0] = 0xabcd;
+        assert_eq!(
+            run_insn(&[0x88, 0x20], M64, &mut gps, &mut rflags, &mut mem),
+            2
+        );
+        assert_eq!(mem[0], 0xab);
+
+        // mov [rax], spl (REX=0x40: reg=4 -> SPL)
+        gps[4] = 0x77;
+        assert_eq!(
+            run_insn(&[0x40, 0x88, 0x20], M64, &mut gps, &mut rflags, &mut mem),
+            3
+        );
+        assert_eq!(mem[0], 0x77);
+
+        // mov eax, [moffs32] in 32-bit mode
+        mem[..4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        assert_eq!(
+            run_insn(
+                &[0xa1, 0x00, 0x00, 0xc0, 0xfe],
+                M32,
+                &mut gps,
+                &mut rflags,
+                &mut mem
+            ),
+            5
+        );
+        assert_eq!(gps[0], 0xdead_beef);
+    }
+
+    #[test]
+    fn alu_test_cmp_xchg_and_sib() {
+        let mut gps = [0u64; 16];
+        let mut rflags = 2u64;
+        let mut mem = [0x0f, 0, 0, 0, 0, 0, 0, 0];
+
+        // or dword ptr [rsp + rcx*4 + 0x10], 0xf0
+        assert_eq!(
+            run_insn(
+                &[0x81, 0x4c, 0x8c, 0x10, 0xf0, 0, 0, 0],
+                M64,
+                &mut gps,
+                &mut rflags,
+                &mut mem
+            ),
+            8
+        );
+        assert_eq!(mem[0], 0xff);
+
+        // test byte ptr [rax], 0x80 -> ZF=0, SF=1
+        assert_eq!(
+            run_insn(&[0xf6, 0x00, 0x80], M64, &mut gps, &mut rflags, &mut mem),
+            3
+        );
+        assert_eq!(rflags & FLAG_ZF, 0);
+        assert_ne!(rflags & FLAG_SF, 0);
+
+        // cmp dword ptr [rax], 0xff -> ZF=1
+        assert_eq!(
+            run_insn(
+                &[0x81, 0x38, 0xff, 0, 0, 0],
+                M64,
+                &mut gps,
+                &mut rflags,
+                &mut mem
+            ),
+            6
+        );
+        assert_ne!(rflags & FLAG_ZF, 0);
+
+        // xchg dword ptr [rax], ecx
+        gps[1] = 0x22;
+        assert_eq!(
+            run_insn(&[0x87, 0x08], M64, &mut gps, &mut rflags, &mut mem),
+            2
+        );
+        assert_eq!(gps[1], 0xff);
+        assert_eq!(mem[0], 0x22);
+    }
+}

@@ -1,10 +1,16 @@
-//! Legacy PC peripherals owned by the boot processor's thread.
-use crate::{Exit, Input, machine::Ram, pci::Pci};
+//! Legacy PC peripherals, I/O APIC, and PCI bus protected by `Mutex<Board>`.
+use crate::{
+    Exit, Input,
+    ioapic::{self, InterruptSink, IoApic},
+    machine::Ram,
+    pci::Pci,
+};
 use anyhow::Result;
 use std::{
     collections::VecDeque,
     fs::File,
     io::Write,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -192,12 +198,9 @@ impl Ps2 {
             self.q.extend(bytes.iter().map(|&b| (aux, b)))
         }
     }
-    fn irq(&self, pics: &mut Pics) {
-        if let Some(&(aux, _)) = self.q.front()
-            && self.mode & if aux { 2 } else { 1 } != 0
-        {
-            pics.raise(if aux { 12 } else { 1 })
-        }
+    fn irq_line(&self) -> Option<u8> {
+        let &(aux, _) = self.q.front()?;
+        (self.mode & if aux { 2 } else { 1 } != 0).then_some(if aux { 12 } else { 1 })
     }
     fn command(&mut self, v: u8) {
         match v {
@@ -272,6 +275,8 @@ pub struct Board {
     cmos: u8,
     rtc: [u8; 128],
     pics: Pics,
+    ioapic: IoApic,
+    sink: Arc<dyn InterruptSink>,
     pit: [Pit; 3],
     speaker: u8,
     ps: Ps2,
@@ -281,7 +286,7 @@ pub struct Board {
     pub exit: Option<Exit>,
 }
 impl Board {
-    pub fn new(pci: Pci, serial: File) -> Self {
+    pub fn new(pci: Pci, serial: File, sink: Arc<dyn InterruptSink>) -> Self {
         let mut rtc = [0; 128];
         rtc[0xa] = 0x26;
         rtc[0xb] = 2;
@@ -296,6 +301,8 @@ impl Board {
             cmos: 0,
             rtc,
             pics: Pics::default(),
+            ioapic: IoApic::default(),
+            sink,
             pit: Default::default(),
             speaker: 0,
             ps: Ps2 {
@@ -308,13 +315,33 @@ impl Board {
             exit: None,
         }
     }
+
+    fn raise_ps2(&mut self, retrigger: bool) {
+        if let Some(irq) = self.ps.irq_line() {
+            if retrigger {
+                self.ioapic.set_irq(irq, false, &*self.sink);
+            }
+            self.ioapic.set_irq(irq, true, &*self.sink);
+            self.pics.raise(irq);
+        } else {
+            self.ioapic.set_irq(1, false, &*self.sink);
+            self.ioapic.set_irq(12, false, &*self.sink);
+        }
+    }
+
+    fn sync_sci(&mut self) {
+        let active = (self.pm_enable & self.pm_status) != 0;
+        self.ioapic.set_irq(9, active, &*self.sink);
+        if active {
+            self.pics.raise(9);
+        }
+    }
+
     pub fn input(&mut self, input: Input) {
         match input {
             Input::Shutdown => {
                 self.pm_status |= 1 << 8;
-                if self.pm_enable & self.pm_status != 0 {
-                    self.pics.raise(9)
-                }
+                self.sync_sci();
             }
             Input::Force => self.exit = Some(Exit::Off),
             Input::Key(scan) => self.ps.send(false, &[scan]),
@@ -326,42 +353,45 @@ impl Board {
                 wheel,
             } => self.pci.tablet.push(x, y, buttons, wheel),
             Input::Resize { width, height } => {
-                if let Some(irq) = self
-                    .pci
-                    .gpu
-                    .as_mut()
-                    .and_then(|g| g.request_resize(width, height))
-                {
-                    self.pics.raise(irq);
+                if let Some(gpu) = self.pci.gpu.as_mut() {
+                    gpu.request_resize(width, height, &*self.sink);
+                    self.pci.sync_intx(&mut self.ioapic, &*self.sink);
                 }
             }
         }
-        self.ps.irq(&mut self.pics)
+        self.raise_ps2(false);
     }
-    pub fn next(&mut self, ram: &Ram) -> Result<Option<u8>> {
-        if let Some(irq) = self.pci.tablet.poll(ram) {
-            self.pics.raise(irq);
-        }
-        if let Some(irq) = self.pci.poll_sound(ram) {
-            self.pics.raise(irq);
-        }
-        if let Some(irq) = self.pci.poll_fs(ram) {
-            self.pics.raise(irq);
-        }
-        if let Some(irq) = self.pci.poll_serial(ram) {
-            self.pics.raise(irq);
-        }
-        if let Some(irq) = self.pci.poll_network(ram)? {
-            self.pics.raise(irq);
-        }
+
+    pub fn poll(&mut self, ram: &Ram) -> Option<u8> {
+        self.pci.poll(ram, &*self.sink);
+        self.pci.sync_intx(&mut self.ioapic, &*self.sink);
         if self.pit[0].expired() {
-            self.pics.raise(0)
+            self.ioapic.pulse(2, &*self.sink);
+            self.pics.raise(0);
         }
-        Ok(self.pics.next())
+        self.pics.next()
     }
+
     pub fn ack(&mut self, irq: u8) -> u8 {
         self.pics.ack(irq)
     }
+
+    pub fn eoi(&mut self, vector: u32) {
+        self.ioapic.eoi(vector, &*self.sink);
+    }
+
+    pub fn mmio(&mut self, gpa: u64, data: &mut [u8], write: bool) -> Result<()> {
+        if IoApic::contains(gpa) {
+            self.ioapic
+                .mmio(gpa - ioapic::BASE, data, write, &*self.sink);
+        } else if self.pci.mmio(gpa, data, write, &*self.sink) {
+            self.pci.sync_intx(&mut self.ioapic, &*self.sink);
+        } else if !write {
+            data.fill(0xff);
+        }
+        Ok(())
+    }
+
     fn rtc_read(&self) -> u8 {
         let mut now = windows_sys::Win32::Foundation::SYSTEMTIME::default();
         // SAFETY: GetSystemTime fills one writable SYSTEMTIME.
@@ -383,6 +413,7 @@ impl Board {
             v
         }
     }
+
     pub fn io(&mut self, r: &Ram, port: u16, width: u8, write: Option<u32>) -> Result<u32> {
         let v = write.unwrap_or(0) as u8;
         let w = write.is_some();
@@ -440,7 +471,7 @@ impl Board {
                     } else {
                         self.ps.command(v)
                     }
-                    self.ps.irq(&mut self.pics);
+                    self.raise_ps2(false);
                 }
                 0x14 | self
                     .ps
@@ -450,14 +481,15 @@ impl Board {
                     .unwrap_or(0)
             }
             0x60 => {
-                let byte = if w {
+                if w {
                     self.ps.data(v);
+                    self.raise_ps2(false);
                     0
                 } else {
-                    self.ps.q.pop_front().map(|q| q.1).unwrap_or(0)
-                };
-                self.ps.irq(&mut self.pics);
-                byte
+                    let b = self.ps.q.pop_front().map(|q| q.1).unwrap_or(0);
+                    self.raise_ps2(true);
+                    b
+                }
             }
             0x3f8..=0x3ff => {
                 let i = (port - 0x3f8) as usize;
@@ -475,16 +507,19 @@ impl Board {
                         self.uart[i] = v;
                     }
                     if self.uart[1] & 2 == 0 {
-                        self.thre = false
+                        self.thre = false;
+                        self.ioapic.set_irq(4, false, &*self.sink);
                     } else if notify && !self.thre {
                         self.thre = true;
-                        self.pics.raise(4)
+                        self.ioapic.set_irq(4, true, &*self.sink);
+                        self.pics.raise(4);
                     }
                     return Ok(0);
                 }
                 match i {
                     2 => {
                         if std::mem::take(&mut self.thre) {
+                            self.ioapic.set_irq(4, false, &*self.sink);
                             0xc2
                         } else {
                             0xc1
@@ -497,13 +532,15 @@ impl Board {
             }
             0x600 => {
                 if let Some(v) = write {
-                    self.pm_status &= !(v as u16)
+                    self.pm_status &= !(v as u16);
+                    self.sync_sci();
                 }
                 return Ok(self.pm_status.into());
             }
             0x602 => {
                 if let Some(v) = write {
-                    self.pm_enable = v as u16
+                    self.pm_enable = v as u16;
+                    self.sync_sci();
                 }
                 return Ok(self.pm_enable.into());
             }
@@ -519,17 +556,15 @@ impl Board {
                 );
             }
             0x92 => 2,
-            0x4d0 => self.pci.elcr_low(),
-            0x4d1 => self.pci.elcr_high(),
+            0x4d0 => 0x00,
+            0x4d1 => 0x02, // IRQ 9 ACPI SCI level-triggered
             0xcf9 if w && v & 4 != 0 => {
                 self.exit = Some(Exit::Reboot);
                 0
             }
             _ => {
-                let (value, irq) = self.pci.access(r, port, width, write)?;
-                if let Some(n) = irq {
-                    self.pics.raise(n)
-                }
+                let value = self.pci.access(r, port, width, write, &*self.sink)?;
+                self.pci.sync_intx(&mut self.ioapic, &*self.sink);
                 return Ok(value);
             }
         };
