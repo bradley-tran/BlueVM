@@ -1,4 +1,4 @@
-//! PCI bus managing fixed modern Virtio 1.0 slots 1..=9 with MSI-X BAR1 MMIO
+//! PCI bus managing fixed modern Virtio 1.0 slots 1..=10 with MSI-X BAR1 MMIO
 //! and wire-OR INTx fallback routed to I/O APIC GSIs 16..=23.
 use super::{
     ahci::{Ahci, SavedAhci},
@@ -9,6 +9,7 @@ use super::{
     hda::{Hda, SavedHda},
     ioapic::{InterruptSink, IoApic},
     machine::Ram,
+    memory::{self, Memory, SavedMemory},
     net::{Net, SavedNet},
     q35::{LPC_SLOT, Q35},
     rng::{Rng, SavedRng},
@@ -72,6 +73,8 @@ pub struct Pci {
     pub gpu: Option<Gpu>,
     pub serial: Serial,
     pub rng: Rng,
+    /// Missing if a version before v0.27 suspended the guest.
+    pub memory: Option<Memory>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -97,6 +100,8 @@ pub struct SavedPci {
     gpu: Option<SavedGpu>,
     serial: SavedSerial,
     rng: SavedRng,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<SavedMemory>,
 }
 
 impl SavedPci {
@@ -180,6 +185,7 @@ impl Pci {
             gpu,
             serial,
             rng: Rng::new(),
+            memory: None,
         })
     }
 
@@ -228,6 +234,8 @@ impl Pci {
                 "DVD drive"
             } else if self.fs.as_ref().is_some_and(|f| !f.idle()) {
                 "shared folders"
+            } else if self.memory.as_ref().is_some_and(|m| !m.idle()) {
+                "memory device"
             } else {
                 break;
             };
@@ -268,6 +276,7 @@ impl Pci {
             gpu: self.gpu.as_ref().map(Gpu::save),
             serial: self.serial.save(),
             rng: self.rng.save(),
+            memory: self.memory.as_ref().map(Memory::save),
         })
     }
 
@@ -299,7 +308,8 @@ impl Pci {
         restore(&mut self.fs, saved.fs, |d, s| d.restore(s, ram))?;
         restore(&mut self.gpu, saved.gpu, |d, s| d.restore(s, blobs, ram))?;
         self.serial.restore(saved.serial, ram)?;
-        self.rng.restore(saved.rng, ram)
+        self.rng.restore(saved.rng, ram)?;
+        restore(&mut self.memory, saved.memory, |d, s| d.restore(s, ram))
     }
 
     pub fn close(self) -> Result<()> {
@@ -320,8 +330,9 @@ impl Pci {
             self.disk.as_ref().is_some_and(Block::intx_asserted)   // GSI 16 (slots 1, 9)
                 || self.sata.as_ref().is_some_and(Ahci::intx_asserted)
                 || self.rng.intx_asserted(),
-            self.iso.as_ref().is_some_and(Block::intx_asserted)   // GSI 17 (slot 2)
-                || self.dvd.as_ref().is_some_and(Scsi::intx_asserted),
+            self.iso.as_ref().is_some_and(Block::intx_asserted)   // GSI 17 (slots 2, 10)
+                || self.dvd.as_ref().is_some_and(Scsi::intx_asserted)
+                || self.memory.as_ref().is_some_and(Memory::intx_asserted),
             self.net.as_ref().is_some_and(Net::intx_asserted), // GSI 18 (slot 3)
             self.tablet.intx_asserted(),                       // GSI 19 (slot 4)
             self.sound.as_ref().is_some_and(Sound::intx_asserted)   // GSI 20 (slot 5)
@@ -363,6 +374,9 @@ impl Pci {
         }
         if let Some(fs) = self.fs.as_mut() {
             fs.poll(ram, sink);
+        }
+        if let Some(memory) = self.memory.as_mut() {
+            memory.poll(ram, sink);
         }
         self.serial.poll(ram, sink);
     }
@@ -462,6 +476,12 @@ impl Pci {
         }
         if let Some(off) = self.rng.bar1_offset(gpa, len) {
             self.rng.mmio(off, data, write, sink);
+            return true;
+        }
+        if let Some(memory) = self.memory.as_mut()
+            && let Some(off) = memory.bar1_offset(gpa, len)
+        {
+            memory.mmio(off, data, write, sink);
             return true;
         }
         false
@@ -565,6 +585,10 @@ impl Pci {
                 .map_or(u32::MAX, |g| g.pci(ram, offset, width, write, sink)),
             (8, _) => self.serial.pci(ram, offset, width, write, sink),
             (9, _) => self.rng.pci(ram, offset, width, write, sink),
+            _ if slot == u32::from(memory::SLOT) => self
+                .memory
+                .as_mut()
+                .map_or(u32::MAX, |m| m.pci(ram, offset, width, write, sink)),
             _ => u32::MAX,
         }
     }
@@ -639,6 +663,11 @@ impl Pci {
         }
         if let Some(off) = self.rng.offset(port) {
             return Ok(self.rng.io(ram, off, width, write, sink));
+        }
+        if let Some(memory) = self.memory.as_mut()
+            && let Some(off) = memory.offset(port)
+        {
+            return Ok(memory.io(ram, off, width, write, sink));
         }
         Ok(u32::MAX)
     }

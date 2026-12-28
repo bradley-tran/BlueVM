@@ -4,7 +4,7 @@
 //!
 //! Memory contains secrets, such as the keys of encrypted disks. Since v0.23
 //! everything but the preamble is encrypted.
-use crate::lock;
+use crate::{lock, pages::PIECE};
 use anyhow::{Context, Result, ensure};
 use bluevm_core::{
     ENCRYPTED_STATE,
@@ -13,9 +13,15 @@ use bluevm_core::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs::{File, OpenOptions},
+    ops::Range,
     os::windows::fs::{FileExt, OpenOptionsExt},
     path::Path,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{Sender, channel},
+    },
+    time::Instant,
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
 
@@ -29,12 +35,15 @@ use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
 // 6: `ENCRYPTED_STATE`, v0.23 for all VMs
 // 7: v0.24 and v0.25. Installed guests have a DVD drive.
 // 8: v0.26. The sound device can have a microphone.
-const FORMAT: u32 = 8;
+// 9: v0.27. The guest has a device that returns memory to Windows.
+const FORMAT: u32 = 9;
 const OLDEST_FORMAT: u32 = 2;
 const MAGIC: [u8; 8] = *b"BLUEVMST";
 const PAGE: usize = 4096;
 const CHUNK_PAGES: usize = 1024;
 const WORKERS: usize = 3;
+/// More threads do not find or return memory any faster.
+const SCANNERS: usize = 4;
 const MAX_HEADER: u64 = 1 << 30;
 
 #[derive(Clone)]
@@ -79,15 +88,54 @@ fn is_zero(page: &[u8]) -> bool {
         == 0
 }
 
-fn scan(memory: &[u8]) -> Vec<Run> {
-    let mut runs: Vec<Run> = Vec::new();
-    for (i, page) in memory.as_chunks::<PAGE>().0.iter().enumerate() {
-        if is_zero(page) {
-            continue;
+/// Gets each range of memory that contains only zeros, on several threads.
+/// Reading a page that nobody has used makes Windows provide memory for it, and
+/// this is the chance to return that.
+pub type Zeros<'a> = &'a (dyn Fn(Range<usize>) + Sync);
+
+/// Find the pages that have to be saved.
+fn scan(memory: &[u8], zeros: Zeros) -> Vec<Run> {
+    let work = |part: usize| {
+        let first = part * (PIECE / PAGE);
+        let pages = memory[part * PIECE..].as_chunks::<PAGE>().0;
+        let pages = &pages[..pages.len().min(PIECE / PAGE)];
+        let mut runs: Vec<Run> = Vec::new();
+        let mut position = 0;
+        for same in pages.chunk_by(|a, b| is_zero(a) == is_zero(b)) {
+            let start = first + position;
+            position += same.len();
+            if is_zero(&same[0]) {
+                zeros(start * PAGE..(first + position) * PAGE);
+            } else {
+                runs.push(Run(start as u32, same.len() as u32));
+            }
         }
+        runs
+    };
+    let next = AtomicUsize::new(0);
+    let mut parts = Vec::new();
+    std::thread::scope(|scope| {
+        let worker = || {
+            let mut parts = Vec::new();
+            loop {
+                let part = next.fetch_add(1, Ordering::Relaxed);
+                if part * PIECE >= memory.len() {
+                    return parts;
+                }
+                parts.push((part, work(part)));
+            }
+        };
+        let threads: Vec<_> = (0..SCANNERS).map(|_| scope.spawn(worker)).collect();
+        for thread in threads {
+            parts.extend(thread.join().expect("a search for zeros panicked"));
+        }
+    });
+    parts.sort_by_key(|(part, _)| *part);
+    let mut runs: Vec<Run> = Vec::new();
+    for run in parts.into_iter().flat_map(|(_, runs)| runs) {
         match runs.last_mut() {
-            Some(run) if (run.0 + run.1) as usize == i => run.1 += 1,
-            _ => runs.push(Run(i as u32, 1)),
+            Some(last) if last.0 + last.1 == run.0 => last.1 += run.1,
+            _ => runs.push(run),
         }
     }
     runs
@@ -213,10 +261,42 @@ pub fn write<T: Serialize>(
     memory: &[u8],
     blobs: &[&[u8]],
     state: T,
+    zeros: Zeros,
+    progress: &(dyn Fn(u64, u64) + Sync),
+) -> Result<u64> {
+    let (found, rest) = channel();
+    let rest = Mutex::new(rest);
+    std::thread::scope(|scope| {
+        // Returning memory takes longer than finding it, so it goes on during
+        // the rest of the work.
+        for _ in 0..SCANNERS {
+            scope.spawn(|| {
+                loop {
+                    let Ok(run) = lock(&rest).recv() else {
+                        break;
+                    };
+                    zeros(run);
+                }
+            });
+        }
+        write_found(path, key, memory, blobs, state, found, progress)
+    })
+}
+
+fn write_found<T: Serialize>(
+    path: &Path,
+    key: &Key,
+    memory: &[u8],
+    blobs: &[&[u8]],
+    state: T,
+    found: Sender<Range<usize>>,
     progress: &(dyn Fn(u64, u64) + Sync),
 ) -> Result<u64> {
     ensure!(memory.len().is_multiple_of(PAGE), "unaligned guest memory");
-    let runs = scan(memory);
+    let began = Instant::now();
+    let runs = scan(memory, &|run| found.send(run).unwrap_or_default());
+    drop(found);
+    let search = began.elapsed();
     let blob_pages: usize = blobs.iter().map(|b| b.len().div_ceil(PAGE)).sum();
     let pages = runs.iter().map(|r| r.1 as usize).sum::<usize>() + blob_pages;
     let file = open(path, true).context("create the saved state file")?;
@@ -251,6 +331,7 @@ pub fn write<T: Serialize>(
             Ok(tag)
         },
     )?;
+    tracing::debug!(?search, write = ?began.elapsed() - search, "wrote the memory");
 
     let header = serde_json::to_vec(&Header {
         memory: memory.len() as u64,
@@ -464,7 +545,58 @@ pub(crate) fn reload<T: Serialize + DeserializeOwned>(saved: T) -> T {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
+
+    fn write<T: Serialize>(
+        path: &Path,
+        key: &Key,
+        memory: &[u8],
+        blobs: &[&[u8]],
+        state: T,
+        progress: &(dyn Fn(u64, u64) + Sync),
+    ) -> Result<u64> {
+        super::write(path, key, memory, blobs, state, &|_| (), progress)
+    }
+
+    #[test]
+    fn finds_every_page_on_several_threads() {
+        // The last part is short, and data and zeros cross the borders.
+        let mut memory = vec![0u8; 3 * PIECE + 7 * PAGE];
+        for page in [
+            0..1,
+            PIECE / PAGE - 2..PIECE / PAGE + 3,
+            PIECE / PAGE + 9..PIECE / PAGE + 10,
+            3 * PIECE / PAGE + 5..3 * PIECE / PAGE + 7,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            memory[page * PAGE + 4095] = 1;
+        }
+        let zeros = Mutex::new(Vec::new());
+        let runs = scan(&memory, &|run| lock(&zeros).push(run));
+        let border = (PIECE / PAGE) as u32;
+        let expected = [
+            Run(0, 1),
+            Run(border - 2, 5),
+            Run(border + 9, 1),
+            Run(3 * border + 5, 2),
+        ];
+        assert_eq!(runs, expected);
+        let mut zeros = zeros.into_inner().unwrap();
+        zeros.sort_by_key(|run| run.start);
+        let left = crate::pages::join(zeros);
+        for run in expected {
+            let (start, end) = (run.0 as usize * PAGE, (run.0 + run.1) as usize * PAGE);
+            // Together, both kinds are everything.
+            let before = left.iter().filter(|z| z.end == start).count();
+            let after = left.iter().filter(|z| z.start == end).count();
+            assert_eq!(before, usize::from(start != 0), "{run:?}");
+            assert_eq!(after, usize::from(end != memory.len()), "{run:?}");
+        }
+        assert_eq!(left.len(), 3);
+        assert!(scan(&[], &|_| ()).is_empty());
+    }
 
     fn image() -> Vec<u8> {
         let mut memory = vec![0u8; 3000 * PAGE];
@@ -484,7 +616,7 @@ mod tests {
         blobs: &[&[u8]],
         state: T,
     ) -> Result<()> {
-        let runs = scan(memory);
+        let runs = scan(memory, &|_| ());
         let mut data = Vec::new();
         for run in &runs {
             data.extend(&memory[run.0 as usize * PAGE..][..run.1 as usize * PAGE]);

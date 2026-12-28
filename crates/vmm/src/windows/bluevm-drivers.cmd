@@ -8,7 +8,7 @@ if not defined cd echo no virtio-win CD >> %log% & exit /b 0
 set system=w11
 rem The third number of the version, such as 26300
 for /f "tokens=6 delims=[.] " %%b in ('ver') do if %%b lss 22000 set system=w10
-for %%n in (NetKVM viogpudo vioinput vioserial viorng viofs) do (
+for %%n in (NetKVM viogpudo vioinput vioserial viorng viofs Balloon) do (
   pnputil.exe /add-driver %cd%\%%n\%system%\amd64\*.inf /install >> %log% 2>&1
 )
 exit /b 0

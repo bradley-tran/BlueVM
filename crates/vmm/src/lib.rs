@@ -22,8 +22,10 @@ mod hda;
 mod ioapic;
 mod keys;
 mod machine;
+mod memory;
 mod mmio;
 mod net;
+mod pages;
 mod partition;
 mod pci;
 mod q35;
@@ -67,7 +69,10 @@ pub use gpu::Rect;
 use ioapic::WhpInterruptSink;
 use machine::Machine;
 pub use machine::{doctor, hyper_v_features, smoke_test};
+use memory::Memory;
+pub use memory::MemoryReclaim;
 pub use net::NetworkSession;
+pub use pages::in_use as memory_in_use;
 use pci::Drives;
 pub use question::NoPicture;
 pub use record::{Microphone, MicrophoneState};
@@ -97,6 +102,7 @@ pub struct DisplayState {
     /// not being suspended.
     pub suspending: AtomicU32,
     pub reclaim: Mutex<Reclaim>,
+    pub memory: Mutex<MemoryReclaim>,
     pub snapshot: Mutex<LiveSnapshot>,
     pub no_picture: Mutex<NoPicture>,
 }
@@ -110,6 +116,7 @@ impl Default for DisplayState {
             dpi: 96.into(),
             suspending: 0.into(),
             reclaim: Default::default(),
+            memory: Default::default(),
             snapshot: Default::default(),
             no_picture: Default::default(),
         }
@@ -121,6 +128,9 @@ impl DisplayState {
         const REASON: &str = "The guest stopped or restarted first";
         if let state @ Reclaim::Running = &mut *lock(&self.reclaim) {
             *state = Reclaim::Failed(REASON.into());
+        }
+        if let state @ MemoryReclaim::Running = &mut *lock(&self.memory) {
+            *state = MemoryReclaim::Failed(REASON.into());
         }
         self.cancel_snapshot(REASON);
     }
@@ -193,14 +203,19 @@ pub enum Input {
     /// Free the disk space that the guest does not use. The answer is in
     /// `DisplayState::reclaim`.
     Reclaim,
+    /// Return memory that the guest can do without to Windows. The answer is in
+    /// `DisplayState::memory`.
+    ReclaimMemory,
 }
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum Exit {
     Off,
     Reboot,
     Suspended,
-    /// Only used inside `run`, which then continues.
+    /// This and the next are only used inside `run`, which then continues.
     Snapshot,
+    /// Return memory to Windows that only contains zeros.
+    Trim,
 }
 
 /// Why the guest starts to run.
@@ -212,6 +227,8 @@ pub enum Started {
     NotSuspended,
     /// A snapshot was taken, or failed.
     Snapshot,
+    /// It only stood still for a moment.
+    Paused,
 }
 
 /// Host resources that outlive a guest reboot.
@@ -307,6 +324,12 @@ impl Sessions<'_> {
         Ok(board)
     }
 
+    /// Returns memory to Windows. Every guest that boots has this device.
+    fn memory(&self, vm: &Vm, machine: &Machine) -> Result<Option<Memory>> {
+        let wake = Self::wake(machine);
+        Memory::new(&machine.ram, vm.windows.is_some(), wake).map(Some)
+    }
+
     /// Give the board of a VM with UEFI firmware the rest of its devices.
     fn use_firmware(
         &self,
@@ -384,7 +407,8 @@ fn boot(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, Origi
         }
         None => Drives::VirtioAndTray(sessions.tray(lease, &machine)),
     };
-    let board = sessions.board(lease, &machine, disk, drives, Some(shares))?;
+    let mut board = sessions.board(lease, &machine, disk, drives, Some(shares))?;
+    board.pci.memory = sessions.memory(&lease.vm, &machine)?;
     boot::load(&machine, &boot, lease.vm.display, sessions.dpi(&lease.vm))?;
     Ok((machine, board, origin))
 }
@@ -511,6 +535,7 @@ fn boot_uefi(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, 
     };
     let shares = sessions.shares.device(Sessions::wake(&machine))?;
     let mut board = sessions.board(lease, &machine, disk, drives, Some(shares))?;
+    board.pci.memory = sessions.memory(vm, &machine)?;
     let id = vm.windows.is_some().then(|| vm.id.to_bytes_le());
     let strings = match id {
         Some(_) => Vec::new(),
@@ -646,6 +671,9 @@ fn resume(
             },
         };
         let mut board = sessions.board(lease, &machine, disk, drives, shares)?;
+        if saved.has_memory() {
+            board.pci.memory = sessions.memory(&lease.vm, &machine)?;
+        }
         if let Some(firmware) = firmware {
             sessions.use_firmware(&lease.vm, &mut board, &machine, firmware);
         }
@@ -845,6 +873,13 @@ fn run_guest(
         let mut lease = match exit {
             Exit::Suspended | Exit::Snapshot => lock(lease),
             Exit::Off | Exit::Reboot => break exit,
+            Exit::Trim => {
+                if let Some(memory) = &mut board.pci.memory {
+                    memory.trim();
+                }
+                started = Started::Paused;
+                continue;
+            }
         };
         let began = Instant::now();
         let wake = Sessions::wake(&machine);

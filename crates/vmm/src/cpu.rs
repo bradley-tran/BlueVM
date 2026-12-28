@@ -111,7 +111,7 @@ pub fn run(
     });
     let mut board = board.into_inner().expect("board mutex poisoned");
     let mut exit = result?;
-    if matches!(exit, Exit::Suspended | Exit::Snapshot) {
+    if matches!(exit, Exit::Suspended | Exit::Snapshot | Exit::Trim) {
         // Another vCPU can still have powered off or reset the machine.
         exit = board.exit.take().unwrap_or(exit);
     }
@@ -186,6 +186,9 @@ fn primary(
             }
             if let Some(report) = b.pci.serial.take_reclaim() {
                 *display.reclaim.lock().unwrap() = report;
+            }
+            if let Some(report) = b.memory_report.take() {
+                *lock(&display.memory) = report;
             }
             b.pci.sync_clipboard(active);
             pending_pic_irq = b.poll(&m.ram);

@@ -104,6 +104,8 @@ struct Item {
     error: Option<String>,
     /// Bytes that the VM takes on the host.
     used: Option<u64>,
+    /// Bytes of RAM that the running VM takes on the host.
+    memory: Option<u64>,
     /// Snapshots whose memory an older version has saved.
     unencrypted: Vec<Uuid>,
 }
@@ -685,6 +687,7 @@ impl App {
                                     Item {
                                         unencrypted: old.map(|s| s.id).collect(),
                                         used: lib.disk_usage(vm.id).ok(),
+                                        memory: None,
                                         vm,
                                         state: State::Stopped,
                                         error,
@@ -697,6 +700,10 @@ impl App {
                         .await?;
                         for item in &mut found.items {
                             item.state = control::state(&lib, item.vm.id).await;
+                            if item.state == State::Running {
+                                let memory = control::memory(item.vm.id).await;
+                                item.memory = memory.ok().map(|memory| memory.used);
+                            }
                         }
                         Ok(found)
                     },
@@ -1103,6 +1110,7 @@ impl App {
                         Msg::Eject => "Ejecting the disc…",
                         Msg::Control(Action::Suspend) => "Suspending the VM…",
                         Msg::Control(Action::Reclaim) => "Freeing unused disk space…",
+                        Msg::Control(Action::ReclaimMemory) => "Returning unused memory…",
                         Msg::Submit if page == Page::Compact => "Consolidating disk layers…",
                         Msg::Submit if page == Page::Snapshots => {
                             if state == Some(State::Running) {
@@ -1268,6 +1276,18 @@ impl App {
                                 "There was no unused disk space to free.".into()
                             } else {
                                 format!("Windows got {} back.", bluevm_core::size_label(bytes))
+                            };
+                            return Ok((id, note));
+                        }
+                        if matches!(msg, Msg::Control(Action::ReclaimMemory)) {
+                            let bytes = control::reclaim_memory(id)
+                                .await
+                                .map_err(|e| format!("{e:#}"))?;
+                            let note = if bytes < 1 << 20 {
+                                "There was no unused memory to return.".into()
+                            } else {
+                                let size = bluevm_core::size_label(bytes);
+                                format!("Windows got {size} of memory back.")
                             };
                             return Ok((id, note));
                         }

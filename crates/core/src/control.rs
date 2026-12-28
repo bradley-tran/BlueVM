@@ -43,6 +43,8 @@ const MAX_PATHS: usize = 1 << 20;
 /// What runners answer to a request from a later version.
 const UNKNOWN_ACTION: &str = "invalid action";
 const UNKNOWN_EDIT: &str = "the VM does not know this change";
+const OLD_RUNNER: &str =
+    "the VM still runs with an older version of BlueVM. Shut it down and start it again first";
 
 #[derive(Debug, Clone, Copy)]
 pub enum Action {
@@ -63,6 +65,30 @@ pub enum Action {
     /// Answered with a `CopyStatus` as JSON.
     CopyStatus,
     CancelCopy,
+    /// Return memory to Windows that the guest can do without.
+    ReclaimMemory,
+    /// Answered with a `MemoryStatus` as JSON.
+    MemoryStatus,
+}
+
+/// What a running VM takes from the RAM of the PC.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryStatus {
+    /// Bytes at the moment.
+    pub used: u64,
+    /// Whether the VM is returning memory because of a request.
+    pub running: bool,
+    /// Bytes that Windows got back from the last request.
+    pub returned: u64,
+    /// Why the last request failed.
+    pub error: Option<String>,
+}
+
+impl MemoryStatus {
+    /// The answer to `Action::MemoryStatus`.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(self)?)
+    }
 }
 
 /// How far the files are on their way into a guest.
@@ -157,6 +183,8 @@ impl Action {
             Self::SnapshotStatus => 11,
             Self::CopyStatus => 13,
             Self::CancelCopy => 14,
+            Self::ReclaimMemory => 15,
+            Self::MemoryStatus => 16,
         }
     }
     fn decode(v: u8) -> Result<Self> {
@@ -173,6 +201,8 @@ impl Action {
             11 => Self::SnapshotStatus,
             13 => Self::CopyStatus,
             14 => Self::CancelCopy,
+            15 => Self::ReclaimMemory,
+            16 => Self::MemoryStatus,
             _ => bail!(UNKNOWN_ACTION),
         })
     }
@@ -317,9 +347,7 @@ async fn send(id: Uuid, kind: u8, body: &[u8]) -> Result<Vec<u8>> {
         || text.starts_with(UNKNOWN_EDIT)
         || (closed && request(id, Action::Status).await.is_ok())
     {
-        bail!(
-            "the VM still runs with an older version of BlueVM. Shut it down and start it again first"
-        );
+        bail!(OLD_RUNNER);
     }
     Err(match closed {
         true => error.context("the VM stopped before it answered"),
@@ -585,6 +613,37 @@ pub async fn reclaim(lib: &Library, id: Uuid) -> Result<u64> {
         sleep(Duration::from_millis(200)).await;
     }
     Ok(before.saturating_sub(lib.disk_usage(id)?))
+}
+
+/// What a running VM takes from the RAM of the PC.
+pub async fn memory(id: Uuid) -> Result<MemoryStatus> {
+    let status = request(id, Action::MemoryStatus).await.map_err(known)?;
+    Ok(serde_json::from_slice(&status)?)
+}
+
+/// Have a running VM return memory that its guest can do without. Returns how
+/// many bytes Windows got back.
+pub async fn reclaim_memory(id: Uuid) -> Result<u64> {
+    request(id, Action::ReclaimMemory).await.map_err(known)?;
+    loop {
+        // The runner gives up on a guest that does not cooperate.
+        let status = memory(id).await?;
+        if let Some(error) = status.error {
+            bail!("{error}");
+        }
+        if !status.running {
+            return Ok(status.returned);
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Explain the answer of a runner that does not know an action.
+fn known(error: anyhow::Error) -> anyhow::Error {
+    match error.to_string() == UNKNOWN_ACTION {
+        true => anyhow::anyhow!(OLD_RUNNER),
+        false => error,
+    }
 }
 
 fn last_error(lib: &Library, id: Uuid) -> String {
@@ -928,7 +987,57 @@ mod tests {
         assert!(error.to_string().contains("older version"), "{error}");
         let error = snapshot(&lib, id, "x".into(), |_| ()).await.unwrap_err();
         assert!(error.to_string().contains("older version"), "{error}");
+        for error in [
+            memory(id).await.unwrap_err(),
+            reclaim_memory(id).await.unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("older version"), "{error}");
+        }
         task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn memory_comes_back() -> Result<()> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        for error in [None, Some("no driver".to_owned())] {
+            let id = Uuid::new_v4();
+            let (asked, expected) = (AtomicU32::new(0), error.clone());
+            let task = tokio::spawn(serve(id, move |request| match request {
+                Request::Action(Action::ReclaimMemory) => Ok(Vec::new()),
+                Request::Action(Action::MemoryStatus) => {
+                    let running = asked.fetch_add(1, Ordering::SeqCst) < 2;
+                    MemoryStatus {
+                        used: 5,
+                        running,
+                        returned: if running { 0 } else { 7 },
+                        error: error.clone().filter(|_| !running),
+                    }
+                    .encode()
+                }
+                _ => bail!("unexpected request"),
+            }));
+            tokio::task::yield_now().await;
+            assert_eq!(memory(id).await?.used, 5);
+            match expected {
+                None => assert_eq!(reclaim_memory(id).await?, 7),
+                Some(error) => {
+                    assert_eq!(reclaim_memory(id).await.unwrap_err().to_string(), error);
+                }
+            }
+            task.abort();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_vm_returns_memory_at_a_time() -> Result<()> {
+        let (_root, lib, _) = library()?;
+        let turn = lib.try_memory_turn()?;
+        assert!(turn.is_some());
+        assert!(lib.try_memory_turn()?.is_none());
+        drop(turn);
+        assert!(lib.try_memory_turn()?.is_some());
         Ok(())
     }
 }

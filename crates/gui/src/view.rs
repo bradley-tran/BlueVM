@@ -613,7 +613,23 @@ impl App {
                     "Processor",
                     format!("{} vCPU{}", vm.cpus, if vm.cpus == 1 { "" } else { "s" })
                 ),
-                value("Memory", format!("{} MiB", vm.memory_mib)),
+                row![
+                    value(
+                        "Memory",
+                        format!(
+                            "{} MiB{}",
+                            vm.memory_mib,
+                            item.memory.map_or_else(String::new, |used| {
+                                let used = bluevm_core::size_label(used);
+                                format!("    ·    {used} used on Windows")
+                            })
+                        )
+                    ),
+                    (item.memory.is_some() && !self.pending).then(|| {
+                        action("Reclaim memory", Msg::Control(Action::ReclaimMemory)).style(outline)
+                    })
+                ]
+                .align_y(Center),
                 value("Firmware", firmware_label(vm.firmware(), vm.security())),
                 rule::horizontal(1),
                 value("Display", format!("{w} × {h}    ·    {}", vm.display)),
