@@ -1,13 +1,14 @@
 //! Intel's HD Audio controller with one playback stream, and a codec with a
-//! pair of speakers. Windows has a driver for it, but none for virtio sound.
+//! pair of speakers. In a VM with a microphone, both also record. Windows has a driver for it, but none for virtio sound.
 //!
-//! The stream reads the guest's memory at the pace of the host's clock, so the
-//! guest always sees where the playback is. That pace follows the output device
+//! The streams move through the guest's memory at the pace of the host's clock,
+//! so the guest always sees where they are. That pace follows the audio devices
 //! of the host by up to 2%, because no two clocks run at the same speed.
 use crate::{
     function::Function,
     ioapic::InterruptSink,
     machine::Ram,
+    record::Recorder,
     sound::{AudioBackend, AudioCmd, SLOT, SampleFormat, StreamParams},
     state::saved,
 };
@@ -23,6 +24,7 @@ const WALL_CLOCK: u64 = 24_000_000;
 
 /// 64-bit addresses, one output stream.
 const CAPABILITIES: u32 = 1 << 12 | 1;
+const ONE_INPUT: u32 = 1 << 8;
 /// Both rings have 256 entries and no other size.
 const RING_SIZE: u32 = 0x42;
 
@@ -33,7 +35,6 @@ const CONTROL_WRITABLE: u32 = CONTROL_RUNNING | 1 << 8;
 // Bits of the interrupt registers.
 const ANY: u32 = 1 << 31;
 const CONTROLLER: u32 = 1 << 30;
-const STREAM: u32 = 1;
 
 // Bits of a stream's control and status.
 const RESET: u32 = 1;
@@ -45,7 +46,7 @@ const COMPLETE: u32 = 1 << 2;
 const BAD_LIST: u32 = 1 << 4;
 const READY: u32 = 1 << 5;
 
-/// The most that the stream catches up after the host did not run it.
+/// The most that a stream catches up after the host did not run it.
 const MAX_STEP: Duration = Duration::from_millis(20);
 /// How much the host has to play, including its own buffer.
 const TARGET_DELAY: f64 = 0.025;
@@ -55,12 +56,12 @@ const MAX_DELAY: f64 = 0.5;
 /// The length of the parts that the host gets.
 const PART: f64 = 0.003;
 
-/// What the guest knows about the stream.
+/// What the guest knows about a stream.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Stream {
     control: u32,
     status: u32,
-    /// Bytes from the start of the guest's ring to the playback.
+    /// Bytes from the start of the guest's ring to the playback or recording.
     position: u32,
     length: u32,
     last_buffer: u8,
@@ -69,6 +70,105 @@ struct Stream {
     buffer: u8,
     /// Position in this buffer.
     offset: u32,
+}
+
+impl Stream {
+    fn number(&self) -> u32 {
+        self.control >> 20 & 0xf
+    }
+
+    /// Move through this much of the guest's buffers, and let `copy` have the
+    /// address and size of each part.
+    fn walk(
+        &mut self,
+        ram: &Ram,
+        mut bytes: usize,
+        mut copy: impl FnMut(u64, usize) -> Result<()>,
+    ) -> Result<()> {
+        while bytes > 0 {
+            let entry: [u8; 16] = ram.read(self.list.wrapping_add(16 * u64::from(self.buffer)))?;
+            let address = u64::from_le_bytes(entry[..8].try_into()?);
+            let len = u32::from_le_bytes(entry[8..12].try_into()?);
+            ensure!(self.offset < len, "empty sound buffer");
+            let ring = self.length.saturating_sub(self.position).max(1);
+            let part = (len - self.offset).min(ring).min(bytes as u32);
+            copy(address.wrapping_add(self.offset.into()), part as usize)?;
+            bytes -= part as usize;
+            self.offset += part;
+            self.position += part;
+            if self.position >= self.length {
+                self.position = 0;
+            }
+            if self.offset == len {
+                self.offset = 0;
+                self.buffer = match self.buffer >= self.last_buffer {
+                    true => 0,
+                    false => self.buffer + 1,
+                };
+                if entry[12] & 1 != 0 {
+                    self.status |= COMPLETE;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A register of the first stream.
+    fn read(&self, at: usize) -> u32 {
+        match at {
+            0x80 => (self.status | READY) << 24 | self.control,
+            0x84 => self.position,
+            0x88 => self.length,
+            0x8c => self.last_buffer.into(),
+            0x90 => u32::from(self.format) << 16 | 0xbf, // the size of the FIFO
+            0x98 | 0x9c => half(self.list, at),
+            _ => 0,
+        }
+    }
+
+    /// `clear` has the bits that the guest wrote as 1.
+    fn write(&mut self, at: usize, new: u32, clear: u32) {
+        match at {
+            0x80 => {
+                self.status &= !(clear >> 24);
+                if new & RESET != 0 {
+                    *self = Self {
+                        control: RESET,
+                        ..Self::default()
+                    };
+                } else {
+                    self.control = new & STREAM_WRITABLE;
+                }
+            }
+            0x88 => self.length = new,
+            0x8c => self.last_buffer = new as u8,
+            0x90 => self.format = (new >> 16) as u16,
+            0x98 | 0x9c => self.list = with_half(self.list, at, new, 0x7f),
+            _ => (),
+        }
+    }
+}
+
+/// The half of a 64-bit register at this address.
+fn half(value: u64, at: usize) -> u32 {
+    (value >> (8 * (at & 4))) as u32
+}
+
+fn with_half(old: u64, at: usize, new: u32, align: u64) -> u64 {
+    match at & 4 {
+        0 => (old & !0xffff_ffff | u64::from(new)) & !align,
+        _ => old & 0xffff_ffff | u64::from(new) << 32,
+    }
+}
+
+/// The converter and the pin of a microphone.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Microphone {
+    power: [u8; 2],
+    format: u16,
+    stream: u8,
+    input: u8,
+    unsolicited: u8,
 }
 
 /// The device behind the controller that makes sounds. It has a converter for
@@ -83,20 +183,40 @@ struct Codec {
     output: u8,
     amplifier: u8,
     unsolicited: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    microphone: Option<Microphone>,
 }
 
 impl Codec {
     const ID: u32 = 0x1af4_0010;
+    /// Windows remembers the parts of a codec by its ID.
+    const ID_WITH_MICROPHONE: u32 = 0x1af4_0011;
     /// Power on, and speakers that are built in and have no jack.
     const SPEAKERS: u32 = 0x9017_0110;
+    const MICROPHONE: u32 = 0x90a7_0120;
     /// 44.1, 48 and 96 kHz with 16 and 24 bits.
     const FORMATS: u32 = 1 << 19 | 1 << 17 | 1 << 8 | 1 << 6 | 1 << 5;
 
+    fn new(microphone: bool) -> Self {
+        Self {
+            microphone: microphone.then(Microphone::default),
+            ..Self::default()
+        }
+    }
+
+    fn id(&self) -> u32 {
+        match self.microphone {
+            Some(_) => Self::ID_WITH_MICROPHONE,
+            None => Self::ID,
+        }
+    }
+
     fn parameter(&self, node: u32, parameter: u32) -> u32 {
         match (node, parameter) {
-            (0, 0x00) => Self::ID,
+            (0, 0x00) => self.id(),
             (0, 0x02) => 0x0010_0100, // version 1.0
             (0, 0x04) => 1 << 16 | 1, // one function
+            (1, 0x04) if self.microphone.is_some() => 2 << 16 | 4,
             (1, 0x04) => 2 << 16 | 2, // two nodes
             (1, 0x05) => 1,           // sound
             (1 | 2, 0x0a) => Self::FORMATS,
@@ -108,8 +228,43 @@ impl Codec {
             (3, 0x0c) => 1 << 16 | 1 << 4, // output with an amplifier
             (3, 0x0e) => 1,
             (1..=3, 0x0f) => 0b1001, // on or off
+            _ if self.microphone.is_none() => 0,
+            (4, 0x0a) => Self::FORMATS,
+            (4, 0x0b) => 1,
+            // The same parts the other way round.
+            (4, 0x09) => 1 << 20 | 1 << 10 | 1 << 8 | 1 << 4 | 1,
+            (4, 0x0e) => 1,
+            (5, 0x09) => 4 << 20 | 1 << 10 | 1,
+            (5, 0x0c) => 1 << 5, // input
+            (4 | 5, 0x0f) => 0b1001,
             _ => 0,
         }
+    }
+
+    /// A command for the parts of the microphone.
+    fn command_input(&mut self, node: u32, verb: u32, command: u32) -> u32 {
+        let Some(microphone) = &mut self.microphone else {
+            return 0;
+        };
+        let data = command as u8;
+        let power = &mut microphone.power[node as usize - 4];
+        match (node, verb) {
+            (4, 0x200..=0x2ff) => microphone.format = command as u16,
+            (4, 0xa00..=0xaff) => return microphone.format.into(),
+            (4, 0x706) => microphone.stream = data,
+            (4, 0xf06) => return microphone.stream.into(),
+            (4, 0xf02) if data == 0 => return 5,
+            (5, 0x707) => microphone.input = data & 0x20,
+            (5, 0xf07) => return microphone.input.into(),
+            (5, 0x708) => microphone.unsolicited = data & 0xbf,
+            (5, 0xf08) => return microphone.unsolicited.into(),
+            (5, 0xf09) => return ANY, // present
+            (5, 0xf1c) => return Self::MICROPHONE,
+            (_, 0x705) => *power = data & 0xf,
+            (_, 0xf05) => return u32::from(*power) << 4 | u32::from(*power),
+            _ => (),
+        }
+        0
     }
 
     /// Answer a command. Unknown ones get 0, as in other codecs.
@@ -118,6 +273,7 @@ impl Codec {
         let power = (node as usize).wrapping_sub(1);
         match (node, verb) {
             (_, 0xf00) => return self.parameter(node, data),
+            (4 | 5, _) => return self.command_input(node, verb, command),
             (2, 0x200..=0x2ff) => self.format = command as u16,
             (2, 0xa00..=0xaff) => return self.format.into(),
             (2, 0x706) => self.stream = data as u8,
@@ -131,13 +287,13 @@ impl Codec {
             (3, 0xf02) if data == 0 => return 2,
             (3, 0xf09) => return ANY, // present
             (3, 0xf1c) => return Self::SPEAKERS,
-            (1, 0xf20) => return Self::ID,
+            (1, 0xf20) => return self.id(),
             (1..=3, 0x705) => self.power[power] = data as u8 & 0xf,
             (1..=3, 0xf05) => {
                 let state = u32::from(self.power[power]);
                 return state << 4 | state;
             }
-            (1, 0x7ff) => *self = Self::default(),
+            (1, 0x7ff) => *self = Self::new(self.microphone.is_some()),
             _ => (),
         }
         0
@@ -293,6 +449,8 @@ saved! {
         immediate: [u32; 3],
         positions: u64,
         stream: Stream,
+        #[serde(default)]
+        input: Stream,
         codec: Codec,
         wall: u64,
     }
@@ -328,7 +486,11 @@ pub struct Hda {
     immediate: [u32; 3],
     /// Where the guest wants to find the position.
     positions: u64,
+    /// The playback.
     stream: Stream,
+    /// The recording. With a microphone, it comes before the playback in all
+    /// registers. Without one, the guest does not see it.
+    input: Stream,
     codec: Codec,
     /// Ticks of the wall clock at `clock`.
     wall: u64,
@@ -336,13 +498,15 @@ pub struct Hda {
     clock: Option<Instant>,
     /// Bytes that the stream should have read by now.
     due: f64,
+    input_due: f64,
     player: Player,
+    recorder: Option<Recorder>,
     /// Causes that the guest already got an interrupt for.
     notified: u32,
 }
 
 impl Hda {
-    pub(crate) fn new(backend: Box<dyn AudioBackend>) -> Self {
+    pub(crate) fn new(backend: Box<dyn AudioBackend>, recorder: Option<Recorder>) -> Self {
         let mut function = Function::new(SLOT, 0x293e_8086, [0, 3, 4], 0x10, WINDOW);
         function.config[0x40] = 1; // HD Audio, not AC'97
         Self {
@@ -366,10 +530,12 @@ impl Hda {
             immediate: [0; 3],
             positions: 0,
             stream: Stream::default(),
-            codec: Codec::default(),
+            input: Stream::default(),
+            codec: Codec::new(recorder.is_some()),
             wall: 0,
             clock: None,
             due: 0.,
+            input_due: 0.,
             player: Player {
                 backend,
                 generation: 0,
@@ -379,6 +545,7 @@ impl Hda {
                 waiting: VecDeque::new(),
                 delay: None,
             },
+            recorder,
             notified: 0,
         }
     }
@@ -414,89 +581,137 @@ impl Hda {
             immediate: [0; 3],
             positions: 0,
             stream: Stream::default(),
-            codec: Codec::default(),
+            input: Stream::default(),
+            codec: Codec::new(self.recorder.is_some()),
             wall: 0,
         };
         self.load_fields(new);
-        self.due = 0.;
+        (self.due, self.input_due) = (0., 0.);
     }
 
-    fn running(&self) -> bool {
-        self.stream.control & RUN != 0
-            && self.stream.length != 0
-            && self.synchronize == 0
+    /// The number of the playback in all registers.
+    fn output(&self) -> usize {
+        usize::from(self.recorder.is_some())
+    }
+
+    /// The bits of all streams.
+    fn streams(&self) -> u32 {
+        (2 << self.output()) - 1
+    }
+
+    /// Whether a register belongs to the playback, and which one it would be in
+    /// the first stream.
+    fn stream_register(&self, at: usize) -> Option<(bool, usize)> {
+        let index = at.checked_sub(0x80)? / 0x20;
+        (index <= self.output()).then_some((index == self.output(), at - 0x20 * index))
+    }
+
+    fn running(&self, stream: &Stream, index: usize) -> bool {
+        stream.control & RUN != 0
+            && stream.length != 0
+            && self.synchronize & 1 << index == 0
             && self.function.is_master()
     }
 
-    /// Let the player do what the registers say.
-    fn update_player(&mut self) {
-        let number = self.stream.control >> 20 & 0xf;
-        let connected = number != 0 && u32::from(self.codec.stream >> 4) == number;
-        self.player.set(
-            (self.running() && connected)
-                .then(|| params(self.stream.format, self.stream.length))
-                .flatten(),
-        );
+    /// Let the player and the recorder do what the registers say.
+    fn update_host(&mut self) {
+        let format = |stream: &Stream, index, converter: u8| {
+            let number = stream.number();
+            let connected = number != 0 && u32::from(converter >> 4) == number;
+            (self.running(stream, index) && connected)
+                .then(|| params(stream.format, stream.length))
+                .flatten()
+        };
+        let output = format(&self.stream, self.output(), self.codec.stream);
+        let microphone = self.codec.microphone.as_ref();
+        let input = microphone.and_then(|m| format(&self.input, 0, m.stream));
+        self.player.set(output);
+        if let Some(recorder) = &mut self.recorder {
+            recorder.set(input);
+        }
     }
 
-    /// Move the stream to where it has to be now.
+    /// Move the streams to where they have to be now.
     fn advance(&mut self, ram: &Ram, now: Instant) {
         let before = self.clock.replace(now).unwrap_or(now);
         let elapsed = now.saturating_duration_since(before);
         self.wall += (elapsed.as_nanos() * u128::from(WALL_CLOCK) / 1_000_000_000) as u64;
         self.player.poll();
-        if !self.running() {
+        let elapsed = elapsed.min(MAX_STEP).as_secs_f64();
+        // Whole frames.
+        let step = |due: &mut f64, stream: &Stream, speed: f64| {
+            let (rate, frame) = pace(stream.format);
+            *due += elapsed * rate * speed;
+            let bytes = *due as usize / frame * frame;
+            *due -= bytes as f64;
+            bytes
+        };
+        let mut valid = true;
+        if self.running(&self.stream, self.output()) {
+            let bytes = step(&mut self.due, &self.stream, self.player.speed());
+            if let Err(error) = self.play(ram, bytes) {
+                tracing::warn!(%error, "stopping an invalid sound stream");
+                self.stream.control &= !RUN;
+                self.stream.status |= BAD_LIST;
+                valid = false;
+            }
+        } else {
             self.due = 0.;
-            return;
         }
-        let (rate, frame) = pace(self.stream.format);
-        self.due += elapsed.min(MAX_STEP).as_secs_f64() * rate * self.player.speed();
-        let bytes = self.due as usize / frame * frame;
-        self.due -= bytes as f64;
-        if let Err(error) = self.read(ram, bytes) {
-            tracing::warn!(%error, "stopping an invalid sound stream");
-            self.stream.control &= !RUN;
-            self.stream.status |= BAD_LIST;
-            self.update_player();
+        if let Some(recorder) = &self.recorder
+            && self.running(&self.input, 0)
+        {
+            let bytes = step(&mut self.input_due, &self.input, recorder.speed());
+            if let Err(error) = self.record(ram, bytes) {
+                tracing::warn!(%error, "stopping an invalid recording");
+                self.input.control &= !RUN;
+                self.input.status |= BAD_LIST;
+                valid = false;
+            }
+        } else {
+            self.input_due = 0.;
+        }
+        if !valid {
+            self.update_host();
         }
     }
 
-    /// Read this much from the guest's buffers.
-    fn read(&mut self, ram: &Ram, mut bytes: usize) -> Result<()> {
+    /// Play this much of the guest's buffers.
+    fn play(&mut self, ram: &Ram, bytes: usize) -> Result<()> {
         if bytes == 0 {
             return Ok(());
         }
         let mut data = Vec::new();
-        while bytes > 0 {
-            let s = &mut self.stream;
-            let entry: [u8; 16] = ram.read(s.list.wrapping_add(16 * u64::from(s.buffer)))?;
-            let address = u64::from_le_bytes(entry[..8].try_into()?);
-            let len = u32::from_le_bytes(entry[8..12].try_into()?);
-            ensure!(s.offset < len, "empty sound buffer");
-            let ring = s.length.saturating_sub(s.position).max(1);
-            let part = (len - s.offset).min(ring).min(bytes as u32);
-            data.resize(part as usize, 0);
-            ram.get(address.wrapping_add(s.offset.into()), &mut data)?;
+        self.stream.walk(ram, bytes, |address, len| {
+            data.resize(len, 0);
+            ram.get(address, &mut data)?;
             self.player.play(&data);
-            bytes -= part as usize;
-            s.offset += part;
-            s.position += part;
-            if s.position >= s.length {
-                s.position = 0;
-            }
-            if s.offset == len {
-                s.offset = 0;
-                s.buffer = match s.buffer >= s.last_buffer {
-                    true => 0,
-                    false => s.buffer + 1,
-                };
-                if entry[12] & 1 != 0 {
-                    s.status |= COMPLETE;
-                }
-            }
-        }
+            Ok(())
+        })?;
+        self.tell_position(ram, self.output(), self.stream.position)
+    }
+
+    /// Fill this much of the guest's buffers.
+    fn record(&mut self, ram: &Ram, bytes: usize) -> Result<()> {
+        let Some(recorder) = self.recorder.as_mut().filter(|_| bytes != 0) else {
+            return Ok(());
+        };
+        let mut sound = vec![0; bytes];
+        recorder.read(&mut sound);
+        let mut rest = sound.as_slice();
+        self.input.walk(ram, bytes, |address, len| {
+            let part;
+            (part, rest) = rest.split_at(len);
+            ram.put(address, part)
+        })?;
+        self.tell_position(ram, 0, self.input.position)
+    }
+
+    /// Write the position of a stream to where the guest wants to find it.
+    fn tell_position(&self, ram: &Ram, index: usize, position: u32) -> Result<()> {
         if self.positions & 1 != 0 {
-            ram.put(self.positions & !0x7f, &self.stream.position.to_le_bytes())?;
+            let at = (self.positions & !0x7f) + 8 * index as u64;
+            ram.put(at, &position.to_le_bytes())?;
         }
         Ok(())
     }
@@ -528,8 +743,10 @@ impl Hda {
     /// What has happened, no matter whether the guest wants to know.
     fn causes(&self) -> u32 {
         let mut causes = 0;
-        if self.stream.status & self.stream.control & ENABLES != 0 {
-            causes |= STREAM;
+        for (stream, index) in [(&self.stream, self.output()), (&self.input, 0)] {
+            if stream.status & stream.control & ENABLES != 0 {
+                causes |= 1 << index;
+            }
         }
         if self.response_status & self.response_control & 1 != 0 || self.found & self.wake != 0 {
             causes |= CONTROLLER;
@@ -558,12 +775,14 @@ impl Hda {
     }
 
     fn read_register(&self, at: usize) -> u32 {
-        let (s, half) = (&self.stream, |value: u64, at| {
-            (value >> (8 * (at & 4))) as u32
-        });
+        if let Some((output, at)) = self.stream_register(at) {
+            return if output { &self.stream } else { &self.input }.read(at);
+        }
         match at {
-            0x00 => CAPABILITIES | 1 << 24, // version 1.0
-            0x04 => 0x001d_003c,            // the bandwidth of the link
+            // Version 1.0
+            0x00 if self.recorder.is_some() => CAPABILITIES | ONE_INPUT | 1 << 24,
+            0x00 => CAPABILITIES | 1 << 24,
+            0x04 => 0x001d_003c, // the bandwidth of the link
             0x08 => self.control,
             0x0c => self.wake | self.found << 16,
             0x10 => self.flushed,
@@ -589,12 +808,10 @@ impl Hda {
             0x5c => RING_SIZE << 16 | self.response_status << 8 | self.response_control,
             0x60 | 0x64 | 0x68 => self.immediate[(at - 0x60) / 4],
             0x70 | 0x74 => half(self.positions, at),
-            0x80 => (s.status | READY) << 24 | s.control,
-            0x84 | 0x2084 => s.position,
-            0x88 => s.length,
-            0x8c => s.last_buffer.into(),
-            0x90 => u32::from(s.format) << 16 | 0xbf, // the size of the FIFO
-            0x98 | 0x9c => half(s.list, at),
+            // The positions again
+            0x2084 if self.recorder.is_some() => self.input.position,
+            0x2084 => self.stream.position,
+            0x20a4 if self.recorder.is_some() => self.stream.position,
             _ => 0,
         }
     }
@@ -605,10 +822,7 @@ impl Hda {
         let new = old & !mask | value & mask;
         // Writing 1 clears a bit of these.
         let clear = value & mask;
-        let half = |old: u64, align: u64| match at & 4 {
-            0 => (old & !0xffff_ffff | u64::from(new)) & !align,
-            _ => old & 0xffff_ffff | u64::from(new) << 32,
-        };
+        let half = |old: u64, align: u64| with_half(old, at, new, align);
         match at {
             0x08 if new & CONTROL_RUNNING == 0 => self.reset(),
             0x08 => {
@@ -625,8 +839,8 @@ impl Hda {
             // Nothing else reacts during a reset.
             _ if self.control & CONTROL_RUNNING == 0 => (),
             0x10 => self.flushed &= !clear,
-            0x20 => self.interrupts = new & (ANY | CONTROLLER | STREAM),
-            0x38 => self.synchronize = new & 1,
+            0x20 => self.interrupts = new & (ANY | CONTROLLER | self.streams()),
+            0x38 => self.synchronize = new & self.streams(),
             0x40 | 0x44 => self.commands = half(self.commands, 0x7f),
             0x48 => {
                 if mask >> 16 != 0 {
@@ -658,22 +872,11 @@ impl Hda {
                 }
             }
             0x70 | 0x74 => self.positions = half(self.positions, 0x7e),
-            0x80 => {
-                self.stream.status &= !(clear >> 24);
-                if new & RESET != 0 {
-                    self.stream = Stream {
-                        control: RESET,
-                        ..Stream::default()
-                    };
-                } else {
-                    self.stream.control = new & STREAM_WRITABLE;
-                }
-            }
-            0x88 => self.stream.length = new,
-            0x8c => self.stream.last_buffer = new as u8,
-            0x90 => self.stream.format = (new >> 16) as u16,
-            0x98 | 0x9c => self.stream.list = half(self.stream.list, 0x7f),
-            _ => (),
+            _ => match self.stream_register(at) {
+                Some((true, at)) => self.stream.write(at, new, clear),
+                Some((false, at)) => self.input.write(at, new, clear),
+                None => (),
+            },
         }
     }
 
@@ -708,20 +911,23 @@ impl Hda {
                 tracing::warn!(%error, "stopping an invalid sound codec ring");
                 self.command_control = 0;
             }
-            self.update_player();
+            self.update_host();
         }
         self.notify(sink);
     }
 
     pub fn poll(&mut self, ram: &Ram, sink: &dyn InterruptSink) {
         self.advance(ram, Instant::now());
-        self.update_player();
+        self.update_host();
         self.notify(sink);
     }
 
-    /// Stop playing until the next `poll`.
+    /// Stop playing and recording until the next `poll`.
     pub fn quiesce(&mut self) {
         self.player.set(None);
+        if let Some(recorder) = &mut self.recorder {
+            recorder.set(None);
+        }
         self.clock = None;
     }
 
@@ -742,7 +948,9 @@ impl Hda {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{function::MSI, ioapic::TestSink, sound::AudioDone, state::reload};
+    use crate::{
+        function::MSI, ioapic::TestSink, record::tests::Source, sound::AudioDone, state::reload,
+    };
     use std::sync::{Arc, Mutex};
 
     const AT: u64 = 0xc000_0000;
@@ -753,6 +961,7 @@ mod tests {
     const SOUND: u64 = 0x2_0000;
     /// 48 kHz, 16 bits, stereo.
     const CD: u16 = 0x11;
+    const STREAM: u32 = 1;
     const STREAM_ON: u32 = 1 << 20 | RUN | ENABLES;
 
     #[derive(Default)]
@@ -780,8 +989,11 @@ mod tests {
     impl Guest {
         /// A guest whose driver has found the codec.
         fn new() -> Self {
+            Self::with(None)
+        }
+        fn with(recorder: Option<Recorder>) -> Self {
             let output = Arc::new(Mutex::new(Output::default()));
-            let mut dev = Hda::new(Box::new(Mock(output.clone())));
+            let mut dev = Hda::new(Box::new(Mock(output.clone())), recorder);
             dev.config(0x10, 4, Some(AT as u32));
             dev.config(4, 2, Some(6));
             let mut guest = Self {
@@ -1116,13 +1328,14 @@ mod tests {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             seed >> 33
         };
-        for _ in 0..20 {
-            let mut guest = Guest::new();
+        for i in 0..40 {
+            let source = Source::default();
+            let mut guest = Guest::with((i % 2 == 1).then(|| source.recorder()));
             guest.play(4);
             for _ in 0..3000 {
                 let at = match random() % 4 {
                     0 => random() as usize % 0x3ff8,
-                    _ => random() as usize % 0xa0,
+                    _ => random() as usize % 0xc0,
                 };
                 let width = 1 << (random() % 3);
                 match random() % 3 {
@@ -1133,5 +1346,170 @@ mod tests {
                 guest.wait(Duration::from_millis(random() % 30));
             }
         }
+    }
+
+    /// Records 48 kHz, 16 bits, stereo in two buffers of 480 frames, as stream 2.
+    fn record(guest: &mut Guest) {
+        guest.rings();
+        guest.command(4, 0x706 << 8 | 0x20);
+        for i in 0..2 {
+            let mut entry = [0; 16];
+            entry[..8].copy_from_slice(&(SOUND + 0x4000 + 1920 * i).to_le_bytes());
+            entry[8..12].copy_from_slice(&1920u32.to_le_bytes());
+            entry[12] = 1;
+            guest.ram.put(LIST + 0x100 + 16 * i, &entry).unwrap();
+        }
+        guest.write(0x70, 4, POSITIONS as u32 | 1);
+        guest.write(0x88, 4, 3840);
+        guest.write(0x8c, 2, 1);
+        guest.write(0x92, 2, CD.into());
+        guest.write(0x98, 4, LIST as u32 + 0x100);
+        guest.write(0x80, 4, 2 << 20 | RUN | ENABLES);
+        guest.dev.clock = Some(guest.now);
+    }
+
+    fn position(guest: &Guest, index: u64) -> u32 {
+        u32::from_le_bytes(guest.ram.read(POSITIONS + 8 * index).unwrap())
+    }
+
+    #[test]
+    fn a_driver_finds_the_microphone() {
+        let source = Source::default();
+        let mut guest = Guest::with(Some(source.recorder()));
+        // One input and one output.
+        assert_eq!(guest.read(0, 2) >> 8, 0x11);
+        guest.rings();
+        for _ in 0..2 {
+            let mut get = |node: u32, parameter: u32| guest.command(node, 0xf0000 | parameter);
+            assert_eq!(get(0, 0), Codec::ID_WITH_MICROPHONE);
+            assert_eq!(get(1, 4), 2 << 16 | 4);
+            let kinds: Vec<u32> = (2..6).map(|node| get(node, 9) >> 20 & 0xf).collect();
+            assert_eq!(kinds, [0, 4, 1, 4]);
+            assert_eq!((get(4, 0xe), get(5, 0xc)), (1, 0x20));
+            assert_eq!(guest.command(4, 0xf0200), 5);
+            assert_eq!(guest.command(5, 0xf1c00), Codec::MICROPHONE);
+            guest.command(4, 0x2_0000 | u32::from(CD));
+            assert_eq!(guest.command(4, 0xa_0000), u32::from(CD));
+            guest.command(5, 0x70503);
+            assert_eq!(guest.command(5, 0xf0500), 0x33);
+            assert_eq!(guest.command(4, 0xf0500), 0);
+            // It is still there after a reset of the function.
+            guest.command(1, 0x7ff00);
+            assert_eq!(guest.command(4, 0xa_0000), 0);
+        }
+        // Without one, there is nothing behind these nodes.
+        let mut guest = Guest::new();
+        guest.rings();
+        assert_eq!(guest.command(5, 0xf1c00), 0);
+        assert_eq!(guest.command(4, 0xf0009), 0);
+        guest.write(0xa0, 4, STREAM_ON);
+        assert_eq!((guest.read(0xa0, 4), guest.read(0x20a4, 4)), (0, 0));
+    }
+
+    #[test]
+    fn the_guest_plays_and_records() {
+        let source = Source::default();
+        let mut guest = Guest::with(Some(source.recorder()));
+        record(&mut guest);
+        let wanted = params(CD, 3840);
+        assert_eq!(source.asked(), [wanted]);
+        source.speak(&[9; 1920 * 4]);
+        for step in 1..=9 {
+            guest.wait(Duration::from_millis(1));
+            let now = guest.read(0x84, 4);
+            assert!(now.abs_diff(192 * step) <= 8, "{now} {step}");
+            assert_eq!((position(&guest, 0), guest.read(0x2084, 4)), (now, now));
+        }
+        assert_eq!(guest.read(0x83, 1), READY);
+        // The playback comes second in all registers.
+        for (at, value) in [
+            (0xa8, 3840),
+            (0xac, 1),
+            (0xb0, u32::from(CD) << 16),
+            (0xb8, LIST as u32),
+        ] {
+            guest.write(at, 4, value);
+        }
+        for i in 0..2 {
+            let mut entry = [0; 16];
+            entry[..8].copy_from_slice(&(SOUND + 1920 * i).to_le_bytes());
+            entry[8..12].copy_from_slice(&1920u32.to_le_bytes());
+            guest.ram.put(LIST + 16 * i, &entry).unwrap();
+        }
+        guest.ram.put(SOUND, &[3; 3840]).unwrap();
+        guest.command(2, 0x706 << 8 | 0x10);
+        guest.write(0x20, 4, ANY | 0b11);
+        guest.write(0xa0, 4, STREAM_ON);
+        guest.now += Duration::from_millis(5);
+        guest.wait(Duration::ZERO);
+        let (input, output) = (guest.read(0x84, 4), guest.read(0xa4, 4));
+        assert!(input.abs_diff(192 * 14) <= 8 && output.abs_diff(192 * 5) <= 8);
+        assert_eq!((position(&guest, 0), position(&guest, 1)), (input, output));
+        assert_eq!(guest.read(0x20a4, 4), output);
+        assert!(guest.sound().iter().all(|&b| b == 3));
+        assert!(!guest.sound().is_empty());
+        // Only the recording has filled a buffer.
+        guest.write(0x5d, 1, 5);
+        assert_eq!(guest.read(0x24, 4), ANY | 0b01);
+        assert!(guest.dev.intx_asserted());
+        guest.write(0x83, 1, COMPLETE);
+        assert!(!guest.dev.intx_asserted());
+        let mut sound = vec![0; 3840];
+        guest.ram.get(SOUND + 0x4000, &mut sound).unwrap();
+        let (new, old) = sound.split_at(input as usize);
+        assert!(new.iter().all(|&b| b == 9) && old.iter().all(|&b| b == 0));
+
+        // Each stream stops alone.
+        guest.write(0xa0, 1, ENABLES);
+        assert!(guest.dev.player.params.is_none());
+        assert_eq!(source.asked(), []);
+        guest.write(0x38, 4, 1);
+        assert_eq!(source.asked(), [None]);
+        guest.write(0x38, 4, 2);
+        assert_eq!(source.asked(), [wanted]);
+        // Another program uses the converter.
+        guest.command(4, 0x706 << 8);
+        assert_eq!(source.asked(), [None]);
+        guest.command(4, 0x706 << 8 | 0x20);
+        guest.write(0x08, 4, 0);
+        assert_eq!(source.asked(), [wanted, None]);
+    }
+
+    #[test]
+    fn a_recording_continues_after_a_save() {
+        let source = Source::default();
+        let mut guest = Guest::with(Some(source.recorder()));
+        record(&mut guest);
+        guest.wait(Duration::from_millis(5));
+        let before = guest.read(0x84, 4);
+        source.asked();
+        guest.dev.quiesce();
+        assert_eq!(source.asked(), [None]);
+        let saved = reload(guest.dev.save());
+        let again = Source::default();
+        let mut resumed = Guest::with(Some(again.recorder()));
+        resumed.dev.restore(saved);
+        let page: [u8; 0x4000] = guest.ram.read(COMMANDS).unwrap();
+        resumed.ram.put(COMMANDS, &page).unwrap();
+        assert_eq!(resumed.read(0x84, 4), before);
+        resumed.dev.poll(&resumed.ram, &resumed.sink);
+        assert_eq!(again.asked(), [params(CD, 3840)]);
+        assert_eq!(resumed.command(0, 0xf0000), Codec::ID_WITH_MICROPHONE);
+        resumed.dev.clock = Some(resumed.now);
+        resumed.wait(Duration::from_millis(1));
+        assert!(resumed.read(0x84, 4).abs_diff(before + 192) <= 8);
+    }
+
+    /// A state from v0.25 knows neither the recording nor the microphone.
+    #[test]
+    fn older_states_have_no_microphone() {
+        let mut saved = serde_json::to_value(Guest::new().dev.save()).unwrap();
+        let fields = saved["fields"].as_object_mut().unwrap();
+        assert!(fields.remove("input").is_some());
+        assert!(fields["codec"].get("microphone").is_none());
+        let mut guest = Guest::new();
+        guest.dev.restore(serde_json::from_value(saved).unwrap());
+        guest.rings();
+        assert_eq!(guest.command(0, 0xf0000), Codec::ID);
     }
 }

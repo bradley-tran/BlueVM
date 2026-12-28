@@ -1,7 +1,10 @@
 //! Host Windows WASAPI playback session for the sound devices.
 //! Only CPU 0 interacts with the channel handle. All COM and WASAPI calls
 //! stay on the dedicated MTA worker thread.
-use crate::sound::{AudioBackend, AudioCmd, AudioDone, SampleFormat, StreamParams};
+use crate::{
+    record::{self, Microphone, Recorder},
+    sound::{AudioBackend, AudioCmd, AudioDone, SampleFormat, StreamParams},
+};
 use anyhow::{Context, Result};
 use async_channel::{Receiver, Sender, bounded};
 use bluevm_core::{AudioMode, Vm};
@@ -43,20 +46,31 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const WASAPI_WAIT_MS: u32 = 50;
 const FALLBACK_WAIT_MS: u32 = 8;
 
-/// Holds playback configuration and shared mute state across guest reboots.
+/// Holds the configuration and shared mute states across guest reboots.
 pub struct AudioSession {
     enabled: bool,
     vm_name: String,
     muted: Arc<AtomicBool>,
+    microphone: Option<Arc<Microphone>>,
 }
 
 impl AudioSession {
-    pub fn new(vm: &Vm, muted: Arc<AtomicBool>) -> Self {
+    /// The guest cannot record without `microphone`.
+    pub fn new(vm: &Vm, muted: Arc<AtomicBool>, microphone: Option<Arc<Microphone>>) -> Self {
         Self {
             enabled: vm.audio == AudioMode::On,
             vm_name: vm.name.clone(),
             muted,
+            microphone,
         }
+    }
+
+    /// The microphone for a new sound device, unless the VM has none.
+    pub(crate) fn input(&self) -> Result<Option<Recorder>> {
+        let microphone = self.microphone.clone();
+        microphone
+            .map(|microphone| record::open(self.vm_name.clone(), microphone))
+            .transpose()
     }
 
     /// The host's side of a new sound device, unless the VM has none.
@@ -84,7 +98,7 @@ impl AudioSession {
     }
 }
 
-struct EventHandle(HANDLE);
+pub(crate) struct EventHandle(HANDLE);
 
 // SAFETY: Win32 event handles are thread-safe kernel objects.
 unsafe impl Send for EventHandle {}
@@ -92,11 +106,15 @@ unsafe impl Send for EventHandle {}
 unsafe impl Sync for EventHandle {}
 
 impl EventHandle {
-    fn new() -> Result<Self> {
+    pub fn new() -> Result<Self> {
         // SAFETY: creates an unnamed auto-reset event starting nonsignaled.
         let handle = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
             .context("create audio event")?;
         Ok(Self(handle))
+    }
+
+    pub fn raw(&self) -> HANDLE {
+        self.0
     }
 
     fn signal(&self) {
@@ -113,18 +131,18 @@ impl Drop for EventHandle {
 }
 
 #[derive(Clone)]
-struct WakeEvent(Arc<EventHandle>);
+pub(crate) struct WakeEvent(Arc<EventHandle>);
 
 impl WakeEvent {
-    fn new() -> Result<Self> {
+    pub fn new() -> Result<Self> {
         Ok(Self(Arc::new(EventHandle::new()?)))
     }
 
-    fn handle(&self) -> HANDLE {
+    pub fn handle(&self) -> HANDLE {
         self.0.0
     }
 
-    fn signal(&self) {
+    pub fn signal(&self) {
         self.0.signal();
     }
 }
@@ -163,10 +181,10 @@ impl Drop for WasapiBackend {
     }
 }
 
-struct ComGuard;
+pub(crate) struct ComGuard;
 
 impl ComGuard {
-    fn init() -> Result<Self> {
+    pub fn init() -> Result<Self> {
         // SAFETY: initializes COM MTA for the calling worker thread.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr == S_OK || hr == S_FALSE {
@@ -186,6 +204,7 @@ impl Drop for ComGuard {
 
 #[implement(IMMNotificationClient)]
 struct EndpointWatcher {
+    flow: EDataFlow,
     dirty: Arc<AtomicBool>,
     wake: WakeEvent,
 }
@@ -208,7 +227,7 @@ impl IMMNotificationClient_Impl for EndpointWatcher_Impl {
     }
 
     fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> WinResult<()> {
-        if flow == eRender && role == eConsole {
+        if flow == self.flow && role == eConsole {
             self.dirty.store(true, Ordering::Release);
             self.wake.signal();
         }
@@ -220,18 +239,19 @@ impl IMMNotificationClient_Impl for EndpointWatcher_Impl {
     }
 }
 
-struct WatcherGuard {
+pub(crate) struct WatcherGuard {
     enumerator: IMMDeviceEnumerator,
     client: IMMNotificationClient,
 }
 
 impl WatcherGuard {
-    fn register(
+    pub fn register(
         enumerator: IMMDeviceEnumerator,
+        flow: EDataFlow,
         dirty: Arc<AtomicBool>,
         wake: WakeEvent,
     ) -> Result<Self> {
-        let client: IMMNotificationClient = EndpointWatcher { dirty, wake }.into();
+        let client: IMMNotificationClient = EndpointWatcher { flow, dirty, wake }.into();
         // SAFETY: client implements IMMNotificationClient and stays alive until Drop.
         unsafe { enumerator.RegisterEndpointNotificationCallback(&client) }
             .context("register audio endpoint notifications")?;
@@ -250,7 +270,7 @@ impl Drop for WatcherGuard {
     }
 }
 
-fn wave_format(params: StreamParams) -> WAVEFORMATEX {
+pub(crate) fn wave_format(params: StreamParams) -> WAVEFORMATEX {
     let tag = match params.format {
         SampleFormat::S16 | SampleFormat::S32 => WAVE_FORMAT_PCM as u16,
         SampleFormat::Float => WAVE_FORMAT_IEEE_FLOAT as u16,
@@ -389,6 +409,17 @@ impl Drop for WasapiStream {
     }
 }
 
+/// Best-effort label for the volume mixer of Windows.
+pub(crate) fn set_session_name(client: &IAudioClient, vm_name: &str) {
+    // SAFETY: client is initialized, and the label outlives the call.
+    unsafe {
+        if let Ok(session) = client.GetService::<IAudioSessionControl>() {
+            let label = HSTRING::from(format!("BlueVM — {vm_name}"));
+            let _ = session.SetDisplayName(&label, &GUID::zeroed());
+        }
+    }
+}
+
 fn open_wasapi(
     enumerator: &IMMDeviceEnumerator,
     render_event: &EventHandle,
@@ -428,13 +459,7 @@ fn open_wasapi(
     // SAFETY: client is initialized for rendering.
     let render: IAudioRenderClient =
         unsafe { client.GetService() }.context("acquire audio render client")?;
-    // SAFETY: best-effort session label for Windows Volume Mixer.
-    if let Ok(session) = unsafe { client.GetService::<IAudioSessionControl>() } {
-        let label = HSTRING::from(format!("BlueVM — {vm_name}"));
-        unsafe {
-            let _ = session.SetDisplayName(&label, &GUID::zeroed());
-        }
-    }
+    set_session_name(&client, vm_name);
     Ok(WasapiStream {
         client,
         render,
@@ -740,7 +765,7 @@ fn worker_loop(
     let enumerator: Option<IMMDeviceEnumerator> =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok();
     let _watcher = enumerator.as_ref().and_then(|e| {
-        WatcherGuard::register(e.clone(), dirty.clone(), wake.clone())
+        WatcherGuard::register(e.clone(), eRender, dirty.clone(), wake.clone())
             .inspect_err(|error| tracing::debug!(%error, "endpoint watcher unavailable"))
             .ok()
     });

@@ -8,10 +8,11 @@ use anyhow::{Context, Result, bail, ensure};
 use bluevm_core::{
     AudioMode, ClipboardMode, Desktop, DisplayMode, ERROR, Edit, Firmware, Lease, Library,
     Resolution, Uuid,
-    control::{self, Action, Request},
+    control::{self, Action, CopyStatus, Request},
 };
 use bluevm_vmm::{
-    CursorUpdate, DisplayState, Exit, Input, LiveSnapshot, NoPicture, Reclaim, Rect, Started,
+    CursorUpdate, DisplayState, Exit, FileSession, Input, LiveSnapshot, Microphone,
+    MicrophoneState, NoPicture, Reclaim, Rect, Started,
 };
 use bytes::Bytes;
 use std::{
@@ -21,7 +22,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::Notify;
 
@@ -111,6 +112,30 @@ const RECLAIM_HELP: &str = "The guest needs the package qemu-guest-agent. You ca
 const RECLAIM_HELP_WINDOWS: &str =
     "You can also open the drive's properties in the guest, and there Tools > Optimize";
 
+/// How long the console shows the result of a copy.
+const COPIED_TIME: Duration = Duration::from_secs(5);
+const COPY_ERROR_TIME: Duration = Duration::from_secs(30);
+
+/// What the console says about files on their way into the guest.
+#[derive(Clone, Debug, PartialEq)]
+struct CopyNote {
+    text: String,
+    running: bool,
+}
+
+/// The start and the end of a long file name.
+fn shorten(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    match chars.len() {
+        ..=40 => name.to_owned(),
+        n => chars[..24]
+            .iter()
+            .chain(['…'].iter())
+            .chain(&chars[n - 15..])
+            .collect(),
+    }
+}
+
 struct Shared {
     name: Mutex<String>,
     desktop: Option<Desktop>,
@@ -120,8 +145,15 @@ struct Shared {
     resolution: Resolution,
     audio: AudioMode,
     muted: Arc<AtomicBool>,
+    /// Missing if the guest cannot record.
+    microphone: Option<Arc<Microphone>>,
     clipboard: ClipboardMode,
     clipboard_paused: Arc<AtomicBool>,
+    files: FileSession,
+    /// Why the console could not copy what the user dropped, and since when.
+    refused: Mutex<Option<(String, Instant)>>,
+    /// The last job whose result the user has closed.
+    closed_job: AtomicU64,
     display: DisplayState,
     boot: AtomicU64,
     frame: Mutex<Option<Frame>>,
@@ -187,6 +219,77 @@ impl Shared {
         match *self.display.snapshot.lock().unwrap() {
             LiveSnapshot::Saving(percent) => Some(format!("Saving snapshot…  {percent}%")),
             _ => None,
+        }
+    }
+
+    fn copy_note(&self) -> Option<CopyNote> {
+        let (status, ended) = self.files.status();
+        let ended_text = |text| CopyNote {
+            text,
+            running: false,
+        };
+        let Some(ended) = ended else {
+            let CopyStatus {
+                job,
+                file,
+                files,
+                done_files,
+                copied,
+                total,
+                ..
+            } = status;
+            if job == 0 {
+                return self.refusal().map(ended_text);
+            }
+            let percent = copied * 100 / total.max(1);
+            let mut text = format!("Copying {}   {percent}%", shorten(&file));
+            if files > 1 {
+                text += &format!("   ({} of {files} files)", (done_files + 1).min(files));
+            }
+            return Some(CopyNote {
+                text,
+                running: true,
+            });
+        };
+        if let Some(refusal) = self.refusal() {
+            return Some(ended_text(refusal));
+        }
+        let (text, time) = match status.error {
+            Some(error) => (error, COPY_ERROR_TIME),
+            None if status.files == 1 => (
+                format!("Copied {} into the guest", shorten(&status.file)),
+                COPIED_TIME,
+            ),
+            None => (
+                format!("Copied {} files into the guest", status.files),
+                COPIED_TIME,
+            ),
+        };
+        let closed = self.closed_job.load(Ordering::Acquire) == status.job;
+        (ended < time && !closed).then(|| ended_text(text))
+    }
+
+    fn refusal(&self) -> Option<String> {
+        let refused = self.refused.lock().unwrap();
+        let (text, since) = refused.as_ref()?;
+        (since.elapsed() < COPY_ERROR_TIME).then(|| text.clone())
+    }
+
+    /// Copy what the user dropped onto the console.
+    fn drop_files(&self, files: Vec<std::path::PathBuf>) {
+        let result = self
+            .check_ready()
+            .and_then(|()| self.files.add(files, true));
+        *self.refused.lock().unwrap() = result.err().map(|e| (format!("{e:#}"), Instant::now()));
+    }
+
+    /// Cancel the copy that runs, or take the note about the last one away.
+    fn close_copy_note(&self) {
+        let (status, ended) = self.files.status();
+        self.refused.lock().unwrap().take();
+        match ended {
+            Some(_) => self.closed_job.store(status.job, Ordering::Release),
+            None => self.files.cancel(),
         }
     }
 
@@ -295,6 +398,8 @@ impl Shared {
                 Reclaim::Idle | Reclaim::Done => (),
             },
             Action::SnapshotStatus => return self.snapshot_status(),
+            Action::CopyStatus => return self.files.status().0.encode(),
+            Action::CancelCopy => self.files.cancel(),
             Action::Preview => {
                 let frame = self.frame.lock().unwrap().clone();
                 return Ok(frame.map(|f| preview(&f)).unwrap_or_default());
@@ -363,8 +468,12 @@ fn run() -> Result<()> {
         resolution: lease.vm.resolution,
         audio: lease.vm.audio,
         muted: Arc::new(AtomicBool::new(false)),
+        microphone: lease.vm.has_microphone().then(Default::default),
         clipboard: lease.vm.clipboard,
         clipboard_paused: Arc::new(AtomicBool::new(false)),
+        files: FileSession::new(lease.vm.clipboard, lease.vm.windows.is_some()),
+        refused: Default::default(),
+        closed_job: 0.into(),
         display: DisplayState {
             dpi: console::system_dpi().into(),
             ..Default::default()
@@ -401,6 +510,11 @@ fn run() -> Result<()> {
         let handle = move |request| match request {
             Request::Action(action) => handler.handle(action),
             Request::Snapshot(name) => handler.snapshot(name).map(|()| Vec::new()),
+            Request::Copy(files) => {
+                handler.check_ready()?;
+                let job = handler.files.add(files, false)?;
+                Ok(job.to_le_bytes().to_vec())
+            }
             Request::Edit(edit) => {
                 let live = target.get().context("still booting")?;
                 let name = match &edit {
@@ -435,10 +549,17 @@ fn run() -> Result<()> {
         let _completion = Completion(worker.clone());
         let result = (|| {
             let network = bluevm_vmm::NetworkSession::new(&library, &lease.vm)?;
-            let audio = bluevm_vmm::AudioSession::new(&lease.vm, worker.muted.clone());
+            let audio = bluevm_vmm::AudioSession::new(
+                &lease.vm,
+                worker.muted.clone(),
+                worker.microphone.clone(),
+            );
             let shares = bluevm_vmm::ShareSession::new(&lease.vm)?;
-            let clipboard =
-                bluevm_vmm::ClipboardSession::new(&lease.vm, worker.clipboard_paused.clone());
+            let clipboard = bluevm_vmm::ClipboardSession::new(
+                &lease.vm,
+                worker.clipboard_paused.clone(),
+                worker.files.clone(),
+            );
             let live = live.get_or_init(|| Live {
                 lease: Mutex::new(lease),
                 network,
@@ -583,8 +704,12 @@ mod tests {
                 resolution: Resolution::HdPlus,
                 audio: AudioMode::On,
                 muted: Arc::new(AtomicBool::new(false)),
+                microphone: Some(Default::default()),
                 clipboard: ClipboardMode::Bidirectional,
                 clipboard_paused: Arc::new(AtomicBool::new(false)),
+                files: FileSession::new(ClipboardMode::Bidirectional, false),
+                refused: Default::default(),
+                closed_job: 0.into(),
                 display: DisplayState::default(),
                 boot: 0.into(),
                 frame: Mutex::new(None),

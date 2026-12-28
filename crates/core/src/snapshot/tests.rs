@@ -19,6 +19,7 @@ fn setup() -> Result<(tempfile::TempDir, Library, Uuid)> {
         display: DisplayMode::Framebuffer,
         resolution: Resolution::Hd,
         audio: AudioMode::Off,
+        microphone: false,
         clipboard: ClipboardMode::Off,
         disk_gib: 16,
         installer_id: Default::default(),
@@ -76,6 +77,7 @@ fn standalone_clone_preserves_settings_and_clears_host_bindings() -> Result<()> 
         joined: None,
     };
     lease.vm.clipboard = ClipboardMode::GuestToHost;
+    (lease.vm.audio, lease.vm.microphone) = (AudioMode::On, true);
     lease.vm.shares.push(SharedFolder {
         name: "work".into(),
         path: lease.dir.join("missing"),
@@ -95,6 +97,14 @@ fn standalone_clone_preserves_settings_and_clears_host_bindings() -> Result<()> 
     assert_eq!(copy.network, Network::default());
     assert_eq!(copy.installer_id, InstallerId::Ubuntu);
     assert_eq!(copy.clipboard, ClipboardMode::GuestToHost);
+    assert!(copy.has_microphone());
+    let silent = CloneOptions {
+        audio: Some(AudioMode::Off),
+        ..options("Silent", None)
+    };
+    let silent = lib.clone_vm(id, silent, proceed)?;
+    assert!(!silent.microphone);
+    lib.delete(silent.id)?;
     assert_eq!(copy.display, DisplayMode::Framebuffer);
     assert!(copy.shares.is_empty());
     assert_eq!(copy.iso, std::path::Path::new("unavailable.iso"));
@@ -503,6 +513,7 @@ fn memory_brings_back_its_settings() -> Result<()> {
     lease.vm.cpus = 4;
     lease.vm.memory_mib = 4096;
     lease.vm.clipboard = ClipboardMode::Bidirectional;
+    (lease.vm.audio, lease.vm.microphone) = (AudioMode::On, true);
     lease.vm.network = Network {
         mode: NetworkMode::Nat,
         forwards: vec!["2222:22".parse()?],
@@ -526,6 +537,8 @@ fn memory_brings_back_its_settings() -> Result<()> {
         [
             "vCPUs: 4 → 1",
             "Memory: 4096 MiB → 2048 MiB",
+            "Audio: On → Off",
+            "Microphone: on → off",
             "Clipboard: Bidirectional → Off",
             "Network: NAT → Off",
         ]
@@ -534,6 +547,7 @@ fn memory_brings_back_its_settings() -> Result<()> {
     let restored = lib.get(id)?;
     assert_eq!((restored.cpus, restored.memory_mib), (1, 2048));
     assert_eq!(restored.clipboard, ClipboardMode::Off);
+    assert!(!restored.microphone);
     assert_eq!(restored.network.mode, NetworkMode::Off);
     // What the user opens to the guest does not come back or go away.
     assert_eq!(restored.network.forwards, vm.network.forwards);

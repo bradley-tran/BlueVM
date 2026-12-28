@@ -47,6 +47,7 @@ fn library(running: bool) -> App {
         display: DisplayMode::Framebuffer,
         resolution: Resolution::Hd,
         audio: AudioMode::Off,
+        microphone: false,
         clipboard: ClipboardMode::Off,
         disk_gib: 32,
         installer_id: Default::default(),
@@ -163,6 +164,15 @@ fn edit_and_preserve_disabled_forwards() {
     drop(app.update(Msg::Display(DisplayMode::Gpu)));
     drop(app.update(Msg::Audio(AudioMode::On)));
     drop(app.update(Msg::Clipboard(ClipboardMode::HostToGuest)));
+    // The microphone is a part of the sound device.
+    assert!(!app.form.resources().unwrap().microphone);
+    drop(app.update(Msg::Microphone(true)));
+    assert!(app.form.resources().unwrap().microphone);
+    drop(app.update(Msg::Audio(AudioMode::Off)));
+    assert!(!app.form.resources().unwrap().microphone);
+    drop(app.update(Msg::Microphone(true)));
+    drop(app.update(Msg::Audio(AudioMode::On)));
+    assert!(app.form.resources().unwrap().microphone);
     assert_eq!(app.form.resources().unwrap().display, DisplayMode::Gpu);
     assert_eq!(app.form.resources().unwrap().audio, AudioMode::On);
     assert_eq!(

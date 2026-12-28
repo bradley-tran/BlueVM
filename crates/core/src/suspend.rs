@@ -391,6 +391,7 @@ mod tests {
             display: vm.display,
             resolution: vm.resolution,
             audio: AudioMode::Off,
+            microphone: false,
             clipboard: vm.clipboard,
         };
         let one_cpu = Changes {

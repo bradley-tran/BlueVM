@@ -15,7 +15,7 @@ cargo test --workspace --locked
 
 The GUI and CLI start the `bluevm-runner.exe` beside them. After changing VM code, run `cargo build --workspace --locked` and start the VM again. Running `cargo run -p bluevm-gui` alone can leave an older runner in place. The debug profile optimizes the virtual machine monitor while keeping debug assertions enabled.
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.25.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.26.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
 ## UEFI firmware
 
@@ -83,7 +83,7 @@ The permanent memory of the TPM is in `tpm-<uuid>.bin`, in two encrypted copies.
 
 An empty AHCI drive made Debian start 0.9 seconds later: Linux waits for the link, and its `libata` runs an error recovery after each command that fails, as they do without a disc. With `virtio-scsi`, there is no difference to v0.23. Windows, which keeps the AHCI drive, also starts as fast as before, with and without a disc. Its start times differ by 3 seconds from one start to the next, so compare several.
 
-If the guest has locked the tray, BlueVM asks it to eject and waits a few seconds. A saved state (format 7) contains the tray and identifies the disc by its path, size and time. After a resume with another disc, the guest gets the same message as after a change.
+If the guest has locked the tray, BlueVM asks it to eject and waits a few seconds. A saved state (since format 7) contains the tray and identifies the disc by its path, size and time. After a resume with another disc, the guest gets the same message as after a change.
 
 ## Networks between VMs
 
@@ -94,6 +94,24 @@ Each VM has its own runner process with its own NAT, so frames between VMs have 
 - `crates/vmm/src/switch.rs` stands between the guest and the NAT. ARP never crosses a link: the switch answers for the members that run, because the NAT would claim every address. It drops frames with a foreign MAC or IP address when it sends them and again when it receives them. For private VMs it lets only DHCP, `.internal` names and answers to port forwards through to the NAT.
 
 To measure the links without guests, run `cargo test --release --locked -p bluevm-core links:: -- --ignored --nocapture`.
+
+**Never drop a TCP packet from the guest.** `consomme` remembers at most four gaps in a stream. Once it has four, it also refuses the packet that would close the first gap, so the connection hangs for good. If the NAT is behind, `net.rs` therefore leaves packets in the queue of the guest, and the NAT wakes the device when it has room. To test this, fetch a file of 300 MB from a guest through a forward at least ten times and compare its checksum.
+
+## Files into the guest
+
+`files.rs` has the job and its state, without any calls of Windows. `vdagent.rs` passes on the messages 10 to 12 of the SPICE agent protocol, and `clipboard.rs` runs both on the thread of the clipboard. Each file goes through these steps: BlueVM offers the name and size, waits for the guest to accept, sends messages of 64 KiB and waits for the guest to confirm. The guest cannot ask for a file.
+
+- **Flow control:** more data only follows once less than 128 KiB wait in the serial port (`serial.rs`), so the clipboard gets its turn between whole messages. A thread for each file reads two parts ahead, so a slow drive does not hold up anything.
+- **Names:** the Linux agent reads the offer with GLib, which needs `\s` for a space at the start of a name. The Windows agent takes everything literally.
+- **Interruptions:** the saved state contains the number of the transfer. After a resume or restore, BlueVM cancels it, and the agent deletes the incomplete file. Each file gets a random number, so a restored guest never takes data of another one.
+
+## Microphone
+
+`record.rs` records for both sound devices. A thread waits until the guest starts its input stream, opens the default input device of Windows and closes it at the end of the stream. The devices read at the pace of the host's clock, corrected by up to 2%, and get silence if nothing is there: Linux gives up on a device without progress. About 30 ms of sound wait on average, and at most 200 ms.
+
+- **`sound.rs`** has a second stream with its own state. The guest's buffers stay in the queue until they are full, so a saved state only contains how much of the first one is filled.
+- **`hda.rs`** has an input stream, a converter and a pin. Input streams come first in the registers of HD Audio, so with a microphone, the registers, the interrupt bit and the position of the output move by one place.
+- Without a microphone, both devices are the same as in v0.25. The saved state has format 8.
 
 ## Resume after sign-in
 
@@ -108,7 +126,7 @@ A VM with Windows differs from one with Linux and UEFI firmware in these ways. T
 | Hypervisor | CPUID and the synthetic registers of Hyper-V, passed on from Windows Hypervisor Platform (`SyntheticProcessorFeatures`): the reference clock, synthetic timers, the synthetic interrupt controller and the local APIC registers. |
 | Disk and ISOs | One AHCI controller (`ahci.rs`) in slot 1, because Windows has a driver for it. `storage.rs` has the workers, layers and flush policy that it shares with `virtio-blk`. |
 | Display | One device that is a VGA adapter with a framebuffer and `virtio-gpu`, like QEMU's `virtio-vga`. Its virtio registers are in a memory window, because the Windows driver ignores I/O windows. |
-| Sound | Intel HD Audio (`hda.rs`) in slot 5, playback only |
+| Sound | Intel HD Audio (`hda.rs`) in slot 5. With a microphone, the codec has another ID, because Windows remembers the parts of a codec by it. |
 | Clock chip | Local time instead of UTC |
 
 `windows::detect` recognizes an ISO by its files, which it reads from UDF (`udf.rs`), and by the description of the editions in `install.wim`. Setup asks for a key press before it starts from a CD. Its ISO also has a boot image without that question, `efisys_noprompt.bin`, and the emulated CD shows this one at the place of the other. The file on Windows does not change.
@@ -308,6 +326,10 @@ For networks between VMs, put a guest of each distribution and Windows in one ne
 For the resume after sign-in, turn the setting on for two VMs, sign out and in again, and restart Windows. Confirm that both resume without a window and one after the other, that a VM that you suspended yourself stays suspended, and that `RunOnce` contains no entry of BlueVM afterwards. Rename a shared folder of a VM while you are signed out, and confirm that the manager shows the reason.
 
 With audio enabled on each guest, confirm `lspci -nn | grep 1059`, `lsmod | grep virtio_snd`, `aplay -l` and `wpctl status` select the VirtIO Sound sink automatically. Run `speaker-test -t sine -f 440 -c 2 -l 1` and play video to verify clean stereo playback and A/V sync. Toggle **Mute** / **Unmute** in the toolbar and with **Right Ctrl + M**, close and reopen the console while audio is playing, switch the Windows default playback device mid-stream, and confirm **BlueVM — `<VM name>`** appears in the Windows Volume Mixer. Verify a v0.5 VM starts with audio **Off** and enables cleanly via **Settings** or `bluevm set <vm> --audio on`.
+
+With a microphone, record in each guest for ten minutes while sound plays, and listen for gaps. Confirm that Windows shows its microphone symbol only during the recording. Mute it in the console, close the console and confirm that the recording has silence. Unplug the microphone, choose another one, and turn off the access in the privacy settings of Windows, each during a recording. Suspend, snapshot and restore the VM meanwhile. Confirm that a VM without the setting has no input device.
+
+For copied files, use each distribution and Windows. Copy an empty file, 200 files at once, one of more than 4 GiB, and names with spaces, brackets and letters outside ASCII, and compare the checksums. Copy with a full disk, a locked screen and nobody logged in. Cancel, suspend, snapshot, restore and restart in the middle, and confirm that no incomplete file is left. Drag files from Explorer, also while others are on their way.
 
 With shared folders attached on each guest (one read-only and one read-write), confirm `lspci -nn | grep 105a` and `findmnt /mnt/shared` show `bluevm` mounted automatically. Verify the read-only folder refuses writes even as `root`, and that files created, edited, renamed, `mmap`-ed and deleted in the read-write folder appear immediately on Windows. Restart the VM and confirm `/mnt/shared` remounts cleanly. While an SSH session through a forward and a file copy run, add and remove other forwards and folders in both clients. Confirm that the session and the copy continue and that the changes survive a guest restart. Move a configured Windows folder while stopped and confirm `bluevm list` still succeeds while `bluevm start` reports the missing folder.
 

@@ -27,6 +27,7 @@ pub struct CloneOptions {
     pub display: Option<DisplayMode>,
     pub resolution: Option<Resolution>,
     pub audio: Option<AudioMode>,
+    pub microphone: Option<bool>,
     pub clipboard: Option<ClipboardMode>,
     pub network: Option<NetworkMode>,
     pub join: Join,
@@ -65,6 +66,7 @@ impl Library {
                 (snapshot.chain.as_slice(), snapshot.expand, snapshot.uefi)
             }
         };
+        let audio = options.audio.unwrap_or(original.audio);
         let mut vm = Vm {
             version: 1,
             id: Uuid::new_v4(),
@@ -85,7 +87,10 @@ impl Library {
             memory_mib: options.memory_mib.unwrap_or(original.memory_mib),
             display: options.display.unwrap_or(original.display),
             resolution: options.resolution.unwrap_or(original.resolution),
-            audio: options.audio.unwrap_or(original.audio),
+            audio,
+            microphone: options
+                .microphone
+                .unwrap_or(original.microphone && audio == AudioMode::On),
             clipboard: options.clipboard.unwrap_or(original.clipboard),
             network: Network {
                 mode: options.network.unwrap_or(original.network.mode),

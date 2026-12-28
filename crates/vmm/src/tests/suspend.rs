@@ -566,9 +566,13 @@ pub(super) fn drive_live(
         let exit = loop {
             let lease = lib.acquire(id)?;
             let network = NetworkSession::new(lib, &lease.vm)?;
-            let audio = AudioSession::new(&lease.vm, Default::default());
+            let audio = AudioSession::new(&lease.vm, Default::default(), None);
             let shares = ShareSession::new(&lease.vm)?;
-            let clipboard = ClipboardSession::new(&lease.vm, Default::default());
+            let clipboard = ClipboardSession::new(
+                &lease.vm,
+                Default::default(),
+                FileSession::new(lease.vm.clipboard, false),
+            );
             *current.write().unwrap() = Some(Live {
                 lease: Mutex::new(lease),
                 network,
@@ -653,6 +657,7 @@ pub(super) fn live_vm(
             display: bluevm_core::DisplayMode::Gpu,
             resolution: Default::default(),
             audio: bluevm_core::AudioMode::On,
+            microphone: false,
             clipboard: bluevm_core::ClipboardMode::Bidirectional,
         },
         16,
@@ -862,6 +867,7 @@ fn live_busy_host() -> Result<()> {
                 display: bluevm_core::DisplayMode::Gpu,
                 resolution: Default::default(),
                 audio: bluevm_core::AudioMode::On,
+                microphone: false,
                 clipboard: bluevm_core::ClipboardMode::Bidirectional,
             },
             16,

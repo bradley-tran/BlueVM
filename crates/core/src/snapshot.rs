@@ -277,6 +277,7 @@ impl Vm {
         let (a, b) = (now.resolution, then.resolution);
         compare("Resolution", a.to_string(), b.to_string());
         compare("Audio", now.audio.to_string(), then.audio.to_string());
+        compare("Microphone", on(now.microphone), on(then.microphone));
         let (a, b) = (now.clipboard, then.clipboard);
         compare("Clipboard", a.to_string(), b.to_string());
         let (a, b) = (self.network.mode, memory.network);

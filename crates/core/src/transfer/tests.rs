@@ -265,6 +265,11 @@ fn private_details_stay_here() -> Result<()> {
         read_only: true,
     };
     home.lib.apply(id, Edit::AddShare(share))?;
+    let microphone = crate::Changes {
+        microphone: Some(true),
+        ..Default::default()
+    };
+    assert!(home.lib.set_resources(id, microphone)?.has_microphone());
     // This snapshot has memory, which only this PC can use.
     let mut lease = home.lib.acquire(id)?;
     fs::write(lease.new_state_file()?, b"BLUEVMST")?;
@@ -293,7 +298,7 @@ fn private_details_stay_here() -> Result<()> {
     assert_eq!(exported.vm.iso, Path::new("windows.iso"));
     // Nothing in it needs the present Windows account.
     let vm = home.import(&path, PASSWORD, Some("Copy"))?;
-    assert!(vm.shares.is_empty() && vm.suspended.is_none());
+    assert!(vm.shares.is_empty() && vm.suspended.is_none() && !vm.microphone);
     let names = vm.all_files();
     assert!(!names.iter().any(|name| name.contains("memory")));
     home.lib.delete(vm.id)

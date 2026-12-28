@@ -184,7 +184,7 @@ Suspend saves the memory of a running VM to disk and stops it. Resume continues 
 - **DVD drive:** if you have changed the disc in the meantime, the guest notices that after the resume. If its ISO is gone, the drive is empty.
 - **Same PC:** a saved state only resumes on the same processor, with the disk exactly as it was. BlueVM refuses anything else and keeps the saved state.
 
-**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it. v0.16 and newer refuse a state from v0.15 and keep it, so you can still resume it with v0.15. v0.25 resumes VMs that were suspended with v0.16 or newer. Do not resume a VM with an older version than the one that suspended it.
+**Resume and shut down suspended VMs before you install another version of BlueVM.** v0.14 and older ignore the saved memory and boot the VM normally. v0.15 then refuses the outdated state, and you have to discard it. v0.16 and newer refuse a state from v0.15 and keep it, so you can still resume it with v0.15. v0.26 resumes VMs that were suspended with v0.16 or newer. Do not resume a VM with an older version than the one that suspended it.
 
 ### Resume after sign-in
 
@@ -231,7 +231,7 @@ The VM has two more DVD drives for this, one with the drivers and one with the a
 
 ### What works, and what differs from Linux
 
-- **As with Linux:** port forwards, resizing, the seamless pointer, the clipboard for text and images, [suspend and resume](#suspend-and-resume), [snapshots](#snapshots), clones, **Reclaim space** and **Shut down**.
+- **As with Linux:** port forwards, resizing, the seamless pointer, the clipboard for text and images, [copying files into the guest](#copy-files-into-the-guest), the [microphone](#microphone), [suspend and resume](#suspend-and-resume), [snapshots](#snapshots), clones, **Reclaim space** and **Shut down**.
 - **Shared folders** need [WinFsp](https://winfsp.dev). Install it once in the guest and restart. All folders then appear on one drive, usually `Z:`. It shows the free space of the folder that has the most.
 - **Larger disk:** BlueVM does not change the partitions of Windows. Extend the volume in the guest's **Disk Management** after the next start. Setup puts a recovery partition behind it, which you have to remove first.
 - **Snapshots grow once a month.** Windows then optimizes its drive and moves many files, which a VM with snapshots stores a second time. In our test, this added more than 15 GB. If you keep snapshots, turn off the schedule in the guest's **Defragment and Optimize Drives**. Deleted files free their space on the host without it.
@@ -263,7 +263,7 @@ Boot the installed system once so BlueVM recognizes it, then shut down the guest
 .\bluevm.exe clone Debian Debian-Copy --clipboard off --json
 ```
 
-Use a name or UUID for the source and snapshot. The clone inherits the source's **current settings**, even when copying an older snapshot. Override them with `--cpus`, `--memory`, `--display`, `--resolution`, `--audio`, `--clipboard`, `--network` and `--join` using the same values as `create`. The installer profile and disk capacity stay the same. You can clone and boot without the ISO.
+Use a name or UUID for the source and snapshot. The clone inherits the source's **current settings**, even when copying an older snapshot. Override them with `--cpus`, `--memory`, `--display`, `--resolution`, `--audio`, `--microphone`, `--clipboard`, `--network` and `--join` using the same values as `create`. The installer profile and disk capacity stay the same. You can clone and boot without the ISO.
 
 The clone gets its own VM ID, virtual MAC address and independent sparse RAW disk with no snapshot history. You can delete either VM without affecting the other. BlueVM clears shared folders and port forwards. Add them separately after cloning. The clone stays in the [network](#networks-between-vms) of its source and gets a free address there. Choose another network with `--join`, or take the clone out afterwards with `network Debian-Dev nat --leave`.
 
@@ -405,7 +405,7 @@ Select **Restore** to go back to a snapshot, also while the VM runs. What happen
 
 **Keep current disk and memory as a snapshot** starts checked. BlueVM saves the present state as **Before restore** with a UTC timestamp. You can restore that snapshot to undo the rollback. Clearing the checkbox or passing `--discard-current` **permanently discards the present state**, and a running VM loses its power.
 
-- **Hardware settings go back together with the memory:** processors, RAM, display adapter, resolution, audio, clipboard, and whether the network is on. The dialog and the CLI list what changes. A disk-only snapshot leaves the settings alone.
+- **Hardware settings go back together with the memory:** processors, RAM, display adapter, resolution, audio, microphone, clipboard, and whether the network is on. The dialog and the CLI list what changes. A disk-only snapshot leaves the settings alone.
 - **Port forwards, shared folders and the disc in the DVD drive stay as they are now.** A restore never shares a folder again that you have removed. The files in shared folders do not go back either.
 - **The disk keeps its present [size](#give-a-vm-a-larger-disk)** if it has grown since the snapshot.
 - **Network and clock** behave as after a [resume](#suspend-and-resume). Connections from the time of the snapshot are closed, and the guest agent corrects the clock.
@@ -501,7 +501,33 @@ New VMs enable **Audio** playback by default using a virtual `virtio-snd` device
 - Guest audio plays through the Windows default output device over shared-mode WASAPI and appears in the Windows Volume Mixer as **BlueVM — `<VM name>`**. Changing the default Windows output device switches playback automatically.
 - Use **Mute** / **Unmute** in the console toolbar or press **Right Ctrl + M** to mute guest audio at runtime. Closing the console leaves audio playing unless muted, and mute state persists across console close and reopen within a VM session.
 - If no Windows playback device is available (for example on a headless host), BlueVM falls back to silent real-time pacing so the guest still boots and runs cleanly, then re-attaches when an output device returns.
-- Audio is playback-only (mono or stereo PCM). Microphone and audio capture are unavailable.
+- BlueVM plays mono and stereo sound.
+
+### Microphone
+
+**The guest cannot record until you allow it.** Shut down the VM, open **Settings → Audio** and check **Microphone**, or use the CLI:
+
+```powershell
+.\bluevm.exe set Debian --microphone on
+.\bluevm.exe set Debian --microphone off
+```
+
+- **BlueVM only opens the microphone while a program in the guest records.** Windows then shows its microphone symbol. The guest gets the default input device of Windows, also if you change it during a recording.
+- **Mute it with the button in the console** or with **Right Ctrl + N**. The guest then records silence. The microphone stays muted until the VM stops, also while the console is closed.
+- The button also shows the state:
+
+  | Button | Meaning |
+  | --- | --- |
+  | **Mic** | No program in the guest records. |
+  | **Mic in use** | The guest records. |
+  | **Mic muted** | The guest gets silence. |
+  | **No mic** | Windows has no input device. BlueVM uses one as soon as you connect it. |
+  | **Mic blocked** | Windows denies access. Open **Settings → Privacy & security → Microphone** in Windows, and turn on **Microphone access** and **Let desktop apps access your microphone**. |
+  | **Mic failed** | Windows reports another error, for example because a program uses the microphone alone. The log of the VM has the reason, and BlueVM keeps trying. |
+
+- The microphone needs **Audio**. If you turn that off, the microphone goes off too.
+- A clone keeps the setting. An imported VM starts without a microphone, because the file can come from somebody else.
+- With a microphone, Windows guests see another sound device than without. They then use their default volume again.
 
 ## Shared clipboard
 
@@ -524,6 +550,23 @@ Choose **Settings → Clipboard** in the manager or pass `--clipboard <bidirecti
 - Text line endings normalize automatically between Windows (`CRLF`) and Linux (`LF`). Images convert between Linux `PNG`/`BMP` and Windows registered `PNG`, `CF_DIB`, and `CF_DIBV5`, with a 16 MiB payload limit. Only the standard `CLIPBOARD` selection is synced; X11 `PRIMARY` / `SECONDARY` mouse-highlight selections are ignored.
 - Clipboard sync automatically pauses whenever the console window is closed and resumes when reopened. Use **Clipboard** / **Clipboard paused** in the console toolbar or press **Right Ctrl + B** to pause or resume sync live; the pause state persists across console close/reopen and guest reboots within a VM session.
 - Choosing **Off** removes the clipboard port from the guest. The `virtio-serial` device stays, because it also connects the [guest agent](#suspend-and-resume).
+
+## Copy files into the guest
+
+Drag files from Explorer onto the console, or use the CLI:
+
+```powershell
+.\bluevm.exe copy Debian .\report.pdf .\photo.jpg
+```
+
+The console shows the progress and has a button to cancel. In the CLI, press **Ctrl+C**. Drop more files at any time, they follow the others.
+
+- **The guest needs the same agent as for the [clipboard](#shared-clipboard)**, and somebody has to be logged in to its desktop. The setting **Clipboard sharing** has to be **Bidirectional** or **Host to guest**. Pausing the clipboard does not stop files.
+- **The guest decides where files go:** Windows and Xfce put them on the desktop, GNOME and KDE in **Downloads**. A file whose name exists gets a number, so nothing is overwritten.
+- **Unlock the screen of a Linux guest first.** Windows also takes files while it is locked.
+- A canceled copy leaves no incomplete file in the guest. The same applies if you suspend the VM or restore a snapshot during the copy. **An incomplete file can remain if the guest restarts or loses power**, so delete it and copy again. Taking a snapshot does not interrupt a copy.
+- **For whole folders, files from the guest to Windows, or files that both sides change, use [shared folders](#shared-folders).**
+- **Speed:** in our test, a file of 5 GiB took 110 seconds into Debian and 85 seconds into Windows 11.
 
 ## Shared folders
 
@@ -627,7 +670,7 @@ In this example, *Web* has internet access and *Db* does not. They reach each ot
 ## Limits and troubleshooting
 
 - BlueVM boots Linux, directly or with [UEFI firmware](#uefi-firmware), and [Windows 11](#windows-11-guests), with a `virtio-gpu` 2D display (or optional fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices.
-- Guests other than Linux and Windows, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), microphone/audio capture, per-endpoint host audio selection, rich-text/HTML or file drag-and-drop clipboard transfers and USB are outside v0.25.
+- Guests other than Linux and Windows, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), choosing a certain audio device of the host, copying files from the guest to Windows by drag-and-drop, rich-text/HTML clipboard transfers and USB are outside v0.26.
 - All 1–8 vCPU guests require WHP Local APIC (`xAPIC`) emulation. BlueVM provides a 24-pin Intel `82093AA` I/O APIC (`0xfec0_0000`), ACPI `DSDT` `_PRT` INTx routing (GSIs 16–23), and per-device MSI-X vectors across all vCPUs. All Virtio devices use the modern Virtio 1.0 PCI transport, including multi-queue `virtio-blk` (`1af4:1042`, one queue and vector per vCPU on `/dev/vda`), `virtio-net` (`1af4:1041`, split RX/TX vectors), and `virtio-rng` (`1af4:1044`, host entropy via Windows `BCryptGenRandom`). CPU hotplug and affinity controls are unavailable.
 - Networking supports IPv4 NAT, local TCP and UDP forwards, and [networks between the VMs](#networks-between-vms) of one PC. IPv6 and bridging to the LAN are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. [Export](#back-up-and-move-a-vm) important VMs regularly.

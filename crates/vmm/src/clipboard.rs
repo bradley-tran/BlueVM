@@ -1,11 +1,12 @@
 //! Windows host clipboard session and hidden `HWND_MESSAGE` listener thread
 //! bridging the Win32 clipboard to `virtio-console` + SPICE VDAgent.
 use crate::{
+    files::{Copier, FileSession},
     serial::{ClipboardBackend, ClipboardCmd, ClipboardDone, Serial},
     vdagent::{
         CLIPBOARD_IMAGE_BMP, CLIPBOARD_IMAGE_PNG, CLIPBOARD_UTF8_TEXT, HostAction,
-        HostClipboardData, MAX_CLIPBOARD_BYTES, PNG_SIGNATURE, VdaEngine, dib_to_bmp, dib_to_png,
-        host_text_to_guest, png_to_bmp,
+        HostClipboardData, MAX_CLIPBOARD_BYTES, PNG_SIGNATURE, VdaEngine, cancel_transfer,
+        dib_to_bmp, dib_to_png, host_text_to_guest, png_to_bmp,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -36,9 +37,9 @@ use windows_sys::Win32::{
     },
     UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-        GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, MSG, PostMessageW, PostQuitMessage,
-        RegisterClassW, SetWindowLongPtrW, TranslateMessage, WM_CLIPBOARDUPDATE, WM_DESTROY,
-        WM_USER, WNDCLASSW,
+        GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, KillTimer, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW, TranslateMessage,
+        WM_CLIPBOARDUPDATE, WM_DESTROY, WM_TIMER, WM_USER, WNDCLASSW,
     },
 };
 
@@ -52,17 +53,22 @@ fn wide_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
+/// Runs while files are copied, to notice an agent that does not answer.
+const FILE_TIMER: usize = 1;
+
 /// Holds clipboard mode and shared pause state across guest reboots.
 pub struct ClipboardSession {
     mode: ClipboardMode,
     paused: Arc<AtomicBool>,
+    files: FileSession,
 }
 
 impl ClipboardSession {
-    pub fn new(vm: &Vm, paused: Arc<AtomicBool>) -> Self {
+    pub fn new(vm: &Vm, paused: Arc<AtomicBool>, files: FileSession) -> Self {
         Self {
             mode: vm.clipboard,
             paused,
+            files,
         }
     }
 
@@ -75,10 +81,11 @@ impl ClipboardSession {
         let (done_tx, done_rx) = bounded(CHANNEL_CAPACITY);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<isize>>(1);
         let mode = self.mode;
+        let files = self.files.clone();
         let worker = thread::Builder::new()
             .name("bluevm-clipboard".into())
             .spawn(move || {
-                worker_loop(mode, cmd_rx, done_tx, wake, init_tx);
+                worker_loop(mode, files, cmd_rx, done_tx, wake, init_tx);
             })?;
         let hwnd = init_rx
             .recv()
@@ -234,6 +241,8 @@ struct WorkerState {
     hwnd: HWND,
     cf_png: u32,
     engine: VdaEngine,
+    copier: Copier,
+    copying: bool,
     cmd_rx: Receiver<ClipboardCmd>,
     done_tx: Sender<ClipboardDone>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -265,6 +274,28 @@ impl WorkerState {
                 HostAction::ProbeHostClipboard => self.probe_host_clipboard(),
                 HostAction::ReadHostFormat(fmt) => self.read_host_format(fmt),
                 HostAction::WriteHostClipboard(data) => self.write_host_clipboard(data),
+                HostAction::FileStatus(status) => self.copier.on_status(&mut self.engine, status),
+            }
+        }
+    }
+
+    fn copy_files(&mut self) {
+        let bytes = self.copier.step(&mut self.engine);
+        if !bytes.is_empty() {
+            if let Err(err) = self.done_tx.try_send(ClipboardDone::FileBytes(bytes)) {
+                tracing::warn!(%err, "clipboard output queue full");
+            }
+            (self.wake)();
+        }
+        let copying = self.copier.is_active();
+        if copying != self.copying {
+            self.copying = copying;
+            // SAFETY: the timer belongs to this thread's own window.
+            unsafe {
+                match copying {
+                    true => SetTimer(self.hwnd, FILE_TIMER, 1000, None) as i32,
+                    false => KillTimer(self.hwnd, FILE_TIMER),
+                };
             }
         }
     }
@@ -278,16 +309,33 @@ impl WorkerState {
                 }
                 ClipboardCmd::Restore(saved) => {
                     self.engine.restore(*saved);
+                    if let Some(id) = self.engine.transfer.take() {
+                        self.emit_bytes(cancel_transfer(id));
+                    }
                     continue;
                 }
-                ClipboardCmd::GuestConnected => self.engine.on_guest_connected(),
-                ClipboardCmd::GuestDisconnected => self.engine.on_guest_disconnected(),
+                ClipboardCmd::FilesTaken => {
+                    self.copier.taken();
+                    continue;
+                }
+                ClipboardCmd::GuestConnected => {
+                    self.copier.guest_gone();
+                    self.engine.on_guest_connected()
+                }
+                ClipboardCmd::GuestDisconnected => {
+                    self.copier.guest_gone();
+                    self.engine.on_guest_disconnected()
+                }
                 ClipboardCmd::GuestBytes(data) => self.engine.on_guest_bytes(&data),
                 ClipboardCmd::SyncActive(active) => self.engine.on_sync_active_changed(active),
-                ClipboardCmd::Reset => self.engine.on_reset(),
+                ClipboardCmd::Reset => {
+                    self.copier.guest_gone();
+                    self.engine.on_reset()
+                }
             };
             self.dispatch_result(bytes, actions);
         }
+        self.copy_files();
     }
 
     fn is_self_owned(&self) -> bool {
@@ -470,13 +518,14 @@ unsafe extern "system" fn wnd_proc(
     }
     // SAFETY: GWLP_USERDATA holds a valid *mut WorkerState while the message loop runs.
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WorkerState;
-    if !ptr.is_null() && matches!(msg, WM_APP_CMD | WM_CLIPBOARDUPDATE) {
+    if !ptr.is_null() && matches!(msg, WM_APP_CMD | WM_CLIPBOARDUPDATE | WM_TIMER) {
         let res = catch_unwind(AssertUnwindSafe(|| {
             // SAFETY: WorkerState lives on worker_loop's stack for the entire message loop.
             let state = unsafe { &mut *ptr };
             match msg {
                 WM_APP_CMD => state.handle_commands(),
                 WM_CLIPBOARDUPDATE => state.on_clipboard_update(),
+                WM_TIMER => state.copy_files(),
                 _ => (),
             }
         }));
@@ -545,6 +594,7 @@ fn create_message_window() -> Result<HWND> {
 
 fn worker_loop(
     mode: ClipboardMode,
+    files: FileSession,
     cmd_rx: Receiver<ClipboardCmd>,
     done_tx: Sender<ClipboardDone>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -557,6 +607,11 @@ fn worker_loop(
             return;
         }
     };
+    let window = hwnd as isize;
+    // SAFETY: the window of this worker, or none once it has ended.
+    let wake_worker = Arc::new(move || unsafe {
+        PostMessageW(window as HWND, WM_APP_CMD, 0, 0);
+    });
     let png_name = wide_nul("PNG");
     // SAFETY: png_name is NUL-terminated static format name.
     let cf_png = unsafe { RegisterClipboardFormatW(png_name.as_ptr()) };
@@ -564,6 +619,8 @@ fn worker_loop(
         hwnd,
         cf_png,
         engine: VdaEngine::new(mode),
+        copier: files.copier(wake_worker),
+        copying: false,
         cmd_rx,
         done_tx,
         wake,

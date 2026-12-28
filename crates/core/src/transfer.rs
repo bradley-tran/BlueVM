@@ -83,6 +83,8 @@ impl Vm {
         vm.disc = None;
         vm.suspended = None;
         vm.resume_after_sign_in = false;
+        // The file can come from somebody else.
+        vm.microphone = false;
         if let Some(storage) = &mut vm.storage {
             for snapshot in &mut storage.snapshots {
                 snapshot.memory = None;

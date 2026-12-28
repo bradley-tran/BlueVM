@@ -11,6 +11,7 @@ mod clipboard;
 mod cpu;
 mod devices;
 mod disc;
+mod files;
 mod firmware;
 mod flash;
 mod fs;
@@ -27,6 +28,7 @@ mod partition;
 mod pci;
 mod q35;
 mod question;
+mod record;
 mod rng;
 mod scsi;
 mod serial;
@@ -59,6 +61,7 @@ pub use clipboard::ClipboardSession;
 use devices::Board;
 pub use disc::DiscSession;
 use disc::Tray;
+pub use files::FileSession;
 use fs::Fs;
 pub use gpu::Rect;
 use ioapic::WhpInterruptSink;
@@ -67,6 +70,7 @@ pub use machine::{doctor, hyper_v_features, smoke_test};
 pub use net::NetworkSession;
 use pci::Drives;
 pub use question::NoPicture;
+pub use record::{Microphone, MicrophoneState};
 pub use share::ShareSession;
 use std::{
     fs::File,
@@ -273,9 +277,10 @@ impl Sessions<'_> {
         });
         // Windows has no driver for virtio sound either.
         let output = self.audio.output()?;
+        let input = self.audio.input()?;
         let (sound, hda) = match lease.vm.windows {
-            Some(_) => (None, output.map(hda::Hda::new)),
-            None => (output.map(sound::Sound::new), None),
+            Some(_) => (None, output.map(|output| hda::Hda::new(output, input))),
+            None => (output.map(|output| sound::Sound::new(output, input)), None),
         };
         let mut pci = pci::Pci::new(
             disk,

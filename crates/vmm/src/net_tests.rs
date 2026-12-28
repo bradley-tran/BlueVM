@@ -567,3 +567,74 @@ fn arp_round_trip(suspend: bool) -> Result<()> {
     assert_eq!(dev.io(&ram, 26, 2, None, &sink), u32::from(NO_VECTOR));
     Ok(())
 }
+
+/// Lost packets can stop a TCP connection for good.
+#[test]
+fn packets_wait_for_a_busy_nat() -> Result<()> {
+    let ram = Ram::new(8 << 20)?;
+    let sink = TestSink::new();
+    let (tx, events) = bounded(2);
+    let (_frames, rx) = bounded(2);
+    let blocked = Arc::new(AtomicBool::new(false));
+    let mut dev = Net::new(Nic {
+        mac: [2; 6],
+        tx,
+        rx,
+        blocked: blocked.clone(),
+        worker: None,
+    });
+    let base = 0x10000;
+    dev.state.features = VIRTIO_F_VERSION_1;
+    dev.state.status = 15;
+    dev.state.queues[1] = Ring {
+        size: 16,
+        desc: base,
+        avail: base + 0x1000,
+        used: base + 0x2000,
+        ..Ring::new(MAX_QUEUE)
+    };
+    dev.state.queues[1].enable(&ram)?;
+
+    // Five packets, which differ in their last byte.
+    for i in 0..5u8 {
+        let at = 0x20000 + u64::from(i) * 0x1000;
+        let mut frame = segment(([1, 1, 1, 1], 80), 16, 1, 1);
+        frame.push(i);
+        let packet = packet(&frame);
+        // The guest leaves this field empty.
+        ram.put(at, &packet)?;
+        let slot = base + u64::from(i) * 16;
+        ram.put(slot, &at.to_le_bytes())?;
+        ram.put(slot + 8, &(packet.len() as u32).to_le_bytes())?;
+        ram.put(slot + 12, &0u32.to_le_bytes())?;
+        ram.put(
+            base + 0x1004 + u64::from(i) * 2,
+            &u16::from(i).to_le_bytes(),
+        )?;
+    }
+    ram.store_index(base + 0x1002, 5)?;
+    let done = || ram.load_index(base + 0x2002);
+    let mut arrived = Vec::new();
+    let mut take = |events: &Receiver<Event>| {
+        while let Ok(Event::Packet(frame)) = events.try_recv() {
+            arrived.extend(frame.last().copied());
+        }
+        arrived.clone()
+    };
+
+    dev.io(&ram, NOTIFY + 2, 2, Some(1), &sink);
+    assert_eq!(done()?, 2);
+    // The NAT has to wake the device. Without room, nothing changes.
+    assert!(blocked.load(SeqCst));
+    dev.poll(&ram, &sink);
+    assert_eq!(done()?, 2);
+
+    assert_eq!(take(&events), [0, 1]);
+    dev.poll(&ram, &sink);
+    assert_eq!(done()?, 4);
+    assert_eq!(take(&events), [0, 1, 2, 3]);
+    dev.poll(&ram, &sink);
+    assert_eq!(done()?, 5);
+    assert_eq!(take(&events), [0, 1, 2, 3, 4]);
+    Ok(())
+}

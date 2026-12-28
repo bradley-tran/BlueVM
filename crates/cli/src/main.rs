@@ -6,13 +6,14 @@ use bluevm_core::{
     control::{self, Action, Applied},
     cpu_warning, detect_iso, size_label, windows,
 };
-use clap::{Parser, Subcommand};
+use clap::{ArgAction, Parser, Subcommand};
 use serde_json::json;
 use std::{
     io::{self, Write},
     path::PathBuf,
 };
 mod cloning;
+mod copy;
 mod disc;
 mod forward;
 mod password;
@@ -89,6 +90,9 @@ enum Command {
         /// Enable or disable virtual audio playback.
         #[arg(long, default_value = "on", value_name = "on|off")]
         audio: AudioMode,
+        /// Let the guest record from the default microphone of Windows. Needs audio.
+        #[arg(long, default_value = "off", value_name = "on|off", value_parser = on_or_off, action = ArgAction::Set)]
+        microphone: bool,
         /// Shared clipboard mode between Windows and the guest.
         #[arg(
             long,
@@ -119,7 +123,7 @@ enum Command {
     Set {
         name: String,
         /// Number of virtual CPUs (1–8).
-        #[arg(long, required_unless_present_any = ["memory", "display", "resolution", "audio", "clipboard", "disk", "tpm", "secure_boot", "resume_after_sign_in"], value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
+        #[arg(long, required_unless_present_any = ["memory", "display", "resolution", "audio", "microphone", "clipboard", "disk", "tpm", "secure_boot", "resume_after_sign_in"], value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
         cpus: Option<u32>,
         /// RAM in MiB.
         #[arg(long)]
@@ -133,6 +137,9 @@ enum Command {
         /// Enable or disable virtual audio playback.
         #[arg(long, value_name = "on|off")]
         audio: Option<AudioMode>,
+        /// Let the guest record from the default microphone of Windows. Needs audio.
+        #[arg(long, value_name = "on|off", value_parser = on_or_off)]
+        microphone: Option<bool>,
         /// Shared clipboard mode between Windows and the guest.
         #[arg(long, value_name = "bidirectional|host-to-guest|guest-to-host|off")]
         clipboard: Option<ClipboardMode>,
@@ -187,6 +194,15 @@ enum Command {
     },
     /// Save a running VM's memory to disk and stop it. `start` resumes it.
     Suspend { name: String },
+    /// Copy files into a running guest, to its desktop or downloads.
+    ///
+    /// The guest needs the agent that also shares the clipboard, and the VM a
+    /// clipboard setting that allows Windows to guest.
+    Copy {
+        name: String,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
     /// Free the space on Windows that a running guest does not use anymore.
     Reclaim { name: String },
     /// Give up a suspended VM's saved memory, so that it boots normally.
@@ -315,6 +331,9 @@ async fn show(lib: &Library, vm: &Vm, json: bool) {
     }
     println!("Display    {}  ({})", vm.resolution, vm.display);
     println!("Audio      {}", vm.audio);
+    if vm.has_microphone() {
+        println!("Microphone On");
+    }
     println!("Clipboard  {}", vm.clipboard);
     if vm.resume_after_sign_in {
         println!("Sign-in    Resumes the VM");
@@ -445,6 +464,7 @@ async fn execute(args: Args) -> Result<()> {
             display,
             resolution,
             audio,
+            microphone,
             clipboard,
             disk,
             network,
@@ -491,6 +511,7 @@ async fn execute(args: Args) -> Result<()> {
                     display,
                     resolution,
                     audio,
+                    microphone,
                     clipboard,
                 },
                 disk.unwrap_or(default_disk),
@@ -510,6 +531,7 @@ async fn execute(args: Args) -> Result<()> {
             display,
             resolution,
             audio,
+            microphone,
             clipboard,
             disk,
             tpm,
@@ -533,6 +555,7 @@ async fn execute(args: Args) -> Result<()> {
                 display,
                 resolution,
                 audio,
+                microphone,
                 clipboard,
                 disk_gib: disk,
                 tpm,
@@ -632,6 +655,7 @@ async fn execute(args: Args) -> Result<()> {
             }
         }
         Command::Info { name } => show(&lib, &lib.find(&name)?, json).await,
+        Command::Copy { name, files } => copy::run(lib, name, files, json).await?,
         Command::Reclaim { name } => {
             let vm = lib.find(&name)?;
             if !json {
@@ -938,6 +962,26 @@ mod tests {
             }
         ));
         assert!(parse(&["set", "vm", "--audio", "alsa"]).is_err());
+        let create = |more: &[&str]| {
+            let args = [&["create", "vm", "--iso", "x"], more].concat();
+            match parse(&args).unwrap().command {
+                Command::Create { microphone, .. } => microphone,
+                _ => unreachable!(),
+            }
+        };
+        assert!(!create(&[]));
+        assert!(create(&["--microphone", "on"]));
+        assert!(matches!(
+            parse(&["set", "vm", "--microphone", "off"])
+                .unwrap()
+                .command,
+            Command::Set {
+                audio: None,
+                microphone: Some(false),
+                ..
+            }
+        ));
+        assert!(parse(&["set", "vm", "--microphone"]).is_err());
         assert!(parse(&["create", "vm", "--iso", "x", "--audio", "alsa"]).is_err());
         for (wire, expected) in [
             ("bidirectional", ClipboardMode::Bidirectional),
@@ -999,6 +1043,11 @@ mod tests {
                 ..
             }
         ));
+        assert!(matches!(
+            parse(&["copy", "vm", "a b.txt", "c"]).unwrap().command,
+            Command::Copy { name, files } if name == "vm" && files.len() == 2
+        ));
+        assert!(parse(&["copy", "vm"]).is_err());
         assert!(matches!(
             parse(&["reclaim", "vm"]).unwrap().command,
             Command::Reclaim { name } if name == "vm"

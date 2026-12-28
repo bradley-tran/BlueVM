@@ -27,8 +27,9 @@ use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
 // 4: v0.21 and v0.22 with UEFI firmware
 // 5: v0.22 with a Windows guest
 // 6: `ENCRYPTED_STATE`, v0.23 for all VMs
-// 7: v0.24. Installed guests have a DVD drive.
-const FORMAT: u32 = 7;
+// 7: v0.24 and v0.25. Installed guests have a DVD drive.
+// 8: v0.26. The sound device can have a microphone.
+const FORMAT: u32 = 8;
 const OLDEST_FORMAT: u32 = 2;
 const MAGIC: [u8; 8] = *b"BLUEVMST";
 const PAGE: usize = 4096;

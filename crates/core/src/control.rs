@@ -1,11 +1,15 @@
 //! Local runner protocol. Each connection carries a single request.
 use crate::{
-    ERROR, Edit, InventoryError, Join, Library, NETWORK_NEEDS_STOP, Snapshot, Uuid, check_start,
+    ERROR, Edit, InventoryError, Join, Library, NETWORK_NEEDS_STOP, Progress, Snapshot, Uuid,
+    check_start,
 };
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use std::{
     io,
+    ops::ControlFlow,
     os::windows::process::CommandExt,
+    path::PathBuf,
     process::{Command, Stdio},
     sync::Arc,
     time::{Duration, Instant},
@@ -31,7 +35,11 @@ const EDIT_LIMIT: Duration = Duration::from_secs(60);
 /// which is the edit as JSON or the name of the snapshot.
 const EDIT: u8 = 9;
 const SNAPSHOT: u8 = 10;
+/// Copy the files with these paths, a list as JSON, into the guest.
+const COPY: u8 = 12;
 const MAX_BODY: usize = 64 << 10;
+/// Enough for a thousand files at any depth.
+const MAX_PATHS: usize = 1 << 20;
 /// What runners answer to a request from a later version.
 const UNKNOWN_ACTION: &str = "invalid action";
 const UNKNOWN_EDIT: &str = "the VM does not know this change";
@@ -52,6 +60,34 @@ pub enum Action {
     /// The same for a snapshot. While it goes on, the answer is the percentage
     /// of the memory already saved, plus one.
     SnapshotStatus,
+    /// Answered with a `CopyStatus` as JSON.
+    CopyStatus,
+    CancelCopy,
+}
+
+/// How far the files are on their way into a guest.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyStatus {
+    /// Which job this is about. Zero before the first one.
+    pub job: u64,
+    /// The present file.
+    pub file: String,
+    pub files: usize,
+    pub done_files: usize,
+    /// Bytes.
+    pub copied: u64,
+    pub total: u64,
+    pub finished: bool,
+    pub error: Option<String>,
+    /// The error of the job before this one, if any.
+    pub before: Option<String>,
+}
+
+impl CopyStatus {
+    /// The answer to `Action::CopyStatus`.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(self)?)
+    }
 }
 
 pub enum Request {
@@ -61,6 +97,8 @@ pub enum Request {
     Edit(Edit),
     /// Take a snapshot with this name. The answer does not wait for it.
     Snapshot(String),
+    /// Copy these files into the guest. Answered with the number of the job.
+    Copy(Vec<PathBuf>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -117,6 +155,8 @@ impl Action {
             Self::Reclaim => 7,
             Self::ReclaimStatus => 8,
             Self::SnapshotStatus => 11,
+            Self::CopyStatus => 13,
+            Self::CancelCopy => 14,
         }
     }
     fn decode(v: u8) -> Result<Self> {
@@ -131,6 +171,8 @@ impl Action {
             7 => Self::Reclaim,
             8 => Self::ReclaimStatus,
             11 => Self::SnapshotStatus,
+            13 => Self::CopyStatus,
+            14 => Self::CancelCopy,
             _ => bail!(UNKNOWN_ACTION),
         })
     }
@@ -168,18 +210,26 @@ pub(crate) fn listen(name: &str, first: bool) -> Result<NamedPipeServer> {
         Ok(pipe?)
     }
 }
+fn check_length(kind: u8, len: usize) -> Result<()> {
+    match kind {
+        COPY => ensure!(len <= MAX_PATHS, "too many files at once"),
+        _ => ensure!(len <= MAX_BODY, "the change is too large"),
+    }
+    Ok(())
+}
 impl Request {
     async fn read(pipe: &mut NamedPipeServer) -> Result<Self> {
         let byte = pipe.read_u8().await?;
-        if !matches!(byte, EDIT | SNAPSHOT) {
+        if !matches!(byte, EDIT | SNAPSHOT | COPY) {
             return Ok(Self::Action(Action::decode(byte)?));
         }
         let len = pipe.read_u32_le().await? as usize;
-        ensure!(len <= MAX_BODY, "the change is too large");
+        check_length(byte, len)?;
         let mut body = vec![0; len];
         pipe.read_exact(&mut body).await?;
         Ok(match byte {
             EDIT => Self::Edit(serde_json::from_slice(&body).context(UNKNOWN_EDIT)?),
+            COPY => Self::Copy(serde_json::from_slice(&body)?),
             _ => Self::Snapshot(String::from_utf8(body)?),
         })
     }
@@ -249,7 +299,7 @@ async fn send(id: Uuid, kind: u8, body: &[u8]) -> Result<Vec<u8>> {
     let pipe = ClientOptions::new()
         .open(name(id))
         .map_err(|_| InventoryError::Busy)?;
-    ensure!(body.len() <= MAX_BODY, "the change is too large");
+    check_length(kind, body.len())?;
     let mut message = vec![kind];
     message.extend((body.len() as u32).to_le_bytes());
     message.extend(body);
@@ -335,6 +385,47 @@ pub async fn snapshot(
                 );
             }
             Err(e) => return Err(e),
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Copy files into a running guest. `progress` can stop it, and files that are
+/// complete stay there. Returns how many there are.
+pub async fn copy(
+    lib: &Library,
+    id: Uuid,
+    files: &[PathBuf],
+    mut progress: impl FnMut(Progress) -> ControlFlow<()>,
+) -> Result<CopyStatus> {
+    ensure!(lib.busy(id), "the VM is not running");
+    let job = send(id, COPY, &serde_json::to_vec(files)?).await?;
+    let job = u64::from_le_bytes(job.as_slice().try_into().context("invalid answer")?);
+    let mut canceled = false;
+    loop {
+        let status = match request(id, Action::CopyStatus).await {
+            Ok(status) => serde_json::from_slice::<CopyStatus>(&status)?,
+            Err(e) if e.is::<io::Error>() => bail!("the VM stopped before the files were copied"),
+            Err(e) => return Err(e),
+        };
+        // Another job can already have followed.
+        let error = match status.job == job {
+            true => &status.error,
+            false => &status.before,
+        };
+        if let Some(error) = error {
+            bail!("{error}");
+        }
+        if status.finished || status.job != job {
+            return Ok(status);
+        }
+        let now = Progress {
+            processed: status.copied,
+            total: status.total,
+        };
+        if progress(now).is_break() && !canceled {
+            canceled = true;
+            request(id, Action::CancelCopy).await?;
         }
         sleep(Duration::from_millis(100)).await;
     }
@@ -677,6 +768,78 @@ mod tests {
         };
         let (last, ()) = tokio::join!(snapshot(&lib, id, "last".into(), |_| ()), stop);
         assert_eq!(last?.id, lib.get(id)?.snapshot("last")?.id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn copy_waits_for_its_own_job() -> Result<()> {
+        let (_root, lib, id) = library()?;
+        let copy = |name: &str, stop: bool| {
+            let files = [PathBuf::from(name)];
+            let lib = &lib;
+            async move {
+                let mut seen = Vec::new();
+                let result = copy(lib, id, &files, |p| {
+                    seen.push(p.processed);
+                    match stop {
+                        true => ControlFlow::Break(()),
+                        false => ControlFlow::Continue(()),
+                    }
+                });
+                (result.await.map_err(|e| e.to_string()), seen)
+            }
+        };
+        let (result, _) = copy("a", false).await;
+        assert_eq!(result.unwrap_err(), "the VM is not running");
+
+        let _lease = lib.acquire(id)?;
+        let state = std::sync::Mutex::new(CopyStatus {
+            total: 3,
+            ..Default::default()
+        });
+        let task = tokio::spawn(serve(id, move |request| {
+            let mut state = state.lock().unwrap();
+            match request {
+                Request::Copy(files) => {
+                    let file = files[0].to_str().unwrap();
+                    ensure!(file != "refused", "refused");
+                    state.job += 1;
+                    state.file = file.into();
+                    (state.copied, state.finished) = (0, false);
+                    return Ok(state.job.to_le_bytes().to_vec());
+                }
+                Request::Action(Action::CancelCopy) => {
+                    (state.error, state.finished) = (Some("Canceled".into()), true);
+                }
+                Request::Action(Action::CopyStatus) => {
+                    let status = state.encode();
+                    match (state.file.as_str(), state.copied) {
+                        ("overtaken", 1) => {
+                            state.job += 1;
+                            state.before = Some("disk full".into());
+                        }
+                        ("a", 3) => state.finished = true,
+                        _ => state.copied += 1,
+                    }
+                    return status;
+                }
+                _ => (),
+            }
+            Ok(Vec::new())
+        }));
+        tokio::task::yield_now().await;
+        let (result, seen) = copy("a", false).await;
+        assert_eq!((result.unwrap().job, seen), (1, vec![0, 1, 2, 3]));
+        let (result, _) = copy("refused", false).await;
+        assert_eq!(result.unwrap_err(), "refused");
+        let (result, _) = copy("overtaken", false).await;
+        assert_eq!(result.unwrap_err(), "disk full");
+        let (result, _) = copy("b", true).await;
+        assert_eq!(result.unwrap_err(), "Canceled");
+        let many = vec![PathBuf::from("x".repeat(1000)); 1100];
+        let error = super::copy(&lib, id, &many, |_| ControlFlow::Continue(())).await;
+        assert_eq!(error.unwrap_err().to_string(), "too many files at once");
+        task.abort();
         Ok(())
     }
 

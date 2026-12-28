@@ -30,6 +30,9 @@ pub(super) struct Args {
     /// Override audio playback.
     #[arg(long, value_name = "on|off")]
     audio: Option<AudioMode>,
+    /// Override whether the guest can record from the microphone.
+    #[arg(long, value_name = "on|off", value_parser = super::on_or_off)]
+    microphone: Option<bool>,
     /// Override shared clipboard access.
     #[arg(long, value_name = "bidirectional|host-to-guest|guest-to-host|off")]
     clipboard: Option<ClipboardMode>,
@@ -55,6 +58,7 @@ pub(super) async fn execute(lib: &Library, args: Args, json: bool) -> Result<Vm>
         display: args.display,
         resolution: args.resolution,
         audio: args.audio,
+        microphone: args.microphone,
         clipboard: args.clipboard,
         network: args.network,
         join: args.join.map_or(Join::Keep, Join::Network),
