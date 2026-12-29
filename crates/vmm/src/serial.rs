@@ -3,7 +3,7 @@
 //! `com.redhat.spice.0`, carries the SPICE VDAgent protocol for the clipboard and files, and is only
 //! announced with a clipboard. Port 1 connects the QEMU guest agent.
 use crate::{
-    agent::{self, Agent, Reclaim},
+    agent::{self, Agent, AgentSession, Reclaim, Wake},
     ioapic::InterruptSink,
     machine::Ram,
     pci::extract,
@@ -37,7 +37,8 @@ const NEEDS_RESET: u8 = 64;
 const FAILED: u8 = 128;
 
 const MAX_QUEUE: u16 = 128;
-const MAX_INDIRECT: usize = 512;
+/// Enough for the longest chain in single pages.
+const MAX_INDIRECT: usize = MAX_AGENT_CHAIN >> 12;
 const NUM_QUEUES: usize = 6;
 const CTRL_RX: usize = 2;
 const CTRL_TX: usize = 3;
@@ -50,6 +51,9 @@ const PORT_RX: [usize; NUM_PORTS] = [0, 4];
 const PORT_TX: [usize; NUM_PORTS] = [1, 5];
 
 const MAX_TX_CHAIN: usize = 1 << 20;
+/// Windows sends each reply of the agent at once, and the output of a command
+/// can take 43 MiB.
+const MAX_AGENT_CHAIN: usize = 64 << 20;
 const MAX_RX_CHAIN: usize = 1 << 20;
 const MAX_RX_BUFFER: usize = 20 << 20;
 /// More of a file follows once less than this is waiting for the guest.
@@ -516,6 +520,11 @@ impl Transport {
             return Ok(());
         }
         let allow_indirect = self.features & INDIRECT_DESC != 0;
+        // The agent takes all data at once, but the clipboard has a queue.
+        let largest = match port {
+            AGENT => MAX_AGENT_CHAIN,
+            _ => MAX_TX_CHAIN,
+        };
         let avail_idx = ram.load_index(q.avail + 2)?;
         let pending = avail_idx.wrapping_sub(q.last);
         ensure!(pending <= q.size, "virtio-console port_tx overflow");
@@ -523,7 +532,7 @@ impl Transport {
         for _ in 0..pending {
             let slot = u64::from(q.last) % u64::from(q.size);
             let head = u16::from_le_bytes(ram.read(q.avail + 4 + 2 * slot)?);
-            let chain = q.chain(ram, head, allow_indirect, MAX_TX_CHAIN, 0)?;
+            let chain = q.chain(ram, head, allow_indirect, largest, 0)?;
             if self.ports[port].open && !chain.read.is_empty() {
                 if port == AGENT {
                     let next = self.agent.receive(&chain.read);
@@ -614,6 +623,9 @@ impl Transport {
         sink: &dyn InterruptSink,
     ) -> Result<()> {
         self.receive();
+        if !self.driver_ok() || !self.ports[AGENT].open {
+            self.agent.refuse_calls(agent::NOT_RUNNING);
+        }
         if !self.driver_ok() {
             return Ok(());
         }
@@ -783,6 +795,17 @@ impl Serial {
             pci,
             state: Transport::new(backend, paused),
         }
+    }
+
+    /// Let other threads call the guest agent. `wake` has to lead to `poll`.
+    pub(crate) fn connect_agent(&mut self, session: AgentSession, wake: Wake) {
+        self.state.agent.connect(session, wake);
+    }
+
+    /// The guest stood still for a while and goes on now.
+    pub fn continued(&mut self) {
+        self.state.agent.restart_clock();
+        self.state.agent.correct_clock();
     }
 
     /// Ask the guest agent to discard unused blocks of the disk.
@@ -1177,7 +1200,7 @@ mod tests {
             dev.state.set_open(AGENT, true);
             assert!(dev.state.agent.poll().is_some());
         }
-        let command = dev.state.agent.receive(b"\xff{\"return\": 1}\n").unwrap();
+        let command = dev.state.agent.receive(b"\xff{\"return\": 2}\n").unwrap();
         assert!(command.starts_with(b"{\"execute\":\"guest-set-time\""));
         assert!(dev.agent_answered());
         dev.state.reset();
@@ -1249,6 +1272,31 @@ mod tests {
         dev.io(&ram, NOTIFY, 2, Some(PORT_TX[AGENT] as u32), &sink);
         let set = text(&ram, PORT_RX[AGENT], 1, 0x50100);
         assert!(set.starts_with(b"{\"execute\":\"guest-set-time\""));
+    }
+
+    #[test]
+    fn the_agent_can_send_a_large_reply_at_once() {
+        for (port, valid) in [(AGENT, true), (CLIPBOARD, false)] {
+            let ram = Ram::new(4 << 20).unwrap();
+            let sink = crate::ioapic::TestSink::new();
+            let mut dev = Serial::new(None, Default::default());
+            configure(&mut dev, &ram);
+            dev.state.set_open(port, true);
+            // 43 MiB in single pages, which are all the same one here.
+            let (table, pages) = (0x100000, 11_000u16);
+            for i in 0..pages {
+                let last = i + 1 == pages;
+                put_desc(&ram, table, i, 0x60000, 4096, u16::from(!last));
+                ram.put(table + 16 * u64::from(i) + 14, &(i + 1).to_le_bytes())
+                    .unwrap();
+            }
+            let queue = PORT_TX[port];
+            put_desc(&ram, q_base(queue), 0, table, 16 * u32::from(pages), 4);
+            post_avail(&ram, queue, 0);
+            dev.io(&ram, NOTIFY, 2, Some(queue as u32), &sink);
+            let used = ram.load_index(q_base(queue) + 0x2002).unwrap();
+            assert_eq!(used, u16::from(valid));
+        }
     }
 
     #[test]

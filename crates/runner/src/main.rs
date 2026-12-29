@@ -12,8 +12,8 @@ use bluevm_core::{
     control::{self, Action, CopyStatus, MemoryStatus, Request},
 };
 use bluevm_vmm::{
-    CursorUpdate, DisplayState, Exit, FileSession, Input, LiveSnapshot, MemoryReclaim, Microphone,
-    MicrophoneState, NoPicture, Reclaim, Rect, Started,
+    CursorUpdate, DisplayState, Exit, FileSession, GuestSession, Input, LiveSnapshot,
+    MemoryReclaim, Microphone, MicrophoneState, NoPicture, Reclaim, Rect, Started,
 };
 use bytes::Bytes;
 use std::{
@@ -151,6 +151,7 @@ struct Shared {
     clipboard: ClipboardMode,
     clipboard_paused: Arc<AtomicBool>,
     files: FileSession,
+    guest: GuestSession,
     /// Why the console could not copy what the user dropped, and since when.
     refused: Mutex<Option<(String, Instant)>>,
     /// The last job whose result the user has closed.
@@ -428,6 +429,8 @@ impl Shared {
             Action::SnapshotStatus => return self.snapshot_status(),
             Action::CopyStatus => return self.files.status().0.encode(),
             Action::CancelCopy => self.files.cancel(),
+            Action::CopyOutStatus => return self.guest.copy_status().encode(),
+            Action::CancelCopyOut => self.guest.cancel_copy(),
             Action::ReclaimMemory => self.reclaim_memory()?,
             Action::MemoryStatus => return self.memory_status().encode(),
             Action::Preview => {
@@ -502,6 +505,7 @@ fn run() -> Result<()> {
         clipboard: lease.vm.clipboard,
         clipboard_paused: Arc::new(AtomicBool::new(false)),
         files: FileSession::new(lease.vm.clipboard, lease.vm.windows.is_some()),
+        guest: GuestSession::new(lease.vm.windows.is_some()),
         refused: Default::default(),
         closed_job: 0.into(),
         display: DisplayState {
@@ -548,6 +552,22 @@ fn run() -> Result<()> {
                 let job = handler.files.add(files, false)?;
                 Ok(job.to_le_bytes().to_vec())
             }
+            Request::CopyOut(files) => {
+                handler.check_ready()?;
+                Ok(handler.guest.copy(files)?.to_le_bytes().to_vec())
+            }
+            Request::Exec(command) => {
+                handler.check_ready()?;
+                Ok(handler.guest.exec(command)?.to_le_bytes().to_vec())
+            }
+            Request::ExecResult(id) => {
+                let result = handler.guest.exec_result(id)?;
+                Ok(result.map(|r| r.encode()).unwrap_or_default())
+            }
+            Request::CancelExec(id) => {
+                handler.guest.cancel_exec(id);
+                Ok(Vec::new())
+            }
             Request::Edit(edit) => {
                 let live = target.get().context("still booting")?;
                 let name = match &edit {
@@ -592,6 +612,7 @@ fn run() -> Result<()> {
                 &lease.vm,
                 worker.clipboard_paused.clone(),
                 worker.files.clone(),
+                &worker.guest,
             );
             let live = live.get_or_init(|| Live {
                 lease: Mutex::new(lease),
@@ -665,6 +686,7 @@ fn run() -> Result<()> {
         } else {
             result
         };
+        worker.guest.finish();
         // Close the control pipe before releasing the VM lease, even if
         // the console is still exiting when the next start arrives.
         drop(runtime);
@@ -741,6 +763,7 @@ mod tests {
                 clipboard: ClipboardMode::Bidirectional,
                 clipboard_paused: Arc::new(AtomicBool::new(false)),
                 files: FileSession::new(ClipboardMode::Bidirectional, false),
+                guest: GuestSession::new(false),
                 refused: Default::default(),
                 closed_job: 0.into(),
                 display: DisplayState::default(),

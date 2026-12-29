@@ -1,7 +1,9 @@
 //! Windows host clipboard session and hidden `HWND_MESSAGE` listener thread
 //! bridging the Win32 clipboard to `virtio-console` + SPICE VDAgent.
 use crate::{
+    agent::AgentSession,
     files::{Copier, FileSession},
+    guest::GuestSession,
     serial::{ClipboardBackend, ClipboardCmd, ClipboardDone, Serial},
     vdagent::{
         CLIPBOARD_IMAGE_BMP, CLIPBOARD_IMAGE_PNG, CLIPBOARD_UTF8_TEXT, HostAction,
@@ -61,19 +63,27 @@ pub struct ClipboardSession {
     mode: ClipboardMode,
     paused: Arc<AtomicBool>,
     files: FileSession,
+    agent: AgentSession,
 }
 
 impl ClipboardSession {
-    pub fn new(vm: &Vm, paused: Arc<AtomicBool>, files: FileSession) -> Self {
+    pub fn new(vm: &Vm, paused: Arc<AtomicBool>, files: FileSession, guest: &GuestSession) -> Self {
         Self {
             mode: vm.clipboard,
             paused,
             files,
+            agent: guest.agent(),
         }
     }
 
     /// The guest agent needs this device even without a clipboard.
     pub(crate) fn device(&self, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Serial> {
+        let mut device = self.clipboard(wake.clone())?;
+        device.connect_agent(self.agent.clone(), wake);
+        Ok(device)
+    }
+
+    fn clipboard(&self, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Serial> {
         if !self.mode.is_enabled() {
             return Ok(Serial::new(None, self.paused.clone()));
         }

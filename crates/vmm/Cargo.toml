@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 async-channel.workspace = true
+base64.workspace = true
 bluevm-core.workspace = true
 consomme.workspace = true
 crc32c.workspace = true

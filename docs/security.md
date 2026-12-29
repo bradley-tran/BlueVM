@@ -19,7 +19,7 @@ What they do not protect against:
 - **An administrator of the guest can change the Secure Boot keys.** On a PC, a protected mode of the processor prevents that. Windows Hypervisor Platform does not have it.
 - **Nobody can check from outside that the TPM is real.** It has no certificate of a manufacturer, so remote attestation fails.
 - **Restoring a snapshot also takes the TPM back**, including its counters against guessed passwords.
-- **Programs under your Windows account** can open the files of your VMs and read the memory of a running one.
+- **Programs under your Windows account** can open the files of your VMs and read the memory of a running one. They can also [run commands](commands.md) in it.
 
 **v0.22 and older stop listing the whole library once it contains a VM with a TPM or Secure Boot.** From v0.23 on, BlueVM lists a VM that it cannot read with a note instead, and the others keep working.
 

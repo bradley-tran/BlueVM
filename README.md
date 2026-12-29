@@ -37,8 +37,9 @@ Upgrade all three executables together. VMs from v0.1–v0.7 keep their Debian p
 | [Clone and back up](docs/clone-and-back-up.md) | Copy a VM, export it into one file and import it on another PC |
 | [Disk and memory](docs/disk-and-memory.md) | Enlarge the disk, use the DVD drive, choose processors and RAM, and give unused disk space and RAM back to Windows |
 | [Display and sound](docs/display-and-sound.md) | Display adapters, resolution and scaling, audio and the microphone |
-| [Clipboard and files](docs/clipboard-and-files.md) | Share the clipboard, copy files into the guest and share folders |
-| [Networking](docs/networking.md) | NAT, port forwards, SSH and networks between VMs |
+| [Clipboard and files](docs/clipboard-and-files.md) | Share the clipboard, copy files into and out of the guest, and share folders |
+| [Commands](docs/commands.md) | Run a command in the guest from a script on Windows |
+| [Networking](docs/networking.md) | NAT, port forwards for the PC and the LAN, SSH and networks between VMs |
 | [Development](docs/development.md) | Build BlueVM, how it works inside, and its tests |
 
 ## CLI
@@ -58,7 +59,11 @@ Use a name or UUID. Run `bluevm --help` for options. Add `--json` for machine-re
 .\bluevm.exe restart Debian
 .\bluevm.exe suspend Debian
 .\bluevm.exe forward add Debian 2222:22
+.\bluevm.exe forward add Debian lan:8080:80
 .\bluevm.exe network Debian nat --join lab
+.\bluevm.exe copy Debian .\report.pdf
+.\bluevm.exe copy Debian:/home/me/report.pdf .
+.\bluevm.exe exec Debian -- systemctl status ssh
 .\bluevm.exe reclaim Debian
 .\bluevm.exe reclaim Debian --memory
 .\bluevm.exe rename Debian Work
@@ -77,9 +82,9 @@ You can rename a VM at any time with `rename`, or in **Settings** while it is ru
 ## Limits and troubleshooting
 
 - BlueVM boots Linux, directly or with [UEFI firmware](docs/linux-guests.md#uefi-firmware), and [Windows 11](docs/windows-guests.md), with a `virtio-gpu` 2D display (or optional fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices.
-- Guests other than Linux and Windows, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), choosing a certain audio device of the host, copying files from the guest to Windows by drag-and-drop, rich-text/HTML clipboard transfers and USB are outside v0.27.
+- Guests other than Linux and Windows, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), choosing a certain audio device of the host, copying files from the guest to Windows by drag-and-drop, rich-text/HTML clipboard transfers and USB are outside v0.28.
 - All 1–8 vCPU guests require WHP Local APIC (`xAPIC`) emulation. BlueVM provides a 24-pin Intel `82093AA` I/O APIC (`0xfec0_0000`), ACPI `DSDT` `_PRT` INTx routing (GSIs 16–23), and per-device MSI-X vectors across all vCPUs. All Virtio devices use the modern Virtio 1.0 PCI transport, including multi-queue `virtio-blk` (`1af4:1042`, one queue and vector per vCPU on `/dev/vda`), `virtio-net` (`1af4:1041`, split RX/TX vectors), and `virtio-rng` (`1af4:1044`, host entropy via Windows `BCryptGenRandom`). CPU hotplug and affinity controls are unavailable.
-- Networking supports IPv4 NAT, local TCP and UDP forwards, and [networks between the VMs](docs/networking.md#networks-between-vms) of one PC. IPv6 and bridging to the LAN are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
+- Networking supports IPv4 NAT, TCP and UDP forwards from the PC or the [LAN](docs/networking.md#open-a-forward-for-the-lan), and [networks between the VMs](docs/networking.md#networks-between-vms) of one PC. IPv6 and bridging to the LAN are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. [Export](docs/clone-and-back-up.md#back-up-and-move-a-vm) important VMs regularly.
 - A first boot can take several minutes on slower hosts. If the display stays blank, check `serial.log` and `last-error.txt` in the directory reported by `info`. Set `RUST_LOG=info` before starting for more detail in `runner.log`.
 - The default library is `%LOCALAPPDATA%\BlueVM\VMs\<uuid>`. Set `BLUEVM_HOME` in both clients to use a different parent of `VMs`. Deletion and all settings except the name, port forwards, shared folders, the disc and **Resume after sign-in** require a stopped VM. Windows releases the runner's file locks on process exit.

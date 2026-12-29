@@ -80,6 +80,17 @@ fn make_absolute(path: &mut PathBuf) -> Result<()> {
 }
 
 impl Edit {
+    /// Whether this opens a port for the LAN.
+    pub(crate) fn has_lan_forward(&self) -> bool {
+        let forwards = match self {
+            Self::Replace { forwards, .. } => forwards,
+            Self::Network { forwards, .. } => forwards.as_deref().unwrap_or_default(),
+            Self::AddForward(rule) => std::slice::from_ref(rule),
+            _ => &[],
+        };
+        forwards.iter().any(|rule| rule.lan)
+    }
+
     /// Whether the saved state of a suspended VM does not notice this.
     fn suits_suspended(&self) -> bool {
         matches!(
@@ -138,9 +149,16 @@ impl Vm {
                     vm.network.forwards = forwards;
                 }
             }
-            Edit::AddForward(rule) => vm.network.forwards.push(rule),
+            Edit::AddForward(rule) => {
+                let forwards = &mut vm.network.forwards;
+                match forwards.iter_mut().find(|f| f.same_ports(&rule)) {
+                    // Only who can use it changes.
+                    Some(old) if old.lan != rule.lan => *old = rule,
+                    _ => forwards.push(rule),
+                }
+            }
             Edit::RemoveForward(rule) => {
-                vm.network.forwards.retain(|f| *f != rule);
+                vm.network.forwards.retain(|f| !f.same_ports(&rule));
                 ensure!(vm.network != self.network, "no forward {rule}");
             }
             Edit::AddShare(share) => vm.shares.push(share),
@@ -282,6 +300,16 @@ mod tests {
         let vm = vm.edited(Edit::AddForward(dns), &dir)?;
         assert_eq!(vm.network.forwards, [ssh, dns]);
         assert!(vm.edited(Edit::AddForward(ssh), &dir).is_err());
+        // The same ports for others, and back.
+        let lan: Forward = "lan:2222:22".parse()?;
+        let shared = vm.edited(Edit::AddForward(lan), &dir)?;
+        assert_eq!(shared.network.forwards, [lan, dns]);
+        assert!(shared.edited(Edit::AddForward(lan), &dir).is_err());
+        let back = shared.edited(Edit::AddForward(ssh), &dir)?;
+        assert_eq!(back.network, vm.network);
+        let without = shared.edited(Edit::RemoveForward(ssh), &dir)?;
+        assert_eq!(without.network.forwards, [dns]);
+        assert!(!Edit::AddForward(ssh).has_lan_forward());
         // The protocol belongs to the rule.
         let tcp = Forward {
             protocol: crate::Protocol::Tcp,

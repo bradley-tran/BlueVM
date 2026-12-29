@@ -1,7 +1,12 @@
-//! Exporting a VM to a file, and importing one, with the progress that clones
-//! also use.
+//! Exporting a VM to a file, importing one, and copying files out of a guest,
+//! with the progress that clones also use.
 use super::*;
-use bluevm_core::{EXTENSION, ExportFile, InventoryError, Progress};
+use bluevm_core::{EXTENSION, ExportFile, InventoryError, Progress, control::CopyOut};
+use std::os::windows::ffi::OsStringExt;
+use windows_sys::Win32::{
+    System::Com::CoTaskMemFree,
+    UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum JobKind {
@@ -9,6 +14,7 @@ pub(super) enum JobKind {
     Export,
     Import,
     Check,
+    CopyOut,
 }
 impl JobKind {
     pub(super) fn title(self) -> &'static str {
@@ -17,6 +23,7 @@ impl JobKind {
             Self::Export => "Exporting virtual machine",
             Self::Import => "Importing virtual machine",
             Self::Check => "Checking exported file",
+            Self::CopyOut => "Copying from the guest",
         }
     }
     /// The question before the window closes, and how to decline it.
@@ -26,6 +33,7 @@ impl JobKind {
             Self::Export => ("Cancel this export and close BlueVM?", "Keep exporting"),
             Self::Import => ("Cancel this import and close BlueVM?", "Keep importing"),
             Self::Check => ("Cancel this check and close BlueVM?", "Keep checking"),
+            Self::CopyOut => ("Cancel this copy and close BlueVM?", "Keep copying"),
         }
     }
     fn canceled(self) -> &'static str {
@@ -34,6 +42,7 @@ impl JobKind {
             Self::Export => "Export canceled.",
             Self::Import => "Import canceled.",
             Self::Check => "Check canceled.",
+            Self::CopyOut => "Copy canceled. Files that are complete stay in the folder.",
         }
     }
 }
@@ -83,10 +92,41 @@ pub(super) enum End {
     Taken(String),
 }
 
-/// What the user enters on both pages.
+/// The folder for downloads, which can be on another drive.
+pub(super) fn downloads() -> String {
+    let mut path = std::ptr::null_mut();
+    // SAFETY: the output is writable. Windows allocates a path that ends with a
+    // zero, and wants it back also after an error.
+    unsafe {
+        let null = std::ptr::null_mut();
+        let found = SHGetKnownFolderPath(&FOLDERID_Downloads, 0, null, &mut path) == 0;
+        let mut text = String::new();
+        if found {
+            let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+            let wide = std::slice::from_raw_parts(path, len);
+            text = std::ffi::OsString::from_wide(wide)
+                .into_string()
+                .unwrap_or_default();
+        }
+        CoTaskMemFree(path.cast());
+        text
+    }
+}
+
+/// A path as the user means it. Windows and file managers add quotes.
+fn unquoted(path: &str) -> &str {
+    let path = path.trim();
+    let quoted = |quote| path.strip_prefix(quote)?.strip_suffix(quote);
+    quoted('"').or_else(|| quoted('\'')).unwrap_or(path)
+}
+
+/// What the user enters on these pages.
 #[derive(Clone, Default)]
 pub(super) struct Draft {
+    /// In the guest, if files come from there.
     pub path: String,
+    /// Where files from the guest go.
+    pub folder: String,
     /// The dialog of Windows has already asked about replacing this file.
     replace: Option<String>,
     password: String,
@@ -116,6 +156,8 @@ pub(super) enum Edit {
     Repeat(Secret),
     NoPassword(bool),
     Name(String),
+    Folder(String),
+    PickedFolder(Option<PathBuf>),
     Pick,
     /// The user has chosen this file for an export.
     Target(Option<PathBuf>),
@@ -201,6 +243,17 @@ impl App {
             Edit::Repeat(text) => draft.repeat = text.0,
             Edit::NoPassword(on) => draft.no_password = on,
             Edit::Name(name) => draft.name = name,
+            Edit::Folder(folder) => draft.folder = folder,
+            Edit::PickedFolder(Some(folder)) => draft.folder = folder.display().to_string(),
+            Edit::Pick if self.page == Page::CopyOut => {
+                return Task::perform(
+                    async {
+                        let dialog = rfd::AsyncFileDialog::new();
+                        dialog.pick_folder().await.map(|f| f.path().to_owned())
+                    },
+                    |folder| Msg::Transfer(Edit::PickedFolder(folder)),
+                );
+            }
             Edit::Pick if self.page == Page::Import => {
                 return Task::perform(
                     async {
@@ -246,9 +299,13 @@ impl App {
                 );
             }
             Edit::Submit if self.page == Page::Import => return self.start_import(false),
+            Edit::Submit if self.page == Page::CopyOut => return self.start_copy_out(),
             Edit::Submit => return self.start_export(),
             Edit::Check => return self.start_import(true),
-            Edit::Opened(..) | Edit::Warning(..) | Edit::Target(None) => (),
+            Edit::Opened(..)
+            | Edit::Warning(..)
+            | Edit::Target(None)
+            | Edit::PickedFolder(None) => (),
         }
         Task::none()
     }
@@ -295,6 +352,44 @@ impl App {
             let bytes = lib.export(vm.id, &path, password.as_deref(), replace, report)?;
             let size = bluevm_core::size_label(bytes);
             let note = format!("Exported “{}” to {}  ({size}).", vm.name, path.display());
+            Ok(End::Done(vm.id, note))
+        })
+    }
+
+    pub(super) fn copy_out_ready(&self) -> bool {
+        let running = self.selected().is_some_and(|i| i.state == State::Running);
+        let filled = |text: &str| !unquoted(text).is_empty();
+        running && filled(&self.draft.path) && filled(&self.draft.folder)
+    }
+
+    fn start_copy_out(&mut self) -> Task<Msg> {
+        if !self.copy_out_ready() {
+            return Task::none();
+        }
+        let vm = self.selected().unwrap().vm.clone();
+        self.folder.clone_from(&self.draft.folder);
+        let files = CopyOut {
+            paths: vec![unquoted(&self.draft.path).into()],
+            folder: unquoted(&self.draft.folder).into(),
+        };
+        let job = Job::new(JobKind::CopyOut, vm.name.clone(), 0);
+        self.start(job, move |lib, job| {
+            anyhow::ensure!(files.folder.is_absolute(), "Choose a folder on this PC.");
+            let copy = control::copy_out(lib, vm.id, &files, |progress| job.report(progress));
+            let done = tokio::runtime::Handle::current().block_on(copy);
+            if done.is_err() && job.cancel.load(Ordering::Relaxed) {
+                return Err(InventoryError::Canceled.into());
+            }
+            let done = done?;
+            let count = match done.done_files {
+                1 => "1 file".into(),
+                n => format!("{n} files"),
+            };
+            let target = done.target.as_ref().unwrap_or(&files.folder).display();
+            let mut note = format!("Copied {count} to {target}.");
+            if let Some(skipped) = done.skipped_note() {
+                note += &format!(" {skipped}.");
+            }
             Ok(End::Done(vm.id, note))
         })
     }
@@ -526,6 +621,61 @@ mod pages {
             self.page("Export virtual machine", body.into(), submit.into())
         }
 
+        pub(crate) fn copy_out_view(&self) -> Ui<'_> {
+            let Some(item) = self.selected() else {
+                return welcome();
+            };
+            let windows = item.vm.windows.is_some();
+            let (example, user) = match windows {
+                true => (r"C:\Users\me\Documents\report.pdf", "SYSTEM"),
+                false => ("/home/me/Documents/report.pdf", "root"),
+            };
+            let guest = column![
+                text_input(example, &self.draft.path)
+                    .on_input(|path| edit(Edit::Path(path)))
+                    .on_submit(edit(Edit::Submit))
+                    .size(15)
+                    .padding(8),
+                hint("The whole path of a file or folder. Links, devices and pipes are left out."),
+            ]
+            .spacing(9);
+            let folder = column![
+                row![
+                    text_input("Path to folder", &self.draft.folder)
+                        .on_input(|folder| edit(Edit::Folder(folder)))
+                        .on_submit(edit(Edit::Submit))
+                        .size(15)
+                        .padding(8),
+                    action("Browse…", edit(Edit::Pick)).style(outline)
+                ]
+                .spacing(10),
+                hint("Nothing in this folder is replaced. A name that is taken gets a number."),
+            ]
+            .spacing(9);
+            let mut about = column![hint(format!(
+                "The guest agent reads the files as {user}, so it also reaches those of other users."
+            ))]
+            .spacing(7);
+            if !windows {
+                about = about.push(hint("The guest needs the package qemu-guest-agent."));
+            }
+            let mut body = column![
+                value("VM", &item.vm.name),
+                section('\u{e8a5}', "In the guest", guest),
+                section('\u{e8b7}', "Folder on this PC", folder),
+                section('\u{e946}', "What happens", about)
+            ]
+            .spacing(12);
+            if item.state != State::Running {
+                let note = "The VM is not running.";
+                body = body.push(text(note).size(13).style(text::danger));
+            }
+            let ready = self.copy_out_ready() && !self.pending;
+            let submit = action("Copy", edit(Edit::Submit))
+                .on_press_maybe(ready.then_some(edit(Edit::Submit)));
+            self.page("Copy from the guest", body.into(), submit.into())
+        }
+
         pub(crate) fn import_view(&self) -> Ui<'_> {
             let draft = &self.draft;
             let mut contents = column![label("File"), self.path_field()].spacing(9);
@@ -590,6 +740,21 @@ mod pages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_lose_their_quotes() {
+        for (text, expected) in [
+            (r#" "C:\a b" "#, r"C:\a b"),
+            ("'/home/me/a'", "/home/me/a"),
+            ("/home/me/\"a", "/home/me/\"a"),
+            ("\"", "\""),
+            (" ", ""),
+        ] {
+            assert_eq!(unquoted(text), expected);
+        }
+        let folder = downloads();
+        assert!(std::path::Path::new(&folder).is_absolute(), "{folder}");
+    }
 
     #[test]
     fn only_a_confirmed_file_is_replaced() {

@@ -102,7 +102,7 @@ fn stopped_vm_changes_from_the_next_start() -> Result<()> {
     let home = tempfile::tempdir()?;
     let home = home.path();
     let (lib, id) = library(home)?;
-    let udp = json!({"protocol": "udp", "host": 5353, "guest": 53, "active": false});
+    let udp = json!({"protocol": "udp", "host": 5353, "guest": 53, "lan": false, "active": false});
     assert_eq!(
         answer(home, &["forward", "add", "debian", "5353:53/udp"])?,
         udp

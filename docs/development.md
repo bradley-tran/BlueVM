@@ -15,7 +15,7 @@ cargo test --workspace --locked
 
 The GUI and CLI start the `bluevm-runner.exe` beside them. After changing VM code, run `cargo build --workspace --locked` and start the VM again. Running `cargo run -p bluevm-gui` alone can leave an older runner in place. The debug profile optimizes the virtual machine monitor while keeping debug assertions enabled.
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.27.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.28.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
 ## UEFI firmware
 
@@ -104,6 +104,25 @@ To measure the links without guests, run `cargo test --release --locked -p bluev
 - **Flow control:** more data only follows once less than 128 KiB wait in the serial port (`serial.rs`), so the clipboard gets its turn between whole messages. A thread for each file reads two parts ahead, so a slow drive does not hold up anything.
 - **Names:** the Linux agent reads the offer with GLib, which needs `\s` for a space at the start of a name. The Windows agent takes everything literally.
 - **Interruptions:** the saved state contains the number of the transfer. After a resume or restore, BlueVM cancels it, and the agent deletes the incomplete file. Each file gets a random number, so a restored guest never takes data of another one.
+
+## Files out of the guest, and commands
+
+Both use the QEMU guest agent. `agent.rs` in `crates/vmm/src` sends its commands one after the other and passes on each reply as it is. `guest.rs` has the jobs, each on a thread of its own, which wait for these replies and decode them, so no vCPU waits for a job. The control protocol in `crates/core/src/control.rs` starts a job, asks for its state and cancels it.
+
+- **Nothing from the guest is trusted.** A path from the guest only counts if the folder that contains it was listed before, and each name becomes a plain name on Windows. Every reply has a largest size.
+- **List first, then open.** Opening a named pipe would stop the agent for good. Linux lists with `find`, and Windows with a PowerShell script that writes the same format.
+- **Windows drops long replies.** Its serial driver takes a reply in up to 128 pieces of memory. If it needs more, the agent believes that the reply was sent, but nothing arrives. How many it needs depends on the free memory, so a too large reply works most of the time. Read files in parts of `PART_WINDOWS` there, and let scripts write to a file instead of stdout.
+- **Windows sends a reply as one chain**, which can be longer than 1 MiB. `serial.rs` disables a queue whose chain is too long, and Windows then hangs when it shuts down.
+- **Snapshots:** a restored guest can still send the rest of an old reply. The agent code skips data of any size until its `guest-sync-delimited` is answered. The time that a snapshot pauses the guest does not count toward the time limits.
+- **Ending a command:** Linux commands start through `setsid`, so that `kill -TERM -<pid>` reaches all programs. `dash` refuses the form `kill -TERM -- -<pid>`. Windows uses `taskkill /T`.
+
+To test this, copy a file of 5 GiB, a folder with 10,000 files, and names such as `CON`, `a:b` and `dot.` out of Debian and Windows, and compare SHA-256. Take a snapshot during the copy and restore it. Then check the clock and **Reclaim space**, which use the same agent.
+
+## Forwards for the LAN
+
+A forward listens on `127.0.0.1` or on `0.0.0.0`. Windows does not let a program listen on both for the same port, so `net.rs` closes the old listener before it opens the new one. `Prepared` holds what is closed and opens it again if another part of the change fails. Unit tests use `127.0.0.2` in place of `0.0.0.0`, because Windows Firewall would ask about each test program.
+
+Connections from the PC to its own LAN address do not pass through Windows Firewall. Test with another device.
 
 ## Microphone
 

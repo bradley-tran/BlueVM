@@ -283,10 +283,12 @@ impl App {
         let name = |name: String| text(name).font(strong()).size(15).width(Fill);
         for item in items {
             let working = self.selection == Some(item.vm.id)
-                && self
-                    .job
-                    .as_ref()
-                    .is_some_and(|job| matches!(job.kind, JobKind::Clone | JobKind::Export));
+                && self.job.as_ref().is_some_and(|job| {
+                    matches!(
+                        job.kind,
+                        JobKind::Clone | JobKind::Export | JobKind::CopyOut
+                    )
+                });
             let image = item.vm.installer_id.image();
             let about = column![
                 name(item.vm.name.clone()),
@@ -412,6 +414,7 @@ impl App {
             _ if let Some(job) = &self.job => self.progress(job),
             Page::Export => self.export_view(),
             Page::Import => self.import_view(),
+            Page::CopyOut => self.copy_out_view(),
             Page::Create | Page::Edit | Page::EditRunning | Page::Clone(_) => self.form_view(),
             Page::Delete | Page::Force | Page::Discard => self.confirm(),
             Page::Snapshots | Page::Restore(_) | Page::DeleteSnapshot(_) | Page::Compact => {
@@ -689,6 +692,9 @@ impl App {
                         }),
                         (item.state == State::Stopped && !self.pending).then(|| {
                             action("Export", Msg::Navigate(Page::Export)).style(outline)
+                        }),
+                        (item.state == State::Running && !self.pending).then(|| {
+                            action("Copy from guest", Msg::Navigate(Page::CopyOut)).style(outline)
                         }),
                         (item.state == State::Running && !self.pending).then(|| {
                             action("Reclaim space", Msg::Control(Action::Reclaim)).style(outline)
@@ -1599,7 +1605,7 @@ impl App {
         let mut net = if running {
             let about = match f.mode {
                 NetworkMode::Nat | NetworkMode::Private => {
-                    "Programs on this PC reach the guest at 127.0.0.1. Open TCP connections continue without their forward."
+                    "Programs on this PC reach the guest at 127.0.0.1, and other devices only if a port is open for the LAN. Open TCP connections continue without their forward."
                 }
                 NetworkMode::Off => "This VM has no network adapter, so forwards have no effect.",
             };
@@ -1616,8 +1622,9 @@ impl App {
             net = net.push(
                 row![
                     container(label("Protocol")).width(90),
-                    container(label("Host port · 127.0.0.1")).width(Fill),
+                    container(label("Host port")).width(Fill),
                     container(label("Guest port")).width(Fill),
+                    container(label("Open for LAN")).width(110),
                     space().width(90)
                 ]
                 .spacing(10),
@@ -1640,6 +1647,8 @@ impl App {
                         .on_input(move |v| Msg::GuestPort(i, v))
                         .size(15)
                         .padding(8),
+                    container(checkbox(draft.lan).on_toggle(move |lan| Msg::ForwardLan(i, lan)))
+                        .width(110),
                     action("Remove", Msg::RemoveForward(i))
                         .style(button::text)
                         .width(90)
@@ -1647,6 +1656,9 @@ impl App {
                 .spacing(10)
                 .align_y(Center),
             )
+        }
+        if f.forwards.iter().any(|draft| draft.lan) {
+            net = net.push(hint(bluevm_core::LAN_NOTE));
         }
         if let Err(e) = f.network() {
             valid = false;

@@ -4,7 +4,7 @@
 //! another port than the client wrote to, and most clients ignore that. Here
 //! the answer goes out through the socket that received the question.
 use crate::net::NO_OFFLOAD;
-use bluevm_core::Forward;
+use bluevm_core::{Forward, SUBNET};
 use consomme::Client;
 use pal_async::{
     driver::Driver,
@@ -14,7 +14,7 @@ use pal_async::{
 use std::{
     collections::HashMap,
     io::{self, ErrorKind},
-    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -29,6 +29,9 @@ pub const PROTOCOL: u8 = 17;
 /// a limit it could write to any UDP port on Windows' loopback address.
 const ANSWER_TIME: Duration = Duration::from_secs(5 * 60);
 
+/// Anyone in the LAN can send packets, also with invented addresses.
+const MAX_CLIENTS: usize = 1024;
+
 /// Both ends of the virtual network, as in the NAT's own packets.
 pub struct Ends {
     pub gateway: ([u8; 6], Ipv4Addr),
@@ -38,8 +41,32 @@ pub struct Ends {
 struct Rule {
     forward: Forward,
     socket: PolledSocket<UdpSocket>,
-    /// Until when each client gets answers, by its port on 127.0.0.1.
-    clients: HashMap<u16, Instant>,
+    /// Until when each client gets answers, by its address and port.
+    clients: HashMap<(Ipv4Addr, u16), Instant>,
+}
+
+impl Rule {
+    /// The address of a client in the packets for the guest. Nothing if the
+    /// guest does not get this packet.
+    fn shown(&self, from: Ipv4Addr, gateway: Ipv4Addr) -> Option<Ipv4Addr> {
+        if from == Ipv4Addr::LOCALHOST {
+            return Some(gateway);
+        }
+        // The address of another VM, or of the gateway.
+        let is_virtual = from.octets()[..3] == SUBNET;
+        (self.forward.lan && !is_virtual && !from.is_multicast()).then_some(from)
+    }
+
+    fn remember(&mut self, client: (Ipv4Addr, u16)) {
+        let clients = &mut self.clients;
+        if clients.len() >= MAX_CLIENTS && !clients.contains_key(&client) {
+            let oldest = clients.iter().min_by_key(|(_, end)| **end);
+            if let Some(oldest) = oldest.map(|(client, _)| *client) {
+                clients.remove(&oldest);
+            }
+        }
+        clients.insert(client, Instant::now() + ANSWER_TIME);
+    }
 }
 
 pub struct Relay {
@@ -167,15 +194,15 @@ impl Relay {
                         break;
                     }
                 };
-                // The guest only sees the client's port, which is not unique
-                // across all loopback addresses.
-                if from.ip() != Ipv4Addr::LOCALHOST {
+                let IpAddr::V4(address) = from.ip() else {
                     continue;
-                }
-                rule.clients
-                    .insert(from.port(), Instant::now() + ANSWER_TIME);
+                };
+                let Some(shown) = rule.shown(address, self.ends.gateway.1) else {
+                    continue;
+                };
+                rule.remember((address, from.port()));
                 let datagram = Datagram {
-                    source: (self.ends.gateway.1, from.port()),
+                    source: (shown, from.port()),
                     target: (self.ends.guest.1, rule.forward.guest.get()),
                     payload: &buffer[..len],
                 };
@@ -194,9 +221,13 @@ impl Relay {
             return false;
         };
         let ((from, guest), (to, port)) = (datagram.source, datagram.target);
-        if (from, to) != (self.ends.guest.1, self.ends.gateway.1) {
+        if from != self.ends.guest.1 {
             return false;
         }
+        let client = match to == self.ends.gateway.1 {
+            true => (Ipv4Addr::LOCALHOST, port),
+            false => (to, port),
+        };
         let Some(rule) = self
             .rules
             .iter()
@@ -206,12 +237,12 @@ impl Relay {
         };
         if rule
             .clients
-            .get(&port)
+            .get(&client)
             .is_none_or(|&end| end < Instant::now())
         {
             return false;
         }
-        let client = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let client = SocketAddr::from(client);
         // As on any network, a packet can get lost.
         if let Err(error) = rule.socket.get().send_to(datagram.payload, client) {
             tracing::debug!(%error, rule = %rule.forward, "dropped UDP answer");
@@ -295,7 +326,7 @@ pub mod tests {
 
     impl Guest {
         /// Poll until `count` packets are there, or for a short while.
-        async fn wait(&mut self, relay: &mut Relay, count: usize) -> Vec<(u16, u16, Vec<u8>)> {
+        async fn frames(&mut self, relay: &mut Relay, count: usize) -> Vec<Vec<u8>> {
             let mut timer = PolledTimer::new(&self.driver);
             let end = Instant::now() + Duration::from_secs(if count == 0 { 0 } else { 5 });
             while self.frames.len() < count && Instant::now() < end {
@@ -310,7 +341,11 @@ pub mod tests {
                 })
                 .await;
             }
-            let frames = std::mem::take(&mut self.frames);
+            std::mem::take(&mut self.frames)
+        }
+
+        async fn wait(&mut self, relay: &mut Relay, count: usize) -> Vec<(u16, u16, Vec<u8>)> {
+            let frames = self.frames(relay, count).await;
             frames.iter().map(|frame| received(frame)).collect()
         }
     }
@@ -412,6 +447,81 @@ pub mod tests {
             assert!(!relay.send(&answer(53, port(&one), b"x")));
             drop(client()?);
             UdpSocket::bind(address)?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn devices_in_the_lan_have_their_own_address() -> Result<()> {
+        DefaultPool::run_with(async |driver: DefaultDriver| {
+            let mut guest = Guest {
+                driver: driver.clone(),
+                frames: Vec::new(),
+                room: 100,
+            };
+            let mut relay = Relay::new(Ends {
+                gateway: GATEWAY,
+                guest: GUEST,
+            });
+            let host = client()?;
+            let address = host.local_addr()?;
+            relay.open(&driver, "lan:5353:53/udp".parse()?, host)?;
+
+            // Two devices with the same port.
+            let two = Ipv4Addr::new(127, 0, 0, 2);
+            let three = Ipv4Addr::new(127, 0, 0, 3);
+            let first = UdpSocket::bind((two, 0))?;
+            let second = UdpSocket::bind((three, port(&first)))?;
+            let here = client()?;
+            let mut shown = Vec::new();
+            for socket in [&first, &second, &here] {
+                socket.set_read_timeout(Some(Duration::from_millis(500)))?;
+                socket.connect(address)?;
+                socket.send(b"question")?;
+                let frames = guest.frames(&mut relay, 1).await;
+                shown.push(Datagram::parse(&frames[0]).unwrap().source);
+            }
+            let expected = [
+                (two, port(&first)),
+                (three, port(&first)),
+                (GATEWAY.1, port(&here)),
+            ];
+            assert_eq!(shown, expected);
+            let reply = |to: (Ipv4Addr, u16), payload: &[u8]| {
+                let datagram = Datagram {
+                    source: (GUEST.1, 53),
+                    target: to,
+                    payload,
+                };
+                datagram.frame(GUEST.0, GATEWAY.0)
+            };
+            for (socket, (to, text)) in [&first, &second, &here]
+                .into_iter()
+                .zip(shown.into_iter().zip([b"1", b"2", b"3"]))
+            {
+                assert!(relay.send(&reply(to, text)));
+                assert_eq!(read(socket)?, text);
+            }
+            // Nobody has asked from there.
+            assert!(!relay.send(&reply((two, port(&here)), b"x")));
+            assert!(!relay.send(&reply((GATEWAY.1, port(&first)), b"x")));
+
+            let rule = &mut relay.rules[0];
+            let device = Ipv4Addr::new(192, 168, 1, 7);
+            assert_eq!(rule.shown(device, GATEWAY.1), Some(device));
+            for bad in [GATEWAY.1, GUEST.1, Ipv4Addr::new(224, 0, 0, 1)] {
+                assert_eq!(rule.shown(bad, GATEWAY.1), None);
+            }
+            // Many clients only push out the one that was silent for longest.
+            for port in 0..2 * MAX_CLIENTS as u16 {
+                rule.remember((device, port));
+                rule.remember((two, 1));
+            }
+            assert_eq!(rule.clients.len(), MAX_CLIENTS);
+            assert!(rule.clients.contains_key(&(two, 1)));
+            assert!(!rule.clients.contains_key(&(device, 0)));
+            rule.forward.lan = false;
+            assert_eq!(rule.shown(device, GATEWAY.1), None);
             Ok(())
         })
     }

@@ -15,6 +15,7 @@ use std::{
 mod cloning;
 mod copy;
 mod disc;
+mod exec;
 mod forward;
 mod password;
 mod progress;
@@ -50,7 +51,7 @@ enum Command {
     /// Manage host–guest shared folders (mounted at /mnt/shared in Linux guests).
     #[command(subcommand)]
     Share(share::Command),
-    /// Manage port forwards from 127.0.0.1 to the guest.
+    /// Manage port forwards from this PC or the LAN to the guest.
     #[command(subcommand)]
     Forward(forward::Command),
     /// List supported installation images, download links and checksums.
@@ -109,8 +110,8 @@ enum Command {
         /// Put the VM in the network with this name, where VMs reach each other.
         #[arg(long, value_name = "NETWORK")]
         join: Option<String>,
-        /// Forward a localhost port. TCP unless it ends in /udp. Repeat for more ports.
-        #[arg(long, value_name = "HOST:GUEST[/udp]")]
+        /// Forward a port of this PC, or with lan: also for other devices. TCP unless it ends in /udp. Repeat for more ports.
+        #[arg(long, value_name = "[lan:]HOST:GUEST[/udp]")]
         forward: Vec<Forward>,
         /// Share a Windows directory read-only at /mnt/shared/<NAME>. Repeat for more folders.
         #[arg(long, value_name = "NAME=PATH")]
@@ -174,8 +175,8 @@ enum Command {
         /// Take the VM out of its network.
         #[arg(long, conflicts_with = "join")]
         leave: bool,
-        /// Replace all port forwards. TCP unless it ends in /udp. Repeat for more ports.
-        #[arg(long, value_name = "HOST:GUEST[/udp]")]
+        /// Replace all port forwards. With lan: in front, other devices can use a port too. TCP unless it ends in /udp. Repeat for more ports.
+        #[arg(long, value_name = "[lan:]HOST:GUEST[/udp]")]
         forward: Vec<Forward>,
         /// Remove all port forwards.
         #[arg(long, conflicts_with = "forward")]
@@ -194,14 +195,37 @@ enum Command {
     },
     /// Save a running VM's memory to disk and stop it. `start` resumes it.
     Suspend { name: String },
-    /// Copy files into a running guest, to its desktop or downloads.
+    /// Copy files into or out of a running guest
     ///
-    /// The guest needs the agent that also shares the clipboard, and the VM a
-    /// clipboard setting that allows Windows to guest.
+    /// bluevm copy Debian report.pdf photo.jpg
+    /// puts files on the guest's desktop or into its downloads. The guest needs
+    /// the agent that also shares the clipboard, and the VM a clipboard setting
+    /// that allows Windows to guest.
+    ///
+    /// bluevm copy Debian:/home/me/report.pdf .
+    /// gets files and folders into an existing folder on this PC. The guest needs
+    /// the package qemu-guest-agent, which Windows guests have already.
+    #[command(verbatim_doc_comment)]
     Copy {
+        /// The VM, or <VM>:<PATH> to copy out of the guest.
+        #[arg(value_name = "VM[:PATH]")]
         name: String,
+        /// The files, or the folder on this PC as the last one.
         #[arg(required = true)]
         files: Vec<PathBuf>,
+    },
+    /// Run a command in a running guest as root or SYSTEM, and return its exit code.
+    ///
+    /// The output arrives when the command has ended, up to 16 MiB, or about
+    /// 380 KB from a Windows guest. BlueVM returns 255 if it cannot run the command.
+    /// The guest needs the package qemu-guest-agent, which Windows guests have
+    /// already.
+    Exec {
+        name: String,
+        /// The command and its arguments. A shell only takes part if you name it,
+        /// as in: sh -c "df -h | tail -1"
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
     },
     /// Free the space on Windows that a running guest does not use anymore.
     Reclaim {
@@ -413,7 +437,8 @@ fn confirm(name: &str, canceled: &'static str) -> Result<()> {
     ensure!(input.trim() == name, canceled);
     Ok(())
 }
-async fn execute(args: Args) -> Result<()> {
+/// Returns the exit code.
+async fn execute(args: Args) -> Result<i32> {
     let json = args.json;
     if matches!(args.command, Command::Doctor) {
         let missing = control::doctor()?;
@@ -430,7 +455,7 @@ async fn execute(args: Args) -> Result<()> {
                 missing.as_deref().unwrap_or("Windows guests can run.")
             );
         }
-        return Ok(());
+        return Ok(0);
     }
     if matches!(args.command, Command::Images) {
         if json {
@@ -448,7 +473,7 @@ async fn execute(args: Args) -> Result<()> {
                 windows::DOWNLOAD_PAGE
             );
         }
-        return Ok(());
+        return Ok(0);
     }
     let lib = Library::open()?;
     match args.command {
@@ -672,6 +697,7 @@ async fn execute(args: Args) -> Result<()> {
         }
         Command::Info { name } => show(&lib, &lib.find(&name)?, json).await,
         Command::Copy { name, files } => copy::run(lib, name, files, json).await?,
+        Command::Exec { name, command } => return exec::run(lib, &name, &command, json).await,
         Command::Reclaim { name, memory: true } => {
             let vm = lib.find(&name)?;
             if !json {
@@ -804,22 +830,31 @@ async fn execute(args: Args) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(0)
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
     let args = Args::parse();
     let json = args.json;
+    let failure = match args.command {
+        // A command in the guest can also fail with 1.
+        Command::Exec { .. } => exec::FAILED.into(),
+        _ => std::process::ExitCode::FAILURE,
+    };
     bluevm_core::log_to(std::io::stderr);
-    if let Err(e) = execute(args).await {
-        if json {
-            eprintln!("{}", json!({"error":format!("{e:#}")}))
-        } else {
-            eprintln!("BlueVM: {e:#}")
+    match execute(args).await {
+        Ok(0) => std::process::ExitCode::SUCCESS,
+        // `ExitCode` has no room for the codes of Windows.
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            if json {
+                eprintln!("{}", json!({"error":format!("{e:#}")}))
+            } else {
+                eprintln!("BlueVM: {e:#}")
+            }
+            failure
         }
-        return std::process::ExitCode::FAILURE;
     }
-    std::process::ExitCode::SUCCESS
 }
 
 #[cfg(test)]

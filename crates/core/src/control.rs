@@ -20,7 +20,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use windows_sys::Win32::{
-    Foundation::LocalFree,
+    Foundation::{ERROR_PIPE_BUSY, LocalFree},
     Security::{Authorization::*, SECURITY_ATTRIBUTES},
     System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW},
 };
@@ -38,8 +38,19 @@ const SNAPSHOT: u8 = 10;
 /// Copy the files with these paths, a list as JSON, into the guest.
 const COPY: u8 = 12;
 const MAX_BODY: usize = 64 << 10;
+/// Copy files out of the guest. The body is a `CopyOut` as JSON.
+const COPY_OUT: u8 = 17;
+/// Run a command in the guest. The body is a list as JSON.
+const EXEC: u8 = 20;
+/// For the command with the number in the body.
+const EXEC_RESULT: u8 = 21;
+const CANCEL_EXEC: u8 = 22;
 /// Enough for a thousand files at any depth.
 const MAX_PATHS: usize = 1 << 20;
+/// The largest answer to an action, a preview.
+const MAX_ANSWER: usize = 320 * 180 * 4;
+/// What the guest agent keeps of each output of a command.
+pub const MAX_OUTPUT: usize = 16 << 20;
 /// What runners answer to a request from a later version.
 const UNKNOWN_ACTION: &str = "invalid action";
 const UNKNOWN_EDIT: &str = "the VM does not know this change";
@@ -65,6 +76,9 @@ pub enum Action {
     /// Answered with a `CopyStatus` as JSON.
     CopyStatus,
     CancelCopy,
+    /// The same for files on their way out of the guest.
+    CopyOutStatus,
+    CancelCopyOut,
     /// Return memory to Windows that the guest can do without.
     ReclaimMemory,
     /// Answered with a `MemoryStatus` as JSON.
@@ -107,12 +121,72 @@ pub struct CopyStatus {
     pub error: Option<String>,
     /// The error of the job before this one, if any.
     pub before: Option<String>,
+    /// Links and devices, which only stay out of copies from the guest.
+    #[serde(default)]
+    pub skipped: usize,
+    /// Where the first file or folder from the guest is now.
+    #[serde(default)]
+    pub target: Option<PathBuf>,
 }
 
 impl CopyStatus {
+    /// What to say about files that were left out.
+    pub fn skipped_note(&self) -> Option<String> {
+        match self.skipped {
+            0 => None,
+            1 => Some("1 link or device was left out".into()),
+            n => Some(format!("{n} links or devices were left out")),
+        }
+    }
+
     /// The answer to `Action::CopyStatus`.
     pub fn encode(&self) -> Result<Vec<u8>> {
         Ok(serde_json::to_vec(self)?)
+    }
+}
+
+/// What to copy out of a guest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopyOut {
+    /// Absolute paths in the guest.
+    pub paths: Vec<String>,
+    /// An existing folder on this PC.
+    pub folder: PathBuf,
+}
+
+/// How a command in the guest ended.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExecResult {
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// The output was longer than the guest agent can keep.
+    pub truncated: bool,
+}
+
+impl ExecResult {
+    /// The answer to `Request::ExecResult`, which is empty while the command
+    /// runs.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut answer = vec![self.truncated.into()];
+        answer.extend(self.exit_code.to_le_bytes());
+        answer.extend((self.stdout.len() as u32).to_le_bytes());
+        answer.extend(&self.stdout);
+        answer.extend(&self.stderr);
+        answer
+    }
+
+    fn decode(answer: &[u8]) -> Option<Self> {
+        let (&truncated, rest) = answer.split_first()?;
+        let (code, rest) = rest.split_first_chunk()?;
+        let (len, rest) = rest.split_first_chunk()?;
+        let (stdout, stderr) = rest.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+        Some(Self {
+            exit_code: i32::from_le_bytes(*code),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            truncated: truncated != 0,
+        })
     }
 }
 
@@ -125,6 +199,13 @@ pub enum Request {
     Snapshot(String),
     /// Copy these files into the guest. Answered with the number of the job.
     Copy(Vec<PathBuf>),
+    /// Copy files out of the guest. Answered with the number of the job.
+    CopyOut(CopyOut),
+    /// Run a command in the guest. Answered with its number.
+    Exec(Vec<String>),
+    /// Answered with an `ExecResult`, or with nothing while the command runs.
+    ExecResult(u64),
+    CancelExec(u64),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -185,6 +266,8 @@ impl Action {
             Self::CancelCopy => 14,
             Self::ReclaimMemory => 15,
             Self::MemoryStatus => 16,
+            Self::CopyOutStatus => 18,
+            Self::CancelCopyOut => 19,
         }
     }
     fn decode(v: u8) -> Result<Self> {
@@ -203,6 +286,8 @@ impl Action {
             14 => Self::CancelCopy,
             15 => Self::ReclaimMemory,
             16 => Self::MemoryStatus,
+            18 => Self::CopyOutStatus,
+            19 => Self::CancelCopyOut,
             _ => bail!(UNKNOWN_ACTION),
         })
     }
@@ -242,15 +327,24 @@ pub(crate) fn listen(name: &str, first: bool) -> Result<NamedPipeServer> {
 }
 fn check_length(kind: u8, len: usize) -> Result<()> {
     match kind {
-        COPY => ensure!(len <= MAX_PATHS, "too many files at once"),
+        COPY | COPY_OUT => ensure!(len <= MAX_PATHS, "too many files at once"),
+        EXEC => ensure!(len <= MAX_PATHS, "the command is too long"),
         _ => ensure!(len <= MAX_BODY, "the change is too large"),
     }
     Ok(())
 }
+fn number(body: &[u8]) -> Result<u64> {
+    Ok(u64::from_le_bytes(
+        body.try_into().context("invalid number")?,
+    ))
+}
 impl Request {
     async fn read(pipe: &mut NamedPipeServer) -> Result<Self> {
         let byte = pipe.read_u8().await?;
-        if !matches!(byte, EDIT | SNAPSHOT | COPY) {
+        if !matches!(
+            byte,
+            EDIT | SNAPSHOT | COPY | COPY_OUT | EXEC | EXEC_RESULT | CANCEL_EXEC
+        ) {
             return Ok(Self::Action(Action::decode(byte)?));
         }
         let len = pipe.read_u32_le().await? as usize;
@@ -260,6 +354,10 @@ impl Request {
         Ok(match byte {
             EDIT => Self::Edit(serde_json::from_slice(&body).context(UNKNOWN_EDIT)?),
             COPY => Self::Copy(serde_json::from_slice(&body)?),
+            COPY_OUT => Self::CopyOut(serde_json::from_slice(&body)?),
+            EXEC => Self::Exec(serde_json::from_slice(&body)?),
+            EXEC_RESULT => Self::ExecResult(number(&body)?),
+            CANCEL_EXEC => Self::CancelExec(number(&body)?),
             _ => Self::Snapshot(String::from_utf8(body)?),
         })
     }
@@ -278,7 +376,11 @@ async fn answer(
         Ok(data) => (0, data),
         Err(e) => (1, format!("{e:#}").into_bytes()),
     };
-    timeout(LIMIT, async {
+    let limit = match body.len() {
+        ..=MAX_ANSWER => LIMIT,
+        _ => EDIT_LIMIT,
+    };
+    timeout(limit, async {
         pipe.write_u8(status).await?;
         pipe.write_u32_le(body.len() as u32).await?;
         pipe.write_all(&body).await?;
@@ -302,11 +404,11 @@ pub async fn serve(
     }
 }
 
-async fn exchange(mut pipe: NamedPipeClient, message: &[u8]) -> Result<Vec<u8>> {
+async fn exchange(mut pipe: NamedPipeClient, message: &[u8], largest: usize) -> Result<Vec<u8>> {
     pipe.write_all(message).await?;
     let status = pipe.read_u8().await?;
     let len = pipe.read_u32_le().await? as usize;
-    ensure!(len <= 320 * 180 * 4, "invalid runner response");
+    ensure!(len <= largest, "invalid runner response");
     let mut body = vec![0; len];
     pipe.read_exact(&mut body).await?;
     let _ = pipe.write_u8(0).await;
@@ -314,11 +416,28 @@ async fn exchange(mut pipe: NamedPipeClient, message: &[u8]) -> Result<Vec<u8>> 
     Ok(body)
 }
 
+/// Connect to the runner of a VM.
+async fn connect(id: Uuid) -> io::Result<NamedPipeClient> {
+    let started = Instant::now();
+    loop {
+        match ClientOptions::new().open(name(id)) {
+            // Another client was faster, and the runner opens the pipe again.
+            Err(error)
+                if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+                    && started.elapsed() < LIMIT =>
+            {
+                sleep(Duration::from_millis(2)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 pub async fn request(id: Uuid, action: Action) -> Result<Vec<u8>> {
-    let pipe = ClientOptions::new()
-        .open(name(id))
+    let pipe = connect(id)
+        .await
         .context("VM not running or control pipe unavailable")?;
-    timeout(LIMIT, exchange(pipe, &[action.byte()]))
+    timeout(LIMIT, exchange(pipe, &[action.byte()], MAX_ANSWER))
         .await
         .context("runner timed out")?
 }
@@ -326,14 +445,16 @@ pub async fn request(id: Uuid, action: Action) -> Result<Vec<u8>> {
 /// Send a request with a body to the runner that holds the VM.
 async fn send(id: Uuid, kind: u8, body: &[u8]) -> Result<Vec<u8>> {
     // Something other than a runner can hold the VM, such as a snapshot.
-    let pipe = ClientOptions::new()
-        .open(name(id))
-        .map_err(|_| InventoryError::Busy)?;
+    let pipe = connect(id).await.map_err(|_| InventoryError::Busy)?;
     check_length(kind, body.len())?;
     let mut message = vec![kind];
     message.extend((body.len() as u32).to_le_bytes());
     message.extend(body);
-    let Ok(answer) = timeout(EDIT_LIMIT, exchange(pipe, &message)).await else {
+    let largest = match kind {
+        EXEC_RESULT => 2 * MAX_OUTPUT + 16,
+        _ => MAX_ANSWER,
+    };
+    let Ok(answer) = timeout(EDIT_LIMIT, exchange(pipe, &message, largest)).await else {
         bail!("the VM does not answer. Check its settings before you try again");
     };
     let error = match answer {
@@ -370,6 +491,13 @@ pub async fn edit(lib: &Library, id: Uuid, edit: Edit) -> Result<Applied> {
     if let Edit::Network { joined, .. } = &edit {
         // A runner of an older version would ignore this part.
         ensure!(*joined == Join::Keep, NETWORK_NEEDS_STOP);
+    }
+    if edit.has_lan_forward() {
+        // A runner of an older version would open the port for this PC only,
+        // and report success. It does not know this action either.
+        let known = request(id, Action::CopyOutStatus).await;
+        let is_old = |e: &anyhow::Error| e.is::<io::Error>() || e.to_string() == UNKNOWN_ACTION;
+        ensure!(!known.as_ref().is_err_and(is_old), OLD_RUNNER);
     }
     let later = send(id, EDIT, &serde_json::to_vec(&edit)?).await?;
     Ok(match later.is_empty() {
@@ -424,14 +552,65 @@ pub async fn copy(
     lib: &Library,
     id: Uuid,
     files: &[PathBuf],
-    mut progress: impl FnMut(Progress) -> ControlFlow<()>,
+    progress: impl FnMut(Progress) -> ControlFlow<()>,
 ) -> Result<CopyStatus> {
     ensure!(lib.busy(id), "the VM is not running");
-    let job = send(id, COPY, &serde_json::to_vec(files)?).await?;
-    let job = u64::from_le_bytes(job.as_slice().try_into().context("invalid answer")?);
+    let job = number(&send(id, COPY, &serde_json::to_vec(files)?).await?)?;
+    follow(id, job, Action::CopyStatus, Action::CancelCopy, progress).await
+}
+
+/// Copy files out of a running guest, in the same way.
+pub async fn copy_out(
+    lib: &Library,
+    id: Uuid,
+    files: &CopyOut,
+    progress: impl FnMut(Progress) -> ControlFlow<()>,
+) -> Result<CopyStatus> {
+    ensure!(lib.busy(id), "the VM is not running");
+    let job = number(&send(id, COPY_OUT, &serde_json::to_vec(files)?).await?)?;
+    let (status, cancel) = (Action::CopyOutStatus, Action::CancelCopyOut);
+    follow(id, job, status, cancel, progress).await
+}
+
+/// Run a command in a running guest and wait for its end. `cancel` can stop it.
+pub async fn exec(
+    lib: &Library,
+    id: Uuid,
+    command: &[String],
+    mut cancel: impl FnMut() -> bool,
+) -> Result<ExecResult> {
+    ensure!(lib.busy(id), "the VM is not running");
+    let job = send(id, EXEC, &serde_json::to_vec(command)?).await?;
+    number(&job)?;
     let mut canceled = false;
     loop {
-        let status = match request(id, Action::CopyStatus).await {
+        // The runner waits a moment for the command, so this does not spin.
+        let answer = match send(id, EXEC_RESULT, &job).await {
+            Err(e) if e.is::<io::Error>() || is_busy(&e) => {
+                bail!("the VM stopped before the command ended")
+            }
+            answer => answer?,
+        };
+        if !answer.is_empty() {
+            return ExecResult::decode(&answer).context("invalid answer");
+        }
+        if !canceled && cancel() {
+            canceled = true;
+            send(id, CANCEL_EXEC, &job).await?;
+        }
+    }
+}
+
+async fn follow(
+    id: Uuid,
+    job: u64,
+    ask: Action,
+    cancel: Action,
+    mut progress: impl FnMut(Progress) -> ControlFlow<()>,
+) -> Result<CopyStatus> {
+    let mut canceled = false;
+    loop {
+        let status = match request(id, ask).await {
             Ok(status) => serde_json::from_slice::<CopyStatus>(&status)?,
             Err(e) if e.is::<io::Error>() => bail!("the VM stopped before the files were copied"),
             Err(e) => return Err(e),
@@ -453,7 +632,7 @@ pub async fn copy(
         };
         if progress(now).is_break() && !canceled {
             canceled = true;
-            request(id, Action::CancelCopy).await?;
+            request(id, cancel).await?;
         }
         sleep(Duration::from_millis(100)).await;
     }
@@ -669,6 +848,71 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn many_clients_at_once() -> Result<()> {
+        let id = Uuid::new_v4();
+        let task = tokio::spawn(serve(id, |_| Ok(vec![42])));
+        tokio::task::yield_now().await;
+        let clients: Vec<_> = (0..50)
+            .map(|_| tokio::spawn(request(id, Action::Status)))
+            .collect();
+        for client in clients {
+            assert_eq!(client.await??, [42]);
+        }
+        task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn commands_end_with_their_result() -> Result<()> {
+        let (_root, lib, id) = library()?;
+        let run = |command: &str, stop: bool| {
+            let (lib, command) = (&lib, [command.to_owned()]);
+            async move { exec(lib, id, &command, || stop).await }
+        };
+        let error = run("ls", false).await.unwrap_err().to_string();
+        assert_eq!(error, "the VM is not running");
+        let _lease = lib.acquire(id)?;
+        let error = run("ls", false).await.unwrap_err();
+        assert!(is_busy(&error), "only a snapshot runs");
+
+        let expected = ExecResult {
+            exit_code: -5,
+            stdout: vec![0xff; MAX_OUTPUT],
+            stderr: vec![7; MAX_OUTPUT],
+            truncated: true,
+        };
+        let (answer, polls) = (expected.encode(), std::sync::Mutex::new(0));
+        let task = tokio::spawn(serve(id, move |request| {
+            let mut polls = polls.lock().unwrap();
+            match request {
+                Request::Exec(command) if command == ["missing"] => bail!("not found"),
+                Request::Exec(_) => return Ok(9u64.to_le_bytes().into()),
+                Request::ExecResult(9) => *polls += 1,
+                Request::CancelExec(9) => *polls = 100,
+                _ => bail!("unexpected request"),
+            }
+            match *polls {
+                2 | 101 => {
+                    *polls = 0;
+                    Ok(answer.clone())
+                }
+                _ => Ok(Vec::new()),
+            }
+        }));
+        tokio::task::yield_now().await;
+        for stop in [false, true] {
+            assert!(run("ls", stop).await? == expected);
+        }
+        let error = run("missing", false).await.unwrap_err();
+        assert_eq!(error.to_string(), "not found");
+        task.abort();
+        for bad in [&[][..], &[0; 8], &[0, 0, 0, 0, 0, 2, 0, 0, 0, 1]] {
+            assert_eq!(ExecResult::decode(bad), None);
+        }
+        Ok(())
+    }
+
     fn library() -> Result<(tempfile::TempDir, Library, Uuid)> {
         let root = tempfile::tempdir()?;
         let lib = Library::at(root.path().to_owned())?;
@@ -748,7 +992,10 @@ mod tests {
             ),
         ] {
             let pipe = ClientOptions::new().open(name(id))?;
-            let error = exchange(pipe, &message).await.unwrap_err().to_string();
+            let error = exchange(pipe, &message, MAX_ANSWER)
+                .await
+                .unwrap_err()
+                .to_string();
             assert!(error.contains(expected), "{error}");
         }
         assert!(request(id, Action::Status).await.is_ok());
@@ -987,12 +1234,33 @@ mod tests {
         assert!(error.to_string().contains("older version"), "{error}");
         let error = snapshot(&lib, id, "x".into(), |_| ()).await.unwrap_err();
         assert!(error.to_string().contains("older version"), "{error}");
+        let files = CopyOut {
+            paths: vec!["/a".into()],
+            folder: ".".into(),
+        };
         for error in [
+            exec(&lib, id, &["ls".into()], || false).await.unwrap_err(),
+            copy_out(&lib, id, &files, |_| ControlFlow::Continue(()))
+                .await
+                .unwrap_err(),
             memory(id).await.unwrap_err(),
             reclaim_memory(id).await.unwrap_err(),
         ] {
             assert!(error.to_string().contains("older version"), "{error}");
         }
+        task.abort();
+
+        // As in v0.27, which would take a forward for the LAN without this part.
+        let (_root, lib, id) = library()?;
+        let _lease = lib.acquire(id)?;
+        let task = tokio::spawn(serve(id, |request| match request {
+            Request::Edit(_) => Ok(Vec::new()),
+            _ => bail!(UNKNOWN_ACTION),
+        }));
+        tokio::task::yield_now().await;
+        assert_eq!(edit(&lib, id, forward("1:1")).await?, Applied::Live);
+        let error = edit(&lib, id, forward("lan:1:1")).await.unwrap_err();
+        assert!(error.to_string().contains("older version"), "{error}");
         task.abort();
         Ok(())
     }

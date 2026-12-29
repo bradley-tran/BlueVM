@@ -61,6 +61,13 @@ pub const NO_OFFLOAD: ChecksumState = ChecksumState {
     gso: None,
 };
 
+/// Where a forward for other devices listens. Windows Firewall would ask about
+/// every new test program, so these stay on this PC.
+const EVERYWHERE: Ipv4Addr = match cfg!(test) {
+    true => Ipv4Addr::new(127, 0, 0, 2),
+    false => Ipv4Addr::UNSPECIFIED,
+};
+
 /// A forward and the socket that is bound to its host port.
 pub(crate) type Port = (Forward, Socket);
 
@@ -81,11 +88,58 @@ struct Live {
     worker: Option<Sender<Event>>,
 }
 
+fn same_host(a: &Forward, b: &Forward) -> bool {
+    (a.protocol, a.host) == (b.protocol, b.host)
+}
+
+/// The sockets for new forwards, until `commit` takes them.
+pub(crate) struct Prepared<'a> {
+    session: &'a NetworkSession,
+    ports: Vec<Port>,
+    /// Forwards that had to close, because Windows does not let the same port
+    /// be open for this PC and for all devices.
+    closed: Vec<Forward>,
+}
+
+impl Drop for Prepared<'_> {
+    /// Open the forwards again if nothing came of the change.
+    fn drop(&mut self) {
+        if self.closed.is_empty() {
+            return;
+        }
+        self.ports.clear();
+        let mut live = lock(&self.session.live);
+        let opened = bind(&self.closed, &[]).and_then(|ports| {
+            let open = ports.iter().map(duplicate).collect::<Result<_>>()?;
+            live.ports.extend(ports);
+            live.change(Vec::new(), open)
+        });
+        if let Err(error) = opened {
+            tracing::error!("a forward is closed until the VM starts again: {error:#}");
+        }
+    }
+}
+
+impl Live {
+    /// Tell the NAT of the present boot, if there is one.
+    fn change(&self, close: Vec<Forward>, open: Vec<Port>) -> Result<()> {
+        let Some(worker) = &self.worker else {
+            return Ok(());
+        };
+        if close.is_empty() && open.is_empty() {
+            return Ok(());
+        }
+        ask(worker, |reply| Event::Forwards { close, open, reply })
+            .context("the network is busy")?
+            .unwrap_or(Ok(()))
+    }
+}
+
 /// Bind the host ports. Sockets that are already held are used again, because
 /// Windows can refuse to bind a port while old connections to it are open.
 fn bind(rules: &[Forward], held: &[Port]) -> Result<Vec<Port>> {
     let open = |rule: Forward| -> std::io::Result<Socket> {
-        let same = |f: &Forward| (f.protocol, f.host) == (rule.protocol, rule.host);
+        let same = |f: &Forward| same_host(f, &rule) && f.lan == rule.lan;
         if let Some((_, socket)) = held.iter().find(|(f, _)| same(f)) {
             return socket.try_clone();
         }
@@ -95,7 +149,12 @@ fn bind(rules: &[Forward], held: &[Port]) -> Result<Vec<Port>> {
         };
         let socket = Socket::new(Domain::IPV4, kind, Some(protocol))?;
         socket.set_exclusive_address(true)?;
-        socket.bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, rule.host.get()).into())?;
+        let address = if rule.lan {
+            EVERYWHERE
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
+        socket.bind(&SocketAddrV4::new(address, rule.host.get()).into())?;
         Ok(socket)
     };
     rules
@@ -143,17 +202,41 @@ impl NetworkSession {
         })
     }
 
-    /// Bind the host ports for new forwards. Nothing changes before `commit`.
-    pub(crate) fn prepare(&self, forwards: &[Forward]) -> Result<Vec<Port>> {
-        match self.own {
-            Some(_) => bind(forwards, &lock(&self.live).ports),
-            None => Ok(Vec::new()),
+    /// Bind the host ports for new forwards. Nothing changes before `commit`,
+    /// except that a forward is closed if other devices can use it from now on,
+    /// or not any more.
+    pub(crate) fn prepare(&self, forwards: &[Forward]) -> Result<Prepared<'_>> {
+        let mut prepared = Prepared {
+            session: self,
+            ports: Vec::new(),
+            closed: Vec::new(),
+        };
+        if self.own.is_none() {
+            return Ok(prepared);
         }
+        // `prepared` locks it too if this fails.
+        let result = {
+            let mut live = lock(&self.live);
+            let moves = |old: &Forward| {
+                let mut new = forwards.iter();
+                new.any(|new| same_host(old, new) && old.lan != new.lan)
+            };
+            let close: Vec<_> = live.ports.iter().map(|(rule, _)| *rule).collect();
+            let close: Vec<_> = close.into_iter().filter(moves).collect();
+            live.ports.retain(|(rule, _)| !close.contains(rule));
+            prepared.closed.clone_from(&close);
+            live.change(close, Vec::new())
+                .and_then(|()| bind(forwards, &live.ports))
+        };
+        prepared.ports = result?;
+        Ok(prepared)
     }
 
     /// Switch to other forwards. Open TCP connections continue. After an error
     /// the next boot of the guest still gets the new ones.
-    pub(crate) fn commit(&self, ports: Vec<Port>) -> Result<()> {
+    pub(crate) fn commit(&self, mut prepared: Prepared) -> Result<()> {
+        prepared.closed.clear();
+        let ports = std::mem::take(&mut prepared.ports);
         let mut live = lock(&self.live);
         // Keeps the old host ports until the NAT has let go of them.
         let old = std::mem::replace(&mut live.ports, ports);
@@ -169,15 +252,7 @@ impl NetworkSession {
             .filter(|(rule, _)| !has(&old, *rule))
             .map(duplicate)
             .collect::<Result<Vec<_>>>()?;
-        let Some(worker) = &live.worker else {
-            return Ok(());
-        };
-        if close.is_empty() && open.is_empty() {
-            return Ok(());
-        }
-        ask(worker, |reply| Event::Forwards { close, open, reply })
-            .context("the network is busy")?
-            .unwrap_or(Ok(()))
+        live.change(close, open)
     }
 
     pub(crate) fn adapter(&self, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Option<Net>> {

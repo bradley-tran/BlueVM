@@ -18,6 +18,7 @@ mod fs;
 mod function;
 mod fwcfg;
 mod gpu;
+mod guest;
 mod hda;
 mod ioapic;
 mod keys;
@@ -66,6 +67,7 @@ use disc::Tray;
 pub use files::FileSession;
 use fs::Fs;
 pub use gpu::Rect;
+pub use guest::GuestSession;
 use ioapic::WhpInterruptSink;
 use machine::Machine;
 pub use machine::{doctor, hyper_v_features, smoke_test};
@@ -948,8 +950,7 @@ fn run_guest(
                 }
             }
         }
-        // Time stood still for the guest.
-        board.pci.serial.correct_clock();
+        board.pci.serial.continued();
     };
     display.tablet_ready.store(false, Ordering::Release);
     display.gpu_ready.store(false, Ordering::Release);

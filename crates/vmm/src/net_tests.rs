@@ -140,6 +140,49 @@ fn forwards_change_while_the_guest_runs() -> Result<()> {
 }
 
 #[test]
+fn a_forward_opens_for_others_and_closes_again() -> Result<()> {
+    let reserved = available()?;
+    let here = reserved.local_addr()?;
+    let other = available()?;
+    let busy: Forward = format!("{}:80", other.local_addr()?.port()).parse()?;
+    drop(reserved);
+    let everywhere = SocketAddr::from((EVERYWHERE, here.port()));
+    let own: Forward = format!("{}:22", here.port()).parse()?;
+    let lan = Forward { lan: true, ..own };
+    let session = NetworkSession::bind(Uuid::new_v4(), &Network::default(), None)?;
+    let net = session.adapter(noop_wake())?.unwrap();
+    let nic = &net.state.nic;
+    let reaches = |this: bool, others: bool| {
+        assert_eq!(dial(nic, here).is_ok(), this);
+        assert_eq!(dial(nic, everywhere).is_ok(), others);
+    };
+    change(&session, &[own])?;
+    reaches(true, false);
+    change(&session, &[lan])?;
+    reaches(false, true);
+
+    // A change that fails, or that nobody commits, leaves it as it was.
+    assert!(session.prepare(&[own, busy]).is_err());
+    reaches(false, true);
+    let prepared = session.prepare(&[own])?;
+    reaches(false, false);
+    drop(prepared);
+    reaches(false, true);
+
+    // Another guest port at the same time.
+    let moved: Forward = format!("{}:443", here.port()).parse()?;
+    change(&session, &[moved])?;
+    assert_eq!(dial(nic, here)?.1, 443);
+    assert!(dial(nic, everywhere).is_err());
+    assert_eq!(lock(&session.live).ports.len(), 1);
+    drop(net);
+    change(&session, &[lan])?;
+    let net = session.adapter(noop_wake())?.unwrap();
+    assert!(dial(&net.state.nic, everywhere).is_ok());
+    Ok(())
+}
+
+#[test]
 fn udp_client_gets_its_answer() -> Result<()> {
     let reserved = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
     let host = reserved.local_addr()?;

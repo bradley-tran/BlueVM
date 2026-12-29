@@ -85,6 +85,9 @@ impl Vm {
         vm.resume_after_sign_in = false;
         // The file can come from somebody else.
         vm.microphone = false;
+        for forward in &mut vm.network.forwards {
+            forward.lan = false;
+        }
         if let Some(storage) = &mut vm.storage {
             for snapshot in &mut storage.snapshots {
                 snapshot.memory = None;
@@ -121,7 +124,7 @@ fn wide(path: &Path) -> Vec<u16> {
 }
 
 /// Bytes that this user can still write to the drive of this directory.
-fn free_space(dir: &Path) -> Result<u64> {
+pub fn free_space(dir: &Path) -> Result<u64> {
     let mut free = 0;
     // SAFETY: the path is NUL-terminated and the output is writable.
     let ok = unsafe { GetDiskFreeSpaceExW(wide(dir).as_ptr(), &mut free, null_mut(), null_mut()) };

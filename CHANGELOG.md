@@ -1,5 +1,16 @@
 # Revision history of BlueVM
 
+## 0.28.0 -- 2026-12-30
+
+- **Copy files and folders out of the guest**, with **Copy from guest** in the manager or `bluevm copy Debian:/home/me/report.pdf .`. This works in Linux and Windows guests, without a shared folder and without anybody logged in. Nothing on your PC is replaced. See [Copy files from the guest](docs/clipboard-and-files.md#copy-files-from-the-guest).
+- **Run commands in the guest from Windows:** `bluevm exec Debian -- systemctl status ssh` prints the output and returns the exit code, so it suits scripts. The commands run as `root` or `SYSTEM`. See [Run commands in a guest](docs/commands.md).
+- **Open a port forward for your LAN**, so that your phone or another PC reaches a server in the guest. Check **Open for LAN** in **Settings**, or run `bluevm forward add Debian lan:8080:80`. Forwards stay closed for others until you do this. Windows Firewall can ask for permission. See [Open a forward for the LAN](docs/networking.md#open-a-forward-for-the-lan).
+- Copying out and `exec` need the QEMU guest agent, which also corrects the clock. Fedora Workstation and Windows guests have it. On Debian, Ubuntu and Pop!_OS, run `sudo apt install qemu-guest-agent` once.
+- **Fedora limits the agent.** BlueVM shows the command that lets it read files. For `exec`, see [Fedora, AlmaLinux and their relatives](docs/commands.md#fedora-almalinux-and-their-relatives).
+- Restart a VM that v0.27 still runs before you use these. BlueVM reminds you.
+- An imported VM has no forwards open for the LAN. v0.27 opens such forwards for your PC only.
+- VMs that you suspended with v0.16 or newer resume in v0.28. Existing VMs need no changes.
+
 ## 0.27.0 -- 2026-12-27
 
 - **VMs give unused RAM back to Windows while they run.** Until now, a VM kept all RAM that it had ever used until it stopped. In Linux guests this happens by itself, some seconds after a program has freed its memory. You do not have to install or turn on anything. See [Give memory back to Windows](docs/disk-and-memory.md#give-memory-back-to-windows).

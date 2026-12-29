@@ -36,8 +36,29 @@ The console shows the progress and has a button to cancel. In the CLI, press **C
 - **The guest decides where files go:** Windows and Xfce put them on the desktop, GNOME and KDE in **Downloads**. A file whose name exists gets a number, so nothing is overwritten.
 - **Unlock the screen of a Linux guest first.** Windows also takes files while it is locked.
 - A canceled copy leaves no incomplete file in the guest. The same applies if you suspend the VM or restore a snapshot during the copy. **An incomplete file can remain if the guest restarts or loses power**, so delete it and copy again. Taking a snapshot does not interrupt a copy.
-- **For whole folders, files from the guest to Windows, or files that both sides change, use [shared folders](#shared-folders).**
+- **For whole folders, or files that both sides change, use [shared folders](#shared-folders).**
 - **Speed:** in our test, a file of 5 GiB took 110 seconds into Debian and 85 seconds into Windows 11.
+
+## Copy files from the guest
+
+Choose **Copy from guest** on the page of a running VM, or use the CLI. Write the name of the VM, a colon and the whole path in the guest. The last argument is a folder on your PC that exists:
+
+```powershell
+.\bluevm.exe copy Debian:/home/me/report.pdf .
+.\bluevm.exe copy Debian:/home/me/photos Debian:/etc/hosts D:\Backup
+.\bluevm.exe copy Win11:C:\Users\me\Documents D:\Backup
+```
+
+- **The guest needs the QEMU guest agent.** Fedora Workstation includes it, and BlueVM installs it in Windows guests. On Debian, Ubuntu and Pop!_OS, run `sudo apt install qemu-guest-agent` once. Nobody has to be logged in, and the setting **Clipboard sharing** does not matter.
+- **The agent works as `root` or `SYSTEM`.** So it also reads the files of other users, and `~` has no meaning.
+- **Folders** arrive with everything in them. Links, devices and pipes inside are left out, and BlueVM says how many. If you name a link itself, you get what it points to.
+- **Nothing on your PC is replaced.** A name that exists gets a number. This includes names that only differ in upper and lower case, such as `Makefile` and `makefile`. Characters that Windows does not allow in names become `_`.
+- **If single files fail**, for example because a program in Windows has them open, BlueVM copies the others and lists what is missing.
+- A file keeps its time of change, but not its owner or permissions.
+- **Canceling leaves no incomplete file.** The same applies if you suspend or restart the VM during the copy. Files that are already complete stay. Taking a snapshot does not interrupt a copy.
+- **Fedora:** SELinux first keeps the agent away from most files, including `/home`. BlueVM shows the command that allows it to read them: `sudo setsebool -P virt_qemu_ga_read_nonsecurity_files on`. Some files, such as `/etc/shadow`, stay closed.
+- **AlmaLinux and other relatives of Red Hat Enterprise Linux** turn this off in `/etc/sysconfig/qemu-ga`. Use a shared folder or `scp` there.
+- **Speed:** in our test, a file of 5 GiB took 113 seconds out of Debian and 81 seconds out of Windows 11. 10,000 small files took 22 and 57 seconds.
 
 ## Shared folders
 

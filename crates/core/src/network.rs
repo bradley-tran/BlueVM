@@ -68,7 +68,15 @@ pub struct Forward {
     pub protocol: Protocol,
     pub host: NonZeroU16,
     pub guest: NonZeroU16,
+    /// Other devices can use it too, not only this PC.
+    #[serde(default)]
+    pub lan: bool,
 }
+
+/// What a forward for other devices needs besides BlueVM.
+pub const LAN_NOTE: &str = "Everyone in your network can use a forward for the LAN. Windows Firewall can ask whether to allow bluevm-runner.exe, and blocks other devices until you do.";
+
+const LAN: &str = "lan:";
 
 impl Forward {
     pub fn parse(protocol: Protocol, host: &str, guest: &str) -> Result<Self> {
@@ -78,13 +86,24 @@ impl Forward {
             guest: guest
                 .parse()
                 .context("enter a guest port from 1 to 65535")?,
+            lan: false,
         })
+    }
+
+    /// Whether both connect the same ports, for whomever.
+    pub fn same_ports(&self, other: &Self) -> bool {
+        let ports = |f: &Self| (f.protocol, f.host, f.guest);
+        ports(self) == ports(other)
     }
 }
 
 impl FromStr for Forward {
     type Err = anyhow::Error;
     fn from_str(s: &str) -> Result<Self> {
+        let (lan, s) = match s.strip_prefix(LAN) {
+            Some(rest) => (true, rest),
+            None => (false, s),
+        };
         let (ports, protocol) = match s.split_once('/') {
             None => (s, Protocol::Tcp),
             Some((ports, "tcp")) => (ports, Protocol::Tcp),
@@ -93,8 +112,11 @@ impl FromStr for Forward {
         };
         let (host, guest) = ports
             .split_once(':')
-            .context("expected HOST:GUEST, e.g. 2222:22 or 5353:53/udp")?;
-        Self::parse(protocol, host, guest)
+            .context("expected HOST:GUEST, e.g. 2222:22, 5353:53/udp or lan:8080:80")?;
+        Ok(Self {
+            lan,
+            ..Self::parse(protocol, host, guest)?
+        })
     }
 }
 
@@ -102,8 +124,11 @@ impl fmt::Display for Forward {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "127.0.0.1:{} → guest {} {}",
-            self.host, self.protocol, self.guest
+            "{}:{} → guest {} {}",
+            if self.lan { "LAN" } else { "127.0.0.1" },
+            self.host,
+            self.protocol,
+            self.guest
         )
     }
 }
@@ -122,6 +147,9 @@ pub struct Network {
 struct Ports {
     host: NonZeroU16,
     guest: NonZeroU16,
+    /// v0.27 and older ignore this, and open the forward for this PC only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    lan: bool,
 }
 
 /// v0.17 and older ignore the second list. With a protocol in the first one,
@@ -144,6 +172,7 @@ impl From<Saved> for Network {
                 protocol,
                 host: p.host,
                 guest: p.guest,
+                lan: p.lan,
             })
         };
         Self {
@@ -164,6 +193,7 @@ impl From<Network> for Saved {
                 .map(|f| Ports {
                     host: f.host,
                     guest: f.guest,
+                    lan: f.lan,
                 })
                 .collect()
         };
@@ -199,6 +229,10 @@ impl Network {
         let mut hosts = HashSet::new();
         let mut guests = HashSet::new();
         for rule in &self.forwards {
+            ensure!(
+                !rule.lan || self.mode != NetworkMode::Private,
+                "a private VM stays out of the LAN, so {rule} is not possible. Forward the port for this PC only, or use NAT"
+            );
             let protocol = rule.protocol;
             ensure!(
                 hosts.insert((protocol, rule.host)),
@@ -233,6 +267,10 @@ mod tests {
             "1:2/sctp",
             "1:2/udp/tcp",
             "1:2/tcp/tcp",
+            "lan:1",
+            "lan:lan:1:2",
+            "LAN:1:2",
+            "1:2:lan",
         ] {
             assert!(bad.parse::<Forward>().is_err());
         }
@@ -251,6 +289,50 @@ mod tests {
         network.forwards.push("2222:23/udp".parse().unwrap());
         let error = network.validate().unwrap_err().to_string();
         assert_eq!(error, "duplicate host UDP port 2222");
+    }
+
+    #[test]
+    fn forwards_for_the_lan() {
+        let rule: Forward = "lan:8080:80".parse().unwrap();
+        assert_eq!(rule.to_string(), "LAN:8080 → guest TCP 80");
+        let own: Forward = "8080:80".parse().unwrap();
+        assert!(rule.lan && !own.lan && rule != own && rule.same_ports(&own));
+        let udp: Forward = "lan:8080:80/udp".parse().unwrap();
+        assert!(udp.lan && !udp.same_ports(&rule));
+
+        let mut network = Network {
+            forwards: vec![rule, udp, "1:1".parse().unwrap()],
+            ..Default::default()
+        };
+        network.validate().unwrap();
+        let saved = serde_json::to_value(&network).unwrap();
+        let ports = serde_json::json!([
+            {"host": 8080, "guest": 80, "lan": true}, {"host": 1, "guest": 1}
+        ]);
+        assert_eq!(saved["forwards"], ports);
+        assert_eq!(serde_json::from_value::<Network>(saved).unwrap(), {
+            let [tcp, udp, one] = network.forwards[..] else {
+                panic!()
+            };
+            Network {
+                forwards: vec![tcp, one, udp],
+                ..Default::default()
+            }
+        });
+        // An edit from an older manager.
+        let old = r#"{"protocol": "tcp", "host": 8080, "guest": 80}"#;
+        assert_eq!(serde_json::from_str::<Forward>(old).unwrap(), own);
+
+        network.joined = Some(Joined::new("lab"));
+        network.mode = NetworkMode::Private;
+        let error = network.validate().unwrap_err().to_string();
+        assert!(error.contains("stays out of the LAN"), "{error}");
+        network.forwards = vec![own];
+        network.validate().unwrap();
+        // It stays for later while the adapter is off.
+        network.forwards = vec![rule];
+        network.mode = NetworkMode::Off;
+        network.validate().unwrap();
     }
 
     #[test]

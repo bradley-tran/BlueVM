@@ -24,12 +24,12 @@ You can add and remove forwards while the VM runs or after you have shut it down
 
 ```powershell
 .\bluevm.exe forward add Debian 8080:80
-.\bluevm.exe forward add Debian 5353:53/udp
+.\bluevm.exe forward add Debian 5300:53/udp
 .\bluevm.exe forward list Debian
 .\bluevm.exe forward remove Debian 8080:80
 ```
 
-`create` and `network` accept repeated `--forward HOST:GUEST[/udp]` options. Supplying rules replaces the entire list. Changing the mode alone preserves the list.
+`create` and `network` accept repeated `--forward [lan:]HOST:GUEST[/udp]` options. Supplying rules replaces the entire list. Changing the mode alone preserves the list.
 
 ```powershell
 .\bluevm.exe network Debian nat --forward 2222:22 --forward 8080:80
@@ -39,12 +39,30 @@ You can add and remove forwards while the VM runs or after you have shut it down
 .\bluevm.exe network Debian nat --clear-forwards
 ```
 
-Forwards listen only on Windows IPv4 loopback (`127.0.0.1`). Other local processes can connect, so use authentication on guest services. Ports must be 1–65535, with unique host ports and unique guest ports per VM and protocol. Choose different host ports for concurrently running VMs. If a port is busy, the VM does not start, or a running VM keeps its current settings. The error names the rule to change. The runner keeps its ports across guest restarts and releases them on exit.
+Unless you [open a forward for the LAN](#open-a-forward-for-the-lan), it listens only on Windows IPv4 loopback (`127.0.0.1`). Other local processes can connect, so use authentication on guest services. Ports must be 1–65535, with unique host ports and unique guest ports per VM and protocol. Choose different host ports for concurrently running VMs. If a port is busy, the VM does not start, or a running VM keeps its current settings. The error names the rule to change. The runner keeps its ports across guest restarts and releases them on exit.
 
 - **Removing a TCP forward stops new connections only.** Open connections continue until they end. Until then, Windows may not let another program use the host port.
 - **The guest cannot reach `127.0.0.1` of Windows.** It can only answer the programs that connect to it. v0.24.0 and older [did not enforce that](../CHANGELOG.md#0241----2026-12-26).
 - **UDP packets can carry up to 1,472 bytes.** BlueVM drops larger ones.
 - **With UDP, the Windows program has to send first.** The guest can then answer it until five minutes after its last packet.
+
+### Open a forward for the LAN
+
+By default, only programs on your PC can use a forward. To let your phone or another PC reach a server in the guest, check **Open for LAN** beside the forward in **Settings**, or write `lan:` in front of the ports:
+
+```powershell
+.\bluevm.exe forward add Debian lan:8080:80
+```
+
+Other devices then connect to the address of your PC, for example `http://192.168.1.20:8080`. Run `ipconfig` to see this address. `127.0.0.1` still works on the PC itself.
+
+- **Everyone in your network can connect**, also in a hotel or café. Use this only for services that ask for a password or show nothing private. To close the forward for others, clear the checkbox, or add it again without `lan:`.
+- **Windows Firewall has to allow it.** Windows can ask when the first such forward opens. If you refuse or miss the question, other devices cannot connect. Then allow `bluevm-runner.exe` under **Windows Security → Firewall & network protection → Allow an app through firewall**.
+- **You can change this while the VM runs.** Open TCP connections continue. Whoever is connected stays connected, also after you close the forward for others.
+- **The guest sees the real address of the other device**, for example in the log of a web server. Programs on your PC that use `127.0.0.1` appear as `10.0.2.254`.
+- **It needs the mode NAT.** A **Private** VM has no contact to your LAN, so BlueVM refuses the combination.
+- **An exported VM loses this setting.** After an import, its forwards only work on the PC itself.
+- **v0.27 and older ignore it** and open such a forward for your PC only.
 
 ## Networks between VMs
 

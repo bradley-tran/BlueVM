@@ -572,6 +572,7 @@ pub(super) fn drive_live(
                 &lease.vm,
                 Default::default(),
                 FileSession::new(lease.vm.clipboard, false),
+                &GuestSession::new(false),
             );
             *current.write().unwrap() = Some(Live {
                 lease: Mutex::new(lease),

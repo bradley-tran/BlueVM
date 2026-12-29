@@ -36,7 +36,7 @@ pub use installer::{
     Candidate, CustomIso, Detected, INSTALLERS, Installer, InstallerId, NEEDS_DIRECT, NEEDS_UEFI,
     UNVERIFIED_WARNING, check_start, detect_iso, open_disc, open_drivers,
 };
-pub use network::{Forward, Network, NetworkMode, PRIVATE_NEEDS_NETWORK, Protocol};
+pub use network::{Forward, LAN_NOTE, Network, NetworkMode, PRIVATE_NEEDS_NETWORK, Protocol};
 use serde::{Deserialize, Serialize};
 pub use share::{
     GUEST_SHARE_ROOT, MAX_SHARES, SHARE_TAG, ShareAccess, SharedFolder, suggest_share_name,
@@ -49,7 +49,7 @@ use std::{
 };
 pub use suspend::{DISCARD_WARNING, ENCRYPTED_STATE, Memory, Suspended};
 pub use tpm::{TPM_MEMORY, TpmFile};
-pub use transfer::{EXPORT_NOTE, EXTENSION, ExportFile, Exported, export_warning};
+pub use transfer::{EXPORT_NOTE, EXTENSION, ExportFile, Exported, export_warning, free_space};
 pub use uuid::Uuid;
 pub use windows::Windows;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};

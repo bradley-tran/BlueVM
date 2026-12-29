@@ -78,6 +78,8 @@ enum Page {
     Clone(Option<Uuid>),
     Export,
     Import,
+    /// Copy files out of the guest.
+    CopyOut,
     Edit,
     /// What can change while the VM runs.
     EditRunning,
@@ -134,6 +136,7 @@ struct ForwardDraft {
     protocol: Protocol,
     host: String,
     guest: String,
+    lan: bool,
 }
 #[derive(Debug, Clone)]
 struct Form {
@@ -268,8 +271,12 @@ impl Form {
                 .iter()
                 .enumerate()
                 .map(|(i, draft)| {
-                    Forward::parse(draft.protocol, &draft.host, &draft.guest)
-                        .with_context(|| format!("Port forward {}", i + 1))
+                    let ports = Forward::parse(draft.protocol, &draft.host, &draft.guest)
+                        .with_context(|| format!("Port forward {}", i + 1))?;
+                    Ok(Forward {
+                        lan: draft.lan,
+                        ..ports
+                    })
                 })
                 .collect::<Result<_>>()?,
             joined: match self.joined.trim() {
@@ -358,6 +365,8 @@ struct App {
     job: Option<Arc<Job>>,
     /// The file of an export or import.
     draft: Draft,
+    /// Where files from guests go, unless the user chooses another folder.
+    folder: String,
     /// Percentage of the snapshot that a running VM saves.
     saving: Option<Arc<AtomicU8>>,
     close_request: Option<window::Id>,
@@ -405,6 +414,7 @@ enum Msg {
     AddForward,
     RemoveForward(usize),
     ForwardProtocol(usize, Protocol),
+    ForwardLan(usize, bool),
     HostPort(usize, String),
     GuestPort(usize, String),
     AddShare,
@@ -525,6 +535,7 @@ impl App {
             pending: false,
             job: None,
             draft: Draft::default(),
+            folder: transfer::downloads(),
             saving: None,
             close_request: None,
             loading: false,
@@ -801,6 +812,9 @@ impl App {
             Msg::Navigate(page) => {
                 self.page = page;
                 self.draft = Draft::default();
+                if page == Page::CopyOut {
+                    self.draft.folder.clone_from(&self.folder);
+                }
                 if matches!(page, Page::Restore(_)) {
                     self.keep_current = true;
                 }
@@ -864,6 +878,7 @@ impl App {
                                     protocol: f.protocol,
                                     host: f.host.to_string(),
                                     guest: f.guest.to_string(),
+                                    lan: f.lan,
                                 })
                                 .collect()
                         },
@@ -986,6 +1001,11 @@ impl App {
                     rule.protocol = protocol;
                 }
             }
+            Msg::ForwardLan(i, lan) => {
+                if let Some(rule) = self.form.forwards.get_mut(i) {
+                    rule.lan = lan;
+                }
+            }
             Msg::HostPort(i, v) => {
                 if let Some(rule) = self.form.forwards.get_mut(i) {
                     rule.host = v;
@@ -1060,7 +1080,9 @@ impl App {
             }
             Msg::PickedDrivers(Some(path)) => self.form.drivers = path.display().to_string(),
             Msg::Picked(Some(path)) => {
-                if self.pending || matches!(self.page, Page::Clone(_) | Page::Export) {
+                if self.pending
+                    || matches!(self.page, Page::Clone(_) | Page::Export | Page::CopyOut)
+                {
                     return Task::none();
                 }
                 if is_export(&path) || self.page == Page::Import {

@@ -571,6 +571,46 @@ fn an_export_needs_a_file_and_a_password() {
 }
 
 #[test]
+fn files_come_out_of_a_running_guest() {
+    let mut app = library(false);
+    with_snapshots(&mut app);
+    assert!(Simulator::new(app.view()).find("Copy from guest").is_err());
+    app.items[0].state = State::Running;
+    app.folder = r"D:\Files".into();
+    click(&mut app, "Copy from guest");
+    assert_eq!(app.page, Page::CopyOut);
+    let transfer = |app: &mut App, edit| drop(app.update(Msg::Transfer(edit)));
+    assert!(!app.copy_out_ready());
+    transfer(&mut app, transfer::Edit::Path("\"/home/me/a\"".into()));
+    assert!(app.copy_out_ready());
+    transfer(&mut app, transfer::Edit::Folder(" ".into()));
+    assert!(!app.copy_out_ready());
+    transfer(
+        &mut app,
+        transfer::Edit::PickedFolder(Some(r"D:\Other".into())),
+    );
+    // Drop the Task before it can access the real library.
+    click(&mut app, "Copy");
+    assert!(Simulator::new(app.view()).find("Preparing…").is_ok());
+    drop(app.update(Msg::Close(window::Id::unique())));
+    click(&mut app, "Keep copying");
+    // Everything is still there after an error, and the folder also later.
+    drop(app.update(Msg::Ended(Err("no such file".into()))));
+    assert_eq!((app.page, app.job.is_some()), (Page::CopyOut, false));
+    assert!(app.copy_out_ready());
+    click(&mut app, "Cancel");
+    click(&mut app, "Copy from guest");
+    assert_eq!(
+        (&*app.draft.folder, &*app.draft.path),
+        (r"D:\Other", ""),
+        "the last folder"
+    );
+    app.items[0].state = State::Stopped;
+    transfer(&mut app, transfer::Edit::Path("/a".into()));
+    assert!(!app.copy_out_ready());
+}
+
+#[test]
 fn an_import_suggests_another_name() {
     let mut app = library(false);
     app.items.clear();
@@ -762,6 +802,8 @@ fn render_views() {
         "restore",
         "restore-running",
         "installed",
+        "installed-running",
+        "copy-out",
         "clone",
         "progress",
         "fedora",
@@ -804,7 +846,7 @@ fn render_view(name: &str) {
     let mut app = library(running);
     app.items[0].vm.network = Network {
         mode: NetworkMode::Nat,
-        forwards: vec!["2222:22".parse().unwrap(), "5353:53/udp".parse().unwrap()],
+        forwards: vec!["2222:22".parse().unwrap(), "lan:8080:80".parse().unwrap()],
         joined: None,
     };
     app.items[0].vm.shares = vec![SharedFolder {
@@ -887,6 +929,15 @@ fn render_view(name: &str) {
         "snapshots" | "snapshots-running" => {
             with_snapshots(&mut app);
             Page::Snapshots
+        }
+        "installed-running" | "copy-out" => {
+            with_snapshots(&mut app);
+            app.items[0].state = State::Running;
+            app.folder = r"C:\Users\me\Downloads".into();
+            match name {
+                "copy-out" => Page::CopyOut,
+                _ => Page::Home,
+            }
         }
         "installed" => {
             with_snapshots(&mut app);
@@ -982,9 +1033,11 @@ fn render_view(name: &str) {
             (iced::Size::new(1050., 708.), "default"),
             (iced::Size::new(890., 590.), "min"),
         ] {
-            // The section for the network is far down.
+            // What these pictures are for is far down.
             let size = match name {
-                "network-settings" => iced::Size::new(size.width, 1700.),
+                "network-settings" | "installed-running" | "settings-running" => {
+                    iced::Size::new(size.width, 1700.)
+                }
                 _ => size,
             };
             let mut ui = Simulator::with_size(
@@ -995,7 +1048,7 @@ fn render_view(name: &str) {
                 size,
                 app.view(),
             );
-            let path = format!("../../target/ui/v025-{name}-{mode}-{label}");
+            let path = format!("../../target/ui/v0280-{name}-{mode}-{label}");
             assert!(
                 ui.snapshot(&theme).unwrap().matches_image(&path).unwrap(),
                 "Remove stale snapshot to review changes to {path}"

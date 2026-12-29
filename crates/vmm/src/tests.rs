@@ -796,6 +796,7 @@ fn check_boot(
             &lease.vm,
             Arc::new(AtomicBool::new(false)),
             FileSession::new(lease.vm.clipboard, false),
+            &GuestSession::new(false),
         );
         let mut suspending = false;
         // The first attempt cannot write its file, so the guest has to go on.
