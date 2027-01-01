@@ -1,10 +1,10 @@
-//! UEFI firmware (OVMF) and what it learns about the machine. See
-//! `scripts/build-firmware.sh` for its origin.
+//! UEFI (OVMF) and legacy BIOS (SeaBIOS) firmware, and what they learn about
+//! the machine. See `scripts/build-firmware.sh` and `scripts/build-bios.sh`.
 use crate::{
     boot::{base64, xfce_defaults},
     flash::{self, Flash},
     fwcfg::FwCfg,
-    machine::{HIGH_BASE, LOW_LIMIT, Machine, Ram},
+    machine::{BIOS_ROM_SIZE, Machine, Ram},
     pci::restore,
     tables,
     tpm::{SavedTpm, Tpm},
@@ -17,25 +17,28 @@ use std::{fs, io::Write, path::Path};
 const CODE: &[u8; flash::SIZE - flash::VARS] = include_bytes!("../firmware/code.fd");
 /// The variables of a new VM.
 const VARS: &[u8; flash::VARS] = include_bytes!("../firmware/vars.fd");
+const BIOS_CODE: &[u8; BIOS_ROM_SIZE] = include_bytes!("../firmware/bios.bin");
+const VGABIOS: &[u8] = include_bytes!("../firmware/vgabios.bin");
 /// How long the firmware waits for the key that opens its menu.
 const MENU_WAIT_MS: u16 = 2000;
 
 pub struct Firmware {
     pub config: FwCfg,
-    pub flash: Flash,
+    pub flash: Option<Flash>,
     pub tpm: Option<Tpm>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct SavedFirmware {
     config: FwCfg,
-    flash: flash::Command,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    flash: Option<flash::Command>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tpm: Option<SavedTpm>,
 }
 
 impl Firmware {
-    /// Prepare the machine to start with these variables and this TPM. The
+    /// Prepare the machine to start UEFI with these variables and this TPM. The
     /// guest finds `strings` in its SMBIOS tables.
     pub fn start(
         m: &Machine,
@@ -48,19 +51,53 @@ impl Firmware {
         let flash = Flash::load(&m.ram, CODE, vars)?;
         m.enter_firmware()?;
         Ok(Self {
-            config: config(m, windows, tpm.is_some(), disc_first, strings),
-            flash,
+            config: config(m, windows, tpm.is_some(), disc_first, Mode::Uefi, strings),
+            flash: Some(flash),
             tpm: tpm.map(Tpm::start).transpose()?,
         })
     }
 
-    /// For a machine whose memory was restored. `restore` does the rest.
+    /// Prepare the machine to start legacy BIOS (SeaBIOS + SeaVGABIOS).
+    pub fn start_bios(
+        m: &Machine,
+        windows: Option<[u8; 16]>,
+        ide: bool,
+        has_gpu: bool,
+        disc_first: bool,
+        strings: &[String],
+    ) -> Result<Self> {
+        m.ram.put_bios_rom(BIOS_CODE)?;
+        m.enter_firmware()?;
+        Ok(Self {
+            config: config(
+                m,
+                windows,
+                false,
+                disc_first,
+                Mode::Bios { ide, has_gpu },
+                strings,
+            ),
+            flash: None,
+            tpm: None,
+        })
+    }
+
+    /// For a UEFI machine whose memory was restored. `restore` does the rest.
     pub fn resume(ram: &Ram, vars: &Path, tpm: Option<&Path>) -> Result<Self> {
         Ok(Self {
             config: FwCfg::default(),
-            flash: Flash::resume(ram, vars)?,
+            flash: Some(Flash::resume(ram, vars)?),
             tpm: tpm.map(Tpm::start).transpose()?,
         })
+    }
+
+    /// For a BIOS machine whose memory was restored. `restore` does the rest.
+    pub fn resume_bios() -> Self {
+        Self {
+            config: FwCfg::default(),
+            flash: None,
+            tpm: None,
+        }
     }
 
     /// Bring everything to the drive. The guest must not run.
@@ -68,12 +105,17 @@ impl Firmware {
         if let Some(tpm) = &mut self.tpm {
             tpm.quiesce();
         }
-        self.flash.sync(ram)
+        match &mut self.flash {
+            Some(flash) => flash.sync(ram),
+            None => Ok(()),
+        }
     }
 
     /// Use these copies of the files from now on.
     pub fn move_to(&mut self, vars: &Path, tpm: Option<&Path>) -> Result<()> {
-        self.flash.move_to(vars)?;
+        if let Some(flash) = &mut self.flash {
+            flash.move_to(vars)?;
+        }
         match (&mut self.tpm, tpm) {
             (Some(tpm), Some(path)) => tpm.move_to(path),
             (None, None) => Ok(()),
@@ -84,14 +126,16 @@ impl Firmware {
     pub fn save(&self) -> SavedFirmware {
         SavedFirmware {
             config: self.config.clone(),
-            flash: self.flash.save(),
+            flash: self.flash.as_ref().map(Flash::save),
             tpm: self.tpm.as_ref().map(Tpm::save),
         }
     }
 
     pub fn restore(&mut self, saved: SavedFirmware) -> Result<()> {
         self.config = saved.config;
-        self.flash.restore(saved.flash);
+        if let (Some(flash), Some(command)) = (&mut self.flash, saved.flash) {
+            flash.restore(command);
+        }
         restore(&mut self.tpm, saved.tpm, Tpm::restore)
     }
 }
@@ -117,18 +161,42 @@ pub fn prepare(vars: &Path) -> Result<bool> {
     Ok(true)
 }
 
+fn patch_pci_rom(rom: &[u8], vendor: u16, device: u16) -> Vec<u8> {
+    let mut out = rom.to_vec();
+    assert!(out.len() >= 0x20 && out[0] == 0x55 && out[1] == 0xaa);
+    let pcir = usize::from(u16::from_le_bytes([out[0x18], out[0x19]]));
+    assert!(pcir + 8 <= out.len() && &out[pcir..pcir + 4] == b"PCIR");
+    out[pcir + 4..pcir + 6].copy_from_slice(&vendor.to_le_bytes());
+    out[pcir + 6..pcir + 8].copy_from_slice(&device.to_le_bytes());
+    let last = out.len() - 1;
+    out[last] = 0;
+    let sum = out.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    out[last] = sum.wrapping_neg();
+    out
+}
+
+enum Mode {
+    Uefi,
+    Bios { ide: bool, has_gpu: bool },
+}
+
 fn config(
     m: &Machine,
     windows: Option<[u8; 16]>,
     tpm: bool,
     disc_first: bool,
+    mode: Mode,
     strings: &[String],
 ) -> FwCfg {
-    let low = m.ram.len.min(LOW_LIMIT);
+    let (bios, ide, vga_rom_for_gpu) = match mode {
+        Mode::Uefi => (false, false, None),
+        Mode::Bios { ide, has_gpu } => (true, ide, Some(has_gpu)),
+    };
+    let low = m.ram.len.min(m.ram.low_limit);
     let mut e820 = Vec::new();
     for (address, len, kind) in [
         (0, low, 1u32),
-        (HIGH_BASE, m.ram.len - low, 1),
+        (crate::machine::HIGH_BASE, m.ram.len - low, 1),
         (0xfed8_0000, 0x1000, 2),
     ] {
         if len != 0 {
@@ -138,12 +206,16 @@ fn config(
         }
     }
     // The disk, the installation ISO, and the DVD drive of an installed guest.
-    let mut order = match windows {
-        Some(_) => vec![
+    let mut order = match (windows, ide) {
+        (Some(_), _) => vec![
             "/pci@i0cf8/pci8086,2922@1/drive@0/disk@0",
             "/pci@i0cf8/pci8086,2922@1/drive@1/disk@0",
         ],
-        None => vec![
+        (None, true) => vec![
+            "/pci@i0cf8/ide@1/drive@0/disk@0",
+            "/pci@i0cf8/ide@1/drive@1/disk@0",
+        ],
+        (None, false) => vec![
             "/pci@i0cf8/scsi@1/disk@0,0",
             "/pci@i0cf8/scsi@2/disk@0,0",
             "/pci@i0cf8/scsi@2/channel@0/disk@0,0",
@@ -158,8 +230,18 @@ fn config(
         ("etc/boot-menu-wait", MENU_WAIT_MS.to_le_bytes().to_vec()),
         ("bootorder", order.into_bytes()),
     ];
-    files.extend(tables::files(m.ram.len, m.cpus, windows, tpm, strings));
-    FwCfg::new(m.cpus, files)
+    if let Some(has_gpu) = vga_rom_for_gpu {
+        let rom = if has_gpu {
+            ("pci1af4,1050.rom", patch_pci_rom(VGABIOS, 0x1af4, 0x1050))
+        } else {
+            ("pci1234,1111.rom", VGABIOS.to_vec())
+        };
+        files.push(rom);
+    }
+    files.extend(tables::files(
+        m.ram.len, m.cpus, windows, tpm, bios, strings,
+    ));
+    FwCfg::new(m.cpus, low, files)
 }
 
 /// A file for the guest's systemd, which looks for such strings in the SMBIOS
@@ -207,6 +289,16 @@ mod tests {
             assert_eq!(fs::read(&path)?, VARS);
         }
         Ok(())
+    }
+
+    #[test]
+    fn vgabios_rom_patches_pcir_and_checksum() {
+        assert_eq!(&VGABIOS[..2], &[0x55, 0xaa]);
+        let patched = patch_pci_rom(VGABIOS, 0x1af4, 0x1050);
+        let pcir = usize::from(u16::from_le_bytes([patched[0x18], patched[0x19]]));
+        assert_eq!(&patched[pcir..pcir + 4], b"PCIR");
+        assert_eq!(&patched[pcir + 4..pcir + 8], &[0xf4, 0x1a, 0x50, 0x10]);
+        assert_eq!(patched.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
     }
 
     #[test]

@@ -1,6 +1,11 @@
 //! Offline installer catalog and unverified images. A size match is only a hint
 //! until the entire locked file has been hashed.
-use crate::{Firmware, Vm, bootcfg, iso::Iso, udf::Udf, windows};
+use crate::{
+    Firmware, Vm, bootcfg,
+    iso::{self, Iso},
+    udf::Udf,
+    windows,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -50,6 +55,10 @@ pub struct Detected {
     pub direct: bool,
     /// It has a boot loader for UEFI firmware.
     pub uefi: bool,
+    /// It has a boot image for legacy BIOS firmware.
+    pub bios: bool,
+    /// It needs legacy PCI-IDE drives (e.g. ReactOS).
+    pub ide: bool,
     /// It installs Windows.
     pub windows: Option<windows::Media>,
 }
@@ -60,6 +69,8 @@ impl Detected {
             image: Candidate::Catalog(id),
             direct: true,
             uefi: true,
+            bios: true,
+            ide: false,
             windows: None,
         }
     }
@@ -68,6 +79,7 @@ impl Detected {
         match firmware {
             Firmware::Direct => self.direct,
             Firmware::Uefi => self.uefi,
+            Firmware::Bios => self.bios,
         }
     }
 
@@ -75,15 +87,49 @@ impl Detected {
     pub fn firmware(&self) -> Firmware {
         if self.direct {
             Firmware::Direct
-        } else {
+        } else if self.uefi {
             Firmware::Uefi
+        } else {
+            Firmware::Bios
+        }
+    }
+
+    /// Windows 7 / Server 2008 R2 and legacy IDE guests (ReactOS) lack
+    /// `viogpudo`, so default them to Bochs VBE framebuffer (`1234:1111`),
+    /// which also exposes EDID to SeaVGABIOS.
+    pub fn display(&self) -> crate::DisplayMode {
+        if self.ide || matches!(&self.windows, Some(m) if !m.supports_uefi) {
+            crate::DisplayMode::Framebuffer
+        } else {
+            crate::DisplayMode::Gpu
+        }
+    }
+
+    /// Why this image cannot start with `firmware`.
+    pub fn unsupported_reason(&self, firmware: Firmware) -> &'static str {
+        match firmware {
+            Firmware::Direct if self.windows.is_some() => windows::NEEDS_FIRMWARE,
+            Firmware::Direct if self.uefi => NEEDS_UEFI,
+            Firmware::Direct => NEEDS_BIOS,
+            Firmware::Uefi if self.windows.as_ref().is_some_and(|w| !w.supports_uefi) => {
+                windows::WIN7_NEEDS_BIOS
+            }
+            Firmware::Uefi if self.direct => NEEDS_DIRECT,
+            Firmware::Uefi => NEEDS_BIOS_ONLY,
+            Firmware::Bios if self.direct => NEEDS_DIRECT,
+            Firmware::Bios => NEEDS_UEFI_FOR_BIOS,
         }
     }
 }
 
 pub const NEEDS_UEFI: &str = "BlueVM found no Linux kernel and initrd in this ISO's boot menu, so it cannot start it directly. The ISO has a boot loader for UEFI.";
+pub const NEEDS_BIOS: &str = "BlueVM found no Linux kernel and initrd in this ISO's boot menu, so it cannot start it directly. The ISO has a boot image for legacy BIOS.";
 pub const NEEDS_DIRECT: &str =
     "This ISO has no boot loader for UEFI. BlueVM can only start it directly.";
+pub const NEEDS_BIOS_ONLY: &str =
+    "This ISO has no boot loader for UEFI. Use legacy BIOS firmware for it.";
+pub const NEEDS_UEFI_FOR_BIOS: &str =
+    "This ISO has no boot image for legacy BIOS. Use UEFI firmware for it.";
 
 pub const UNVERIFIED_WARNING: &str = "BlueVM cannot verify this image and has not tested it. Compare its SHA-256 with the publisher's before you install.";
 const DEFAULT_MEMORY_MIB: u32 = 4096;
@@ -183,9 +229,7 @@ pub fn check_start(vm: &Vm) -> Result<()> {
     let detected = detect_iso(path)?;
     match vm.firmware() {
         firmware if detected.supports(firmware) => Ok(()),
-        Firmware::Uefi => bail!(NEEDS_DIRECT),
-        Firmware::Direct if detected.windows.is_some() => bail!(windows::NEEDS_UEFI),
-        Firmware::Direct => bail!(NEEDS_UEFI),
+        firmware => bail!("{}", detected.unsupported_reason(firmware)),
     }
 }
 
@@ -243,10 +287,19 @@ fn candidate(path: &Path, file: &File) -> Result<Detected> {
         );
     }
     if let Some(media) = windows::detect(file)? {
+        let (has_bios, has_efi) = iso::el_torito_platforms(file)?;
+        let uefi = media.supports_uefi && has_efi;
+        let bios = has_bios;
+        ensure!(
+            uefi || bios,
+            "This Windows ISO has no boot image for UEFI or legacy BIOS."
+        );
         return Ok(Detected {
             image: Candidate::Custom(media.name.into()),
             direct: false,
-            uefi: true,
+            uefi,
+            bios,
+            ide: false,
             windows: Some(media),
         });
     }
@@ -256,18 +309,24 @@ fn candidate(path: &Path, file: &File) -> Result<Detected> {
         tracing::warn!(%error, "ignoring the partitions of an ISO");
         false
     });
+    let bios = iso.has_bios_boot().unwrap_or_else(|error| {
+        tracing::warn!(%error, "ignoring the boot catalog of an ISO");
+        false
+    });
     let direct = match bootcfg::media(&iso) {
         Ok(entry) => entry.is_some(),
-        Err(error) if uefi => {
+        Err(error) if uefi || bios => {
             tracing::warn!(%error, "ignoring the boot menu of an ISO");
             false
         }
         Err(error) => return Err(error),
     };
     ensure!(
-        direct || uefi,
-        "BlueVM found no Linux kernel and initrd in this ISO's boot menu, and no boot loader for UEFI, so it cannot start it."
+        direct || uefi || bios,
+        "BlueVM found no Linux kernel and initrd in this ISO's boot menu, and no boot loader for UEFI or legacy BIOS, so it cannot start it."
     );
+    let ide =
+        bios && iso.require("freeldr.ini").is_ok() && iso.require("i386/txtsetup.sif").is_ok();
     let label = match iso.label() {
         "" => path.file_stem().unwrap_or_default().to_string_lossy(),
         label => label.into(),
@@ -276,6 +335,8 @@ fn candidate(path: &Path, file: &File) -> Result<Detected> {
         image: Candidate::Custom(label.into_owned()),
         direct,
         uefi,
+        bios,
+        ide,
         windows: None,
     })
 }
@@ -297,11 +358,15 @@ pub fn identify_iso(
     let detected = candidate(path, &file)?;
     let windows = detected.windows.is_some();
     if !detected.supports(firmware) {
-        match firmware {
-            Firmware::Direct if windows => bail!(windows::NEEDS_UEFI),
-            Firmware::Direct => bail!("{NEEDS_UEFI} Use --firmware uefi for it."),
-            Firmware::Uefi => bail!(NEEDS_DIRECT),
-        }
+        let reason = detected.unsupported_reason(firmware);
+        let hint = match (firmware, detected.firmware()) {
+            (Firmware::Direct, Firmware::Uefi) if !windows => " Use --firmware uefi for it.",
+            (Firmware::Direct, Firmware::Bios) if !windows => " Use --firmware bios for it.",
+            (Firmware::Uefi, Firmware::Bios) if !windows => " Use --firmware bios for it.",
+            (Firmware::Bios, Firmware::Uefi) if !windows => " Use --firmware uefi for it.",
+            _ => "",
+        };
+        bail!("{reason}{hint}");
     }
     match detected.image {
         Candidate::Catalog(id) => {
@@ -403,9 +468,16 @@ mod tests {
         b"menuentry 'Live' {\n linux /live/vmlinuz root=live:X quiet\n initrd /live/initrd\n}";
 
     fn save(path: &Path, files: &[(&str, &[u8])], uefi: bool) -> Result<()> {
+        save_with(path, files, uefi, false)
+    }
+
+    fn save_with(path: &Path, files: &[(&str, &[u8])], uefi: bool, bios: bool) -> Result<()> {
         let mut image = crate::iso::tests::image("Example 1.0", files)?;
         if uefi {
             crate::iso::tests::partition(&image, 0xef, None)?;
+        }
+        if bios {
+            crate::iso::tests::el_torito(&image, 0x00, true, &[])?;
         }
         image.rewind()?;
         std::io::copy(&mut image, &mut File::create(path)?)?;
@@ -426,6 +498,8 @@ mod tests {
             image: Candidate::Custom("Example 1.0".into()),
             direct: true,
             uefi: false,
+            bios: false,
+            ide: false,
             windows: None,
         };
         assert_eq!(detect_iso(&path)?, expected);
@@ -473,17 +547,40 @@ mod tests {
         identify_iso(&moved, true, Firmware::Uefi)?;
         let error = identify_iso(&moved, true, Firmware::Direct).unwrap_err();
         assert!(error.to_string().contains("--firmware uefi"), "{error}");
+        let error = identify_iso(&moved, true, Firmware::Bios).unwrap_err();
+        assert!(error.to_string().contains("--firmware uefi"), "{error}");
 
-        // Windows only starts with UEFI firmware.
+        // BIOS-only ISO defaults to BIOS and rejects Direct/UEFI.
+        save_with(&moved, &files[..2], false, true)?;
+        let found = detect_iso(&moved)?;
+        assert_eq!(found.firmware(), Firmware::Bios);
+        assert!(found.bios && !found.uefi && !found.direct);
+        identify_iso(&moved, true, Firmware::Bios)?;
+        let error = identify_iso(&moved, true, Firmware::Direct).unwrap_err();
+        assert!(error.to_string().contains("--firmware bios"), "{error}");
+        let error = identify_iso(&moved, true, Firmware::Uefi).unwrap_err();
+        assert!(error.to_string().contains("--firmware bios"), "{error}");
+
+        // Windows 11 supports UEFI and BIOS (defaults to UEFI).
         std::fs::write(&moved, windows::tests::image(9, 26100, "Client"))?;
         let found = detect_iso(&moved)?;
         assert_eq!(found.firmware(), Firmware::Uefi);
         assert!(found.windows.is_some() && !found.supports(Firmware::Direct));
+        assert!(found.supports(Firmware::Bios));
         let (id, custom, windows) = identify_iso(&moved, true, Firmware::Uefi)?;
         assert_eq!((id, windows), (InstallerId::Other, true));
         assert_eq!(custom.unwrap().label, "Windows 11");
         let error = identify_iso(&moved, true, Firmware::Direct).unwrap_err();
-        assert_eq!(error.to_string(), windows::NEEDS_UEFI);
+        assert_eq!(error.to_string(), windows::NEEDS_FIRMWARE);
+
+        // Windows 7 supports BIOS only.
+        std::fs::write(&moved, windows::tests::image(9, 7601, "Client"))?;
+        let found = detect_iso(&moved)?;
+        assert_eq!(found.firmware(), Firmware::Bios);
+        assert!(found.bios && !found.uefi && !found.direct);
+        identify_iso(&moved, true, Firmware::Bios)?;
+        let error = identify_iso(&moved, true, Firmware::Uefi).unwrap_err();
+        assert_eq!(error.to_string(), windows::WIN7_NEEDS_BIOS);
         assert!(open_drivers(&moved).is_err());
 
         std::fs::write(&moved, b"text")?;

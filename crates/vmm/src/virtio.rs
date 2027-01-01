@@ -253,6 +253,10 @@ impl PciCore {
         (self.msix_ctrl() & MSIX_CTRL_MASK_ALL) != 0
     }
 
+    pub fn irq_line(&self) -> u8 {
+        self.config[60]
+    }
+
     pub fn intx_asserted(&self, isr: u8) -> bool {
         !self.msix_enabled() && (self.command() & PCI_COMMAND_INTX_DISABLE) == 0 && isr != 0
     }
@@ -418,8 +422,8 @@ impl PciCore {
                         self.config[off..off + 4].copy_from_slice(&(v & 0xffff_f000).to_le_bytes());
                     }
                 }
-                60 if width == 1 => {
-                    self.config[60] = v as u8;
+                60 if matches!(width, 1 | 2 | 4) => {
+                    self.config[60] = bytes[0];
                 }
                 _ if (off == MSIX_CAP_OFF + 2 || off == MSIX_CAP_OFF + 3)
                     && off + w <= MSIX_CAP_OFF + 4 =>

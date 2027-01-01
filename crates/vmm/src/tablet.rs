@@ -211,6 +211,10 @@ impl Tablet {
         self.state.load_fields(saved.fields);
         Ok(())
     }
+    pub fn irq_line(&self) -> u8 {
+        self.pci.irq_line()
+    }
+
     pub fn intx_asserted(&self) -> bool {
         self.pci.intx_asserted(self.state.isr)
     }

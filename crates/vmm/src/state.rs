@@ -36,7 +36,8 @@ use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
 // 7: v0.24 and v0.25. Installed guests have a DVD drive.
 // 8: v0.26. The sound device can have a microphone.
 // 9: v0.27. The guest has a device that returns memory to Windows.
-const FORMAT: u32 = 9;
+// 10: v0.29. Legacy BIOS firmware (SeaBIOS), VGA text mode, and ELCR state.
+const FORMAT: u32 = 10;
 const OLDEST_FORMAT: u32 = 2;
 const MAGIC: [u8; 8] = *b"BLUEVMST";
 const PAGE: usize = 4096;

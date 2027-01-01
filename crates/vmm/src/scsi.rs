@@ -501,6 +501,26 @@ pub struct Scsi {
 }
 
 impl Scsi {
+    /// Create a virtio-scsi controller with a fixed, non-ejectable ISO CD-ROM.
+    pub fn fixed(
+        slot: u8,
+        path: &std::path::Path,
+        file: std::fs::File,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self> {
+        let (_, commands) = async_channel::bounded(1);
+        let (ejected, _) = std::sync::mpsc::channel();
+        let tray = disc::Tray {
+            disc: Some(Disc::fixed(path, file)?),
+            link: Link {
+                commands,
+                ejected,
+                wake: wake.clone(),
+            },
+        };
+        Self::new(slot, tray, wake)
+    }
+
     pub fn new(slot: u8, tray: disc::Tray, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
         let mut state = Transport::new(tray.link);
         if let Some(disc) = tray.disc {
@@ -555,6 +575,10 @@ impl Scsi {
 
     pub fn close(self) -> Result<()> {
         self.state.backend.map_or(Ok(()), |backend| backend.close())
+    }
+
+    pub fn irq_line(&self) -> u8 {
+        self.pci.irq_line()
     }
 
     pub fn intx_asserted(&self) -> bool {

@@ -19,6 +19,8 @@ pub enum Firmware {
     #[default]
     Direct,
     Uefi,
+    /// Legacy PC BIOS (SeaBIOS).
+    Bios,
 }
 
 const FIRMWARE_NOTE: &str = "The firmware of a VM cannot be changed later.";
@@ -26,6 +28,7 @@ const UEFI_WARNING: &str =
     "BlueVM 0.20 and older stop listing this library once it has a VM with UEFI firmware.";
 const SECURITY_WARNING: &str =
     "BlueVM 0.22 and older stop listing this library once it has a VM with a TPM or Secure Boot.";
+const BIOS_WARNING: &str = "BlueVM 0.28 and older show a note instead of a VM with BIOS firmware.";
 pub const SECURITY_NEEDS_UEFI: &str = "A TPM and Secure Boot need UEFI firmware.";
 pub const TPM_OFF_WARNING: &str = "Without its TPM, the VM loses the keys in it. A guest that unlocks its disk with them needs its recovery key or password at the next start.";
 
@@ -69,25 +72,36 @@ impl Security {
 }
 
 impl Firmware {
-    pub const ALL: [Self; 2] = [Self::Direct, Self::Uefi];
+    pub const ALL: [Self; 3] = [Self::Direct, Self::Uefi, Self::Bios];
 
     /// What people should know before they create a VM with this.
-    pub fn notes(self, security: Security, windows: bool) -> Vec<&'static str> {
+    pub fn notes(self, security: Security, windows: Option<&windows::Media>) -> Vec<&'static str> {
         if self == Self::Direct {
             return Vec::new();
         }
+        if self == Self::Bios {
+            let mut notes = vec![FIRMWARE_NOTE];
+            if let Some(media) = windows {
+                notes.push(windows::LICENSE_NOTE);
+                if media.win11 {
+                    notes.push(windows::UNSUPPORTED_NOTE);
+                }
+            }
+            notes.push(BIOS_WARNING);
+            return notes;
+        }
         let mut notes = match windows {
-            true => vec![windows::LICENSE_NOTE],
-            false => vec![FIRMWARE_NOTE],
+            Some(_) => vec![windows::LICENSE_NOTE],
+            None => vec![FIRMWARE_NOTE],
         };
-        if windows && !security.is_complete() {
+        if windows.is_some_and(|w| w.win11) && !security.is_complete() {
             notes.push(windows::UNSUPPORTED_NOTE);
         }
-        notes.extend(security.notes(Security::default(), windows));
+        notes.extend(security.notes(Security::default(), windows.is_some()));
         if security == Security::default() {
             notes.push(match windows {
-                true => windows::VERSION_WARNING,
-                false => UEFI_WARNING,
+                Some(_) => windows::VERSION_WARNING,
+                None => UEFI_WARNING,
             });
         }
         notes
@@ -99,6 +113,7 @@ impl std::fmt::Display for Firmware {
         f.write_str(match self {
             Self::Direct => "Direct start",
             Self::Uefi => "UEFI",
+            Self::Bios => "BIOS",
         })
     }
 }
@@ -109,7 +124,8 @@ impl std::str::FromStr for Firmware {
         match s {
             "direct" => Ok(Self::Direct),
             "uefi" => Ok(Self::Uefi),
-            _ => Err("expected direct or uefi"),
+            "bios" => Ok(Self::Bios),
+            _ => Err("expected direct, uefi or bios"),
         }
     }
 }
@@ -185,9 +201,10 @@ impl Uefi {
 
 impl Vm {
     pub fn firmware(&self) -> Firmware {
-        match self.uefi {
-            None => Firmware::Direct,
-            Some(_) => Firmware::Uefi,
+        match (self.uefi.is_some(), self.bios) {
+            (true, _) => Firmware::Uefi,
+            (false, true) => Firmware::Bios,
+            (false, false) => Firmware::Direct,
         }
     }
 
@@ -262,7 +279,7 @@ pub(crate) fn choose(
     tpm: Option<bool>,
     secure_boot: Option<bool>,
 ) -> Result<Option<Uefi>> {
-    if firmware == Firmware::Direct {
+    if firmware != Firmware::Uefi {
         ensure!(
             tpm != Some(true) && secure_boot != Some(true),
             SECURITY_NEEDS_UEFI

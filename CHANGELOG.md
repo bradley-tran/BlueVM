@@ -1,5 +1,17 @@
 # Revision history of BlueVM
 
+## 0.29.0 -- 2027-01-01
+
+- **Legacy BIOS firmware (SeaBIOS + SeaVGABIOS):** choose **BIOS** under **Firmware** in **New VM**, or pass `--firmware bios` to `bluevm create`. Boots BIOS-only Linux ISOs (isolinux / GRUB-on-MBR / non-hybrid El Torito CDs), MBR-installed Linux disks, real-mode BIOS payloads, and older x64 Windows (**Windows 7, 8, 8.1, and 10**) in legacy BIOS mode. See [Legacy BIOS](docs/linux-guests.md#legacy-bios) and [Windows guests](docs/windows-guests.md).
+- **80×25 / 80×50 VGA text mode and Bochs VBE display:** BlueVM renders the VGA text buffer at `0xB8000` with SeaVGABIOS's CP437 8×16 font, CRTC scrolling, and hardware cursor, plus 16/24/32 bpp VBE linear framebuffers before switching to **Virtio GPU** when the guest driver loads.
+- **Older Windows guests:** BlueVM now detects Windows 7, 8, 8.1, 10, and Server 2008 R2+ (x64). Windows 7 requires BIOS firmware and uses the Bochs VBE framebuffer (`virtio-win` has no `viogpudo` or `viofs` driver for Windows 7). The driver and guest tool scripts select the matching `w7`/`w8`/`w8.1`/`w10`/`w11` folder automatically.
+- **BIOS installation CD-ROM:** Linux VMs with BIOS firmware attach the installer ISO as a `virtio-scsi` CD-ROM (`/dev/sr0`), matching the post-install DVD drive and supporting non-hybrid El Torito ISOs.
+- **Legacy PCI-IDE (PIIX3 `8086:7010`):** choose **Legacy IDE drives** in **New VM** (BIOS mode) or pass `--firmware bios --ide on` to `bluevm create` for ReactOS and older BIOS systems lacking VirtIO or AHCI drivers (auto-selected for ReactOS ISOs, with ATA hard disk, ATAPI CD-ROM, Bus Master DMA, and Intel HDA audio; unsupported VirtIO tablet, shared-folder, console, RNG, and memory balloon devices are omitted).
+- **Press Esc** during the SeaBIOS startup screen to open its boot menu. The console forwards keys automatically until the guest loads its tablet driver.
+- **No TPM or Secure Boot in BIOS mode.** Existing Direct and UEFI VMs keep configuration versions 1–7 untouched.
+- **v0.28 and older show a note instead of a VM with BIOS firmware.** They continue to work with all other VMs.
+- VMs that you suspended with v0.16 or newer resume in v0.29.
+
 ## 0.28.0 -- 2026-12-30
 
 - **Copy files and folders out of the guest**, with **Copy from guest** in the manager or `bluevm copy Debian:/home/me/report.pdf .`. This works in Linux and Windows guests, without a shared folder and without anybody logged in. Nothing on your PC is replaced. See [Copy files from the guest](docs/clipboard-and-files.md#copy-files-from-the-guest).

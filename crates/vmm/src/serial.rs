@@ -875,6 +875,10 @@ impl Serial {
         self.state.sync_active(console_visible);
     }
 
+    pub fn irq_line(&self) -> u8 {
+        self.pci.irq_line()
+    }
+
     pub fn intx_asserted(&self) -> bool {
         self.pci.intx_asserted(self.state.isr)
     }

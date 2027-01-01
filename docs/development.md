@@ -15,7 +15,7 @@ cargo test --workspace --locked
 
 The GUI and CLI start the `bluevm-runner.exe` beside them. After changing VM code, run `cargo build --workspace --locked` and start the VM again. Running `cargo run -p bluevm-gui` alone can leave an older runner in place. The debug profile optimizes the virtual machine monitor while keeping debug assertions enabled.
 
-The package script builds a static MSVC runtime and produces `target\BlueVM-0.28.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
+The package script builds a static MSVC runtime and produces `target\BlueVM-0.29.0-windows-x64.zip` with binaries, source, documentation, lockfile, changelog, license and notices. It excludes guest media and VM files.
 
 ## UEFI firmware
 
@@ -43,6 +43,28 @@ Without firmware, BlueVM passes kernel arguments. UEFI guests get the same infor
 | `systemd.mount-extra`, `tmpfiles.extra`, `systemd-growfs-root.service` | systemd credentials in SMBIOS strings of type 11 |
 
 The chipset looks like Intel's Q35 to the firmware, but only has what OVMF needs: the flash chip, `fw_cfg`, PCI configuration in memory and the power management registers. The **Software framebuffer** is QEMU's `bochs-display` in these VMs. Its memory stays in place while the guest has switched it off: Windows does that for a moment at its start, and draws at the same time with SSE instructions that `mmio.rs` does not emulate.
+
+## Legacy BIOS firmware
+
+`crates/vmm/firmware` also contains SeaBIOS (`bios.bin`, 256 KiB), SeaVGABIOS (`vgabios.bin`), and the extracted CP437 8×16 bitmap font (`vgafont16.bin`) from SeaBIOS `rel-1.17.0` (commit `b52ca86e094d19b58e2304417787e96b940e39c6`). Rebuild them on Ubuntu or in WSL:
+
+```bash
+bash scripts/build-bios.sh
+```
+
+| File | SHA-256 |
+| --- | --- |
+| `bios.bin` | `879d8d308b2ed4c55d64f52b80c357f4179c84ab257fb67abc5afe1858c872cf` |
+| `vgabios.bin` | `b1cbaddb2d7a3d427b7f7496e8a297ce8dc074d405250d801d0e839037eb9e88` |
+| `vgafont16.bin` | `c7dd5990fa5401649cf69e9bbb4c8a51f86865939b9318281a27de7f314eda3a` |
+
+Key differences from UEFI VMs:
+
+- **Q35 memory map:** SeaBIOS unconditionally places `PCIEXBAR` (PCIe ECAM) at `0xB000_0000..0xC000_0000` and allocates 32-bit PCI BARs in `0xC000_0000..0xFEC0_0000`. BIOS VMs therefore use `BIOS_LOW_LIMIT = 0xB000_0000` (2816 MiB) while Direct and UEFI VMs keep `0xC000_0000` / `ECAM = 0xE000_0000`.
+- **ROM loading:** `bios.bin` is mapped read-only-executable at `0xFFFC_0000..0x1_0000_0000` and pre-copied into shadow RAM at `0x000C_0000..0x0010_0000`.
+- **VGA text mode & VBE:** `vga.rs` tracks legacy VGA registers (`0x3B4`/`0x3B5`/`0x3BA`, `0x3C0..=0x3DF`, including 16-bit index+data writes) and renders 80×25 / 80×50 text from `0xB8000` into a 640×400 RGBA frame when VBE is disabled. `video.rs` also exposes Bochs DISPI I/O ports `0x01CE`/`0x01CF` and 16/24/32 bpp linear framebuffers. For `DisplayMode::Gpu`, the `PCIR` vendor/device IDs of `vgabios.bin` are patched to `1af4:1050` with a recomputed checksum and served as `pci1af4,1050.rom` over `fw_cfg`.
+- **ACPI & SMBIOS:** FADT clears `VGA_NOT_PRESENT` (`0b011`), `MCFG` and `MEM_` use `0xB000_0000`, and SMBIOS emits a 31-byte SMBIOS 2.8 (`_SM_` + `_DMI_`) entry point for compatibility with Windows 7/8/8.1/10 and Linux.
+- **Configuration & saved state:** `vm.json` uses version **8** when `bios: true` (existing Direct and UEFI VMs remain at versions 1–7). Saved memory format is **10** (adding `elcr`, `vga`, `dispi_index`, and optional `SavedFirmware::flash`, all `#[serde(default)]` for v0.16–v0.28 resume compatibility).
 
 ## TPM, Secure Boot and encryption
 

@@ -59,11 +59,34 @@ If an ISO has no menu entry that BlueVM can start directly, **New VM** selects U
 - **Larger disk:** BlueVM extends the root partition only if it can read the guest's boot menu, and the guest extends the file system only with systemd 256 or newer. Otherwise the manager says what to run in the guest.
 - **`serial.log`** contains the messages of the firmware and boot loader, but usually none of the kernel. To see them, start the guest's kernel with `console=ttyS0`.
 - **The guest sees KVM.** `systemd-detect-virt` prints `kvm`, because the firmware and Linux only trust the clocks of hypervisors that they know. None of KVM's features are available.
-- **Not available:** network boot, legacy BIOS and systems other than Linux and [Windows](windows-guests.md). The [faster Ubuntu installation](#ubuntu-installation-speed) needs direct start.
+- **Not available:** network boot and systems other than Linux, [Windows](windows-guests.md) and simple real-mode BIOS images. The [faster Ubuntu installation](#ubuntu-installation-speed) needs direct start.
 
 **v0.20 and older stop listing the whole library once it contains a VM with UEFI firmware.** Existing VMs do not change.
 
 BlueVM contains the firmware OVMF from the [TianoCore EDK II](https://github.com/tianocore/edk2) project, built by [build-firmware.sh](../scripts/build-firmware.sh) with one [small change](../scripts/build-firmware.patch). Its [license](../crates/vmm/firmware/LICENSE.txt) is BSD-2-Clause-Patent, and it includes OpenSSL under Apache-2.0.
+
+## Legacy BIOS
+
+A new VM can also start with a legacy PC BIOS (SeaBIOS + SeaVGABIOS), for BIOS-only Linux ISOs (isolinux, GRUB on MBR, or non-hybrid El Torito CDs), MBR-installed disks, or older x64 Windows guests:
+
+```powershell
+.\bluevm.exe create Legacy --iso .\legacy.iso --allow-unverified --firmware bios
+```
+
+| | Direct start (default) | UEFI | Legacy BIOS |
+| --- | --- | --- | --- |
+| **Boot menu** | None. BlueVM picks the entry. | The guest's own (GPT/ESP) | SeaBIOS + MBR / El Torito |
+| **Early display** | Software / Virtio GPU | GOP / Bochs framebuffer | 80×25 / 80×50 VGA text mode and 16/24/32 bpp VBE |
+| **TPM / Secure Boot** | No | Optional | No |
+
+- **Boot menu:** press **Esc** while SeaBIOS waits (about 2 seconds). The console forwards keys without a click until the guest starts its tablet driver.
+- **Installation CD-ROM:** Linux BIOS guests attach the installer ISO as a `virtio-scsi` CD-ROM (`/dev/sr0`) so non-hybrid El Torito images boot directly.
+- **Legacy PCI-IDE drives (ReactOS / older systems):** pass `--firmware bios --ide on` (or check **Legacy IDE drives** in **New VM**) to emulate an Intel PIIX3 IDE controller (`8086:7010`) with an ATA disk, ATAPI CD-ROM, Bus Master DMA, and Intel HDA audio (`8086:293e`). Unsupported VirtIO devices (tablet, shared folders, console/clipboard, RNG, and memory balloon) are omitted in IDE mode so ReactOS does not prompt for missing drivers. ReactOS ISOs select BIOS, IDE, and the **Software framebuffer** automatically.
+- **Windows 7 / 8 / 8.1 / 10:** Windows 7 requires BIOS firmware (pure OVMF has no CSM). See [Windows guests](windows-guests.md).
+- **`serial.log`** captures SeaBIOS and SeaVGABIOS messages written to debug port `0x402`, plus any guest output written to `COM1`.
+- **v0.28 and older show a note instead of a VM with BIOS firmware.** Existing Direct and UEFI VMs do not change.
+
+BlueVM contains SeaBIOS and SeaVGABIOS `rel-1.17.0` from the [SeaBIOS](https://www.seabios.org) project, built by [build-bios.sh](../scripts/build-bios.sh). Its [license](../crates/vmm/firmware/BIOS-LICENSE.txt) is LGPL-3.0-or-later.
 
 ## Ubuntu installation speed
 

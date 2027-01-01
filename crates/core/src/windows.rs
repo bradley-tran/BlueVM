@@ -55,6 +55,9 @@ pub(crate) const VERSION_WARNING: &str =
 pub const IMAGE_WARNING: &str = "BlueVM cannot verify this image. Compare its SHA-256 with the one on Microsoft's download page before you install.";
 pub const UNTESTED: &str = "BlueVM is only tested with Windows 11.";
 pub const NEEDS_UEFI: &str = "Windows needs UEFI firmware.";
+pub const NEEDS_FIRMWARE: &str = "Windows needs UEFI or BIOS firmware.";
+pub const WIN7_NEEDS_BIOS: &str =
+    "Windows 7 needs BIOS firmware. Pure UEFI without CSM is not supported.";
 /// Windows has no driver of its own for the file system of shared folders.
 pub const SHARES_NOTE: &str = "Shared folders are on a drive in the guest. Install WinFsp there once, from https://winfsp.dev.";
 pub(crate) const NEEDS_DRIVERS: &str =
@@ -71,10 +74,14 @@ const MAX_XML: u64 = 4 << 20;
 /// What an image installs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Media {
-    /// Such as `Windows 11`.
+    /// Such as `Windows 11` or `Windows 7`.
     pub name: &'static str,
     /// BlueVM is tested with Windows 11 only.
     pub tested: bool,
+    /// Windows 7 x64 requires legacy BIOS (pure OVMF lacks CSM).
+    pub supports_uefi: bool,
+    /// Whether Windows 11 TPM, Secure Boot and hardware minimums apply.
+    pub win11: bool,
 }
 
 /// Bytes of an image that BlueVM shows differently to the guest.
@@ -106,15 +113,21 @@ pub fn detect(file: &File) -> Result<Option<Media>> {
     }
     let build = tag(&xml, "BUILD").and_then(|b| b.parse().ok()).unwrap_or(0);
     let server = tag(&xml, "INSTALLATIONTYPE").is_some_and(|t| t.starts_with("Server"));
-    let (name, tested) = match build {
-        _ if server => ("Windows Server", false),
-        22000.. => ("Windows 11", true),
-        10240.. => ("Windows 10", false),
-        _ => bail!(
-            "BlueVM supports only Windows 10, Windows 11 and newer versions of Windows Server."
-        ),
+    let (name, tested, supports_uefi, win11) = match build {
+        _ if server && build >= 7600 => ("Windows Server", false, build >= 9200, false),
+        22000.. => ("Windows 11", true, true, true),
+        10240.. => ("Windows 10", false, true, false),
+        9600.. => ("Windows 8.1", false, true, false),
+        9200.. => ("Windows 8", false, true, false),
+        7600.. => ("Windows 7", false, false, false),
+        _ => bail!("BlueVM supports Windows 7 and newer (x64)."),
     };
-    Ok(Some(Media { name, tested }))
+    Ok(Some(Media {
+        name,
+        tested,
+        supports_uefi,
+        win11,
+    }))
 }
 
 /// The XML text in a WIM file.
@@ -197,16 +210,21 @@ pub(crate) mod tests {
         let sector = |n: usize| n * SECTOR as usize;
         image[sector(17)..][..30].copy_from_slice(b"\0CD001\x01EL TORITO SPECIFICATION");
         image[sector(17) + 0x47] = 22;
-        for (i, entry) in [
-            [1, 0, 0, 0],
-            [0x88, 0, 0, 0],
-            [0x91, 0xef, 1, 0],
-            [0x88, 0, 0, 0],
-        ]
-        .iter()
-        .enumerate()
+        let mut entry0 = [0u8; 32];
+        entry0[0] = 1;
+        entry0[30..32].copy_from_slice(&[0x55, 0xaa]);
+        let sum = entry0
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .fold(0u16, |s, &b| s.wrapping_add(u16::from_le_bytes(b)));
+        entry0[28..30].copy_from_slice(&sum.wrapping_neg().to_le_bytes());
+        image[sector(22)..][..32].copy_from_slice(&entry0);
+        for (i, entry) in [[0x88, 0, 0, 0], [0x91, 0xef, 1, 0], [0x88, 0, 0, 0]]
+            .iter()
+            .enumerate()
         {
-            image[sector(22) + i * 32..][..4].copy_from_slice(entry);
+            image[sector(22) + (i + 1) * 32..][..4].copy_from_slice(entry);
         }
         image[sector(22) + 3 * 32 + 6] = 1;
         image[sector(22) + 3 * 32 + 8] = 99;
@@ -216,19 +234,32 @@ pub(crate) mod tests {
     #[test]
     fn tell_versions_apart() -> Result<()> {
         let look = |arch, build, kind| detect(&udf::file(&image(arch, build, kind))?);
-        for (build, kind, name, tested) in [
-            (26100, "Client", "Windows 11", true),
-            (22000, "Client", "Windows 11", true),
-            (19045, "Client", "Windows 10", false),
-            (26100, "Server Core", "Windows Server", false),
+        for (build, kind, name, tested, supports_uefi, win11) in [
+            (26100, "Client", "Windows 11", true, true, true),
+            (22000, "Client", "Windows 11", true, true, true),
+            (19045, "Client", "Windows 10", false, true, false),
+            (9600, "Client", "Windows 8.1", false, true, false),
+            (9200, "Client", "Windows 8", false, true, false),
+            (7601, "Client", "Windows 7", false, false, false),
+            (26100, "Server Core", "Windows Server", false, true, false),
+            (7601, "Server Core", "Windows Server", false, false, false),
         ] {
             let media = look(9, build, kind)?;
-            assert_eq!(media, Some(Media { name, tested }), "{build} {kind}");
+            assert_eq!(
+                media,
+                Some(Media {
+                    name,
+                    tested,
+                    supports_uefi,
+                    win11,
+                }),
+                "{build} {kind}"
+            );
         }
         let arm = look(12, 26100, "Client").unwrap_err().to_string();
         assert!(arm.contains("ARM"), "{arm}");
         assert!(look(0, 19045, "Client").is_err());
-        assert!(look(9, 9600, "Client").is_err());
+        assert!(look(9, 6002, "Client").is_err());
         let other = udf::image(&[("casper/vmlinuz", b"kernel")]);
         assert_eq!(detect(&udf::file(&other)?)?, None);
         Ok(())

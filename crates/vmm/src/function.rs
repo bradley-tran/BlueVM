@@ -76,6 +76,10 @@ impl Function {
         self.config[MSI + 2] & 1 != 0
     }
 
+    pub fn irq_line(&self) -> u8 {
+        self.config[60]
+    }
+
     /// Whether an interrupt goes through INTA#.
     pub fn uses_intx(&self) -> bool {
         !self.uses_messages() && self.command() & 1 << 10 == 0

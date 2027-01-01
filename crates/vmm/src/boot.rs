@@ -246,6 +246,36 @@ fn guard<T>(read: impl FnOnce() -> Result<T>) -> Result<T> {
         .unwrap_or_else(|_| bail!("the reader stopped unexpectedly"))
 }
 
+/// Whether legacy BIOS firmware finds a bootable MBR (and for Windows, an
+/// active partition with a bootable VBR).
+pub fn has_bios_loader(disk: &Arc<Disk>, windows: bool) -> Result<bool> {
+    let mut mbr = [0u8; 512];
+    disk.read_at(0, &mut mbr)?;
+    if mbr[510..512] != [0x55, 0xaa] || mbr[..440].iter().all(|&b| b == 0) {
+        return Ok(false);
+    }
+    if !windows {
+        return Ok(true);
+    }
+    let capacity = disk.capacity();
+    for entry in mbr[446..510].as_chunks::<16>().0 {
+        let status = entry[0];
+        let lba = u64::from(u32::from_le_bytes(entry[8..12].try_into().unwrap()));
+        let len = u32::from_le_bytes(entry[12..16].try_into().unwrap());
+        if status == 0x80 && lba > 0 && len > 0 {
+            let offset = lba.saturating_mul(512);
+            if offset.saturating_add(512) <= capacity {
+                let mut vbr = [0u8; 512];
+                disk.read_at(offset, &mut vbr)?;
+                if vbr[510..512] == [0x55, 0xaa] {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether UEFI firmware finds a boot loader on this disk. Its installer writes
 /// one, and until then the ISO has to start.
 pub fn has_efi_loader(disk: &Arc<Disk>) -> Result<bool> {
@@ -824,6 +854,55 @@ mod tests {
         }
         entry.initrds.push("/gone".into());
         assert!(Boot::from_entry(&Media, entry, InstallerId::Other).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn detects_bios_boot_loader_on_mbr_disks() -> Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        let make = |setup: fn(&mut std::fs::File) -> Result<()>| -> Result<Arc<Disk>> {
+            let mut f = tempfile::tempfile()?;
+            f.set_len(2 << 20)?;
+            setup(&mut f)?;
+            Ok(Arc::new(Disk::raw(f)?))
+        };
+        let blank = make(|_| Ok(()))?;
+        assert!(!has_bios_loader(&blank, false)?);
+        assert!(!has_bios_loader(&blank, true)?);
+
+        // Partitioned only (zero bootstrap code) is not installed.
+        let part_only = make(|f| {
+            f.seek(SeekFrom::Start(510))?;
+            Ok(f.write_all(&[0x55, 0xaa])?)
+        })?;
+        assert!(!has_bios_loader(&part_only, false)?);
+
+        // GRUB/Linux MBR with boot code and 55 aa.
+        let linux_mbr = make(|f| {
+            f.write_all(&[0xfa, 0xeb, 0xfe])?;
+            f.seek(SeekFrom::Start(510))?;
+            Ok(f.write_all(&[0x55, 0xaa])?)
+        })?;
+        assert!(has_bios_loader(&linux_mbr, false)?);
+        assert!(!has_bios_loader(&linux_mbr, true)?);
+
+        // Windows MBR with active partition and bootable VBR.
+        let win_mbr = make(|f| {
+            f.write_all(&[0xfa, 0xeb, 0xfe])?;
+            f.seek(SeekFrom::Start(446))?;
+            let mut entry = [0u8; 16];
+            entry[0] = 0x80;
+            entry[4] = 0x07;
+            entry[8..12].copy_from_slice(&2048u32.to_le_bytes());
+            entry[12..16].copy_from_slice(&2048u32.to_le_bytes());
+            f.write_all(&entry)?;
+            f.seek(SeekFrom::Start(510))?;
+            f.write_all(&[0x55, 0xaa])?;
+            f.seek(SeekFrom::Start(2048 * 512 + 510))?;
+            Ok(f.write_all(&[0x55, 0xaa])?)
+        })?;
+        assert!(has_bios_loader(&win_mbr, false)?);
+        assert!(has_bios_loader(&win_mbr, true)?);
         Ok(())
     }
 }

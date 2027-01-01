@@ -1,5 +1,5 @@
 use super::*;
-use bluevm_core::InstallerId;
+use bluevm_core::{InstallerId, Resolution};
 use std::{
     path::Path,
     process::Command,
@@ -49,6 +49,321 @@ fn whp_serial() -> Result<()> {
     supervised("tests::whp_serial", [1], 15, |_, _| smoke_test())
 }
 
+/// Build a bootable MBR image whose 16-bit code prints `"BLUEVM-BIOS-OK"` via
+/// INT 10h, reads sector 1 via INT 13h LBA (checking `0xBEEF`), writes `"@SUSP"`
+/// to COM1, optionally spins waiting for `[0x8002] != 0` across suspend/resume,
+/// writes `"OK\n"` to COM1, and powers off via ACPI S5 (`0x604`).
+fn bios_test_disk(wait_resume: bool) -> Result<std::fs::File> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut sector0 = [0u8; 512];
+    let mut code = Vec::new();
+    let emit = |c: &mut Vec<u8>, bytes: &[u8]| c.extend_from_slice(bytes);
+    // cli; xor ax, ax; mov ds, ax; mov es, ax; mov ss, ax; mov sp, 0x7c00; sti
+    emit(
+        &mut code,
+        &[
+            0xfa, 0x31, 0xc0, 0x8e, 0xd8, 0x8e, 0xc0, 0x8e, 0xd0, 0xbc, 0x00, 0x7c, 0xfb,
+        ],
+    );
+    // mov si, msg (patched below)
+    let msg_patch = code.len() + 1;
+    emit(&mut code, &[0xbe, 0x00, 0x00]);
+    // .print: lodsb; test al, al; jz .read
+    let print_loop = code.len();
+    emit(&mut code, &[0xac, 0x84, 0xc0, 0x74, 0x00]);
+    let print_jz = code.len() - 1;
+    // mov ah, 0x0e; xor bx, bx; int 0x10; jmp .print
+    emit(&mut code, &[0xb4, 0x0e, 0x31, 0xdb, 0xcd, 0x10, 0xeb]);
+    let rel = (print_loop as isize - (code.len() as isize + 1)) as i8;
+    code.push(rel as u8);
+    // .read:
+    let read_lbl = code.len();
+    code[print_jz] = (read_lbl - (print_jz + 1)) as u8;
+    // mov si, dap (patched below); mov dl, 0x80; mov ah, 0x42; int 0x13; jc .fail
+    let dap_patch = code.len() + 1;
+    emit(
+        &mut code,
+        &[
+            0xbe, 0x00, 0x00, 0xb2, 0x80, 0xb4, 0x42, 0xcd, 0x13, 0x72, 0x00,
+        ],
+    );
+    let read_jc = code.len() - 1;
+    // cmp word ptr [0x8000], 0xbeef; jne .fail
+    emit(&mut code, &[0x81, 0x3e, 0x00, 0x80, 0xef, 0xbe, 0x75, 0x00]);
+    let cmp_jne = code.len() - 1;
+    // mov dx, 0x3f8; emit "@SUSP"
+    emit(&mut code, &[0xba, 0xf8, 0x03]);
+    for ch in *b"@SUSP" {
+        emit(&mut code, &[0xb0, ch, 0xee]);
+    }
+    if wait_resume {
+        // .wait: cmp byte ptr [0x8002], 0; je .wait
+        let wait_lbl = code.len();
+        emit(&mut code, &[0x80, 0x3e, 0x02, 0x80, 0x00, 0x74]);
+        let rel = (wait_lbl as isize - (code.len() as isize + 1)) as i8;
+        code.push(rel as u8);
+    }
+    // Emit "OK\n" to COM1, then out 0x604, 0x2000; cli; hlt; jmp $-2
+    for ch in *b"OK\n" {
+        emit(&mut code, &[0xb0, ch, 0xee]);
+    }
+    emit(
+        &mut code,
+        &[
+            0xba, 0x04, 0x06, 0xb8, 0x00, 0x20, 0xef, 0xfa, 0xf4, 0xeb, 0xfd,
+        ],
+    );
+    // .fail: write 'E' to COM1 and power off
+    let fail_lbl = code.len();
+    code[read_jc] = (fail_lbl - (read_jc + 1)) as u8;
+    code[cmp_jne] = (fail_lbl - (cmp_jne + 1)) as u8;
+    emit(
+        &mut code,
+        &[
+            0xba, 0xf8, 0x03, 0xb0, b'E', 0xee, 0xba, 0x04, 0x06, 0xb8, 0x00, 0x20, 0xef, 0xfa,
+            0xf4, 0xeb, 0xfd,
+        ],
+    );
+
+    let msg_addr = (0x7c00 + code.len()) as u16;
+    code[msg_patch..msg_patch + 2].copy_from_slice(&msg_addr.to_le_bytes());
+    emit(&mut code, b"BLUEVM-BIOS-OK\0");
+    if !code.len().is_multiple_of(2) {
+        code.push(0);
+    }
+    let dap_addr = (0x7c00 + code.len()) as u16;
+    code[dap_patch..dap_patch + 2].copy_from_slice(&dap_addr.to_le_bytes());
+    // Disk Address Packet: size 16, reserved 0, count 1, buf 0000:8000, LBA 1.
+    emit(
+        &mut code,
+        &[
+            0x10, 0x00, 0x01, 0x00, 0x00, 0x80, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ],
+    );
+    assert!(code.len() <= 440);
+    sector0[..code.len()].copy_from_slice(&code);
+    sector0[510..512].copy_from_slice(&[0x55, 0xaa]);
+
+    let mut f = tempfile::tempfile()?;
+    f.set_len(2 << 20)?;
+    f.write_all(&sector0)?;
+    f.seek(SeekFrom::Start(512))?;
+    f.write_all(&[0xef, 0xbe, 0x00])?;
+    f.sync_all()?;
+    Ok(f)
+}
+
+#[test]
+#[ignore = "requires WHP and CPU virtualization"]
+fn whp_bios_boot() -> Result<()> {
+    supervised("tests::whp_bios_boot", [1, 2], 30, |_, cpus| {
+        for use_ahci in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let disk_file = bios_test_disk(false)?;
+            let disk = bluevm_core::Disk::raw(disk_file)?;
+            let host = vcpu::Host::current()?;
+            let platform = topology::Platform::Firmware(host.clocks());
+            let m =
+                Machine::with_features(64, cpus, Resolution::Hd, None, platform, Firmware::Bios)?;
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let drives = if use_ahci {
+                pci::Drives::Sata {
+                    tray: None,
+                    dvds: Vec::new(),
+                    installing: false,
+                }
+            } else {
+                pci::Drives::Virtio(None)
+            };
+            let pci = pci::Pci::new(
+                disk,
+                drives,
+                None,
+                None,
+                None,
+                None,
+                Some(serial::Serial::new(None, Default::default())),
+                cpus,
+                wake,
+            )?;
+            let log_path = dir.path().join("serial.log");
+            let serial = std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(&log_path)?;
+            let sink = Arc::new(ioapic::WhpInterruptSink(m.partition.clone()));
+            let mut board = Board::new(pci, serial, sink);
+            let windows = use_ahci.then_some([7; 16]);
+            let fw = firmware::Firmware::start_bios(&m, windows, false, false, false, &[])?;
+            board.use_firmware(
+                fw,
+                Some(video::Video::new_vga(Resolution::Hd)),
+                &m.ram,
+                cpus,
+            );
+            m.remap(board.mappings().unwrap_or_default())?;
+            let (_tx, rx) = std::sync::mpsc::channel();
+            let mut text_ok = false;
+            let (exit, board) = cpu::run(
+                &m,
+                board,
+                &rx,
+                &DisplayState::default(),
+                &mut |w, h, _, data| {
+                    if (w, h) == (640, 400)
+                        && data.as_chunks::<4>().0.iter().any(|p| p[..3] != [0; 3])
+                    {
+                        text_ok = true;
+                    }
+                },
+                &mut |_| {},
+                &mut || {},
+            )?;
+            assert_eq!(exit, Exit::Off, "ahci={use_ahci} cpus={cpus}");
+            let mut vga_mem = [0u8; 80 * 2 * 25];
+            m.ram.get(0xb8000, &mut vga_mem)?;
+            let chars: String = vga_mem
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| c[0] as char)
+                .collect();
+            let log = std::fs::read_to_string(&log_path)?;
+            assert!(log.contains("SeaBIOS"), "missing SeaBIOS banner:\n{log}");
+            assert!(
+                log.contains("VBE DISPI:") && !log.contains("No VBE DISPI"),
+                "SeaVGABIOS did not detect Bochs VBE DISPI:\n{log}"
+            );
+            assert!(
+                log.contains("@SUSPOK"),
+                "guest did not complete INT13+COM1:\n{log}"
+            );
+            assert!(
+                chars.contains("BLUEVM-BIOS-OK"),
+                "missing INT10 text at 0xB8000: {chars:?}"
+            );
+            assert!(text_ok, "VGA text renderer produced only black pixels");
+            board.pci.close()?;
+        }
+
+        // Real-mode suspend/resume smoke check on CPU count 1.
+        if cpus == 1 {
+            let dir = tempfile::tempdir()?;
+            let disk_file = bios_test_disk(true)?;
+            let host = vcpu::Host::current()?;
+            let platform = topology::Platform::Firmware(host.clocks());
+            let mut m =
+                Machine::with_features(64, 1, Resolution::Hd, None, platform, Firmware::Bios)?;
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let pci = pci::Pci::new(
+                bluevm_core::Disk::raw(disk_file.try_clone()?)?,
+                pci::Drives::Virtio(None),
+                None,
+                None,
+                None,
+                None,
+                Some(serial::Serial::new(None, Default::default())),
+                1,
+                wake.clone(),
+            )?;
+            let log_path = dir.path().join("serial.log");
+            let serial = std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(&log_path)?;
+            let sink = Arc::new(ioapic::WhpInterruptSink(m.partition.clone()));
+            let mut board = Board::new(pci, serial, sink);
+            let fw = firmware::Firmware::start_bios(&m, None, false, false, false, &[])?;
+            board.use_firmware(fw, Some(video::Video::new_vga(Resolution::Hd)), &m.ram, 1);
+            m.remap(board.mappings().unwrap_or_default())?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let log_watch = log_path.clone();
+            std::thread::spawn(move || {
+                for _ in 0..500 {
+                    if std::fs::read_to_string(&log_watch)
+                        .unwrap_or_default()
+                        .contains("@SUSP")
+                    {
+                        let _ = tx.send(Input::Suspend);
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+            let (exit, mut board) = cpu::run(
+                &m,
+                board,
+                &rx,
+                &DisplayState::default(),
+                &mut |_, _, _, _| {},
+                &mut |_| {},
+                &mut || {},
+            )?;
+            assert_eq!(exit, Exit::Suspended);
+            m.partition.suspend_time()?;
+            board.pause_time();
+            board.quiesce(&m.ram)?;
+            let saved_vcpus = vcpu::save(&m.partition, 1, None)?;
+            let saved_board = board.save()?;
+            let mut mem = vec![0u8; m.image().len()];
+            mem.copy_from_slice(m.image());
+            board.pci.detach_disk()?;
+            drop(board);
+            drop(m);
+
+            let mut m2 =
+                Machine::with_features(64, 1, Resolution::Hd, None, platform, Firmware::Bios)?;
+            m2.partition.suspend_time()?;
+            m2.image().copy_from_slice(&mem);
+            m2.ram.put(0x8002, &[1])?;
+            let pci2 = pci::Pci::new(
+                bluevm_core::Disk::raw(disk_file)?,
+                pci::Drives::Virtio(None),
+                None,
+                None,
+                None,
+                None,
+                Some(serial::Serial::new(None, Default::default())),
+                1,
+                wake,
+            )?;
+            let serial2 = std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(&log_path)?;
+            let sink2 = Arc::new(ioapic::WhpInterruptSink(m2.partition.clone()));
+            let mut board2 = Board::new(pci2, serial2, sink2);
+            board2.use_firmware(
+                firmware::Firmware::resume_bios(),
+                Some(video::Video::new_vga(Resolution::Hd)),
+                &m2.ram,
+                1,
+            );
+            board2.restore(saved_board, Vec::new(), &m2.ram)?;
+            m2.remap(board2.mappings().unwrap_or_default())?;
+            vcpu::restore(&m2.partition, 1, &saved_vcpus)?;
+            board2.resume_time();
+            m2.partition.resume_time()?;
+            let (_tx2, rx2) = std::sync::mpsc::channel();
+            let (exit2, board2) = cpu::run(
+                &m2,
+                board2,
+                &rx2,
+                &DisplayState::default(),
+                &mut |_, _, _, _| {},
+                &mut |_| {},
+                &mut || {},
+            )?;
+            assert_eq!(exit2, Exit::Off);
+            let log = std::fs::read_to_string(&log_path)?;
+            assert!(log.contains("@SUSPOK"), "resumed BIOS guest failed:\n{log}");
+            board2.pci.close()?;
+        }
+        Ok(())
+    })
+}
+
 #[test]
 #[ignore = "requires WHP and CPU virtualization"]
 fn whp_secondary_exit() -> Result<()> {
@@ -84,7 +399,7 @@ fn whp_secondary_exit() -> Result<()> {
                 None,
                 None,
                 None,
-                serial::Serial::new(None, Default::default()),
+                Some(serial::Serial::new(None, Default::default())),
                 cpus,
                 wake,
             )?;
@@ -141,7 +456,7 @@ fn whp_instruction_in_two_pages() -> Result<()> {
                 None,
                 None,
                 None,
-                serial::Serial::new(None, Default::default()),
+                Some(serial::Serial::new(None, Default::default())),
                 cpus,
                 wake,
             )?;
@@ -338,7 +653,7 @@ fn whp_ioapic_and_msix() -> Result<()> {
             None,
             None,
             None,
-            serial::Serial::new(None, Default::default()),
+            Some(serial::Serial::new(None, Default::default())),
             cpus,
             wake,
         )?;
@@ -714,8 +1029,10 @@ fn check_boot(
         // Arch Linux hides the messages that this test looks for.
         ARGS.set("loglevel=7".into());
     }
-    let uefi = firmware() == Firmware::Uefi;
-    if uefi {
+    let fw = firmware();
+    let has_fw = fw != Firmware::Direct;
+    let is_bios = fw == Firmware::Bios;
+    if has_fw {
         STRINGS.set(kernel_log());
     }
     let resolution = bluevm_core::Resolution::ALL[(cpus as usize - 1) % 3];
@@ -725,9 +1042,10 @@ fn check_boot(
         iso.into(),
         None,
         installer == InstallerId::Other,
-        firmware(),
-        security(),
-        security(),
+        fw,
+        (fw == Firmware::Uefi).then(security).flatten(),
+        (fw == Firmware::Uefi).then(security).flatten(),
+        false,
         bluevm_core::Resources {
             cpus,
             memory_mib: None,
@@ -749,13 +1067,13 @@ fn check_boot(
     let mut check = Instant::now();
     let log = lib.dir(vm.id).join(LOG);
     // Suspend early in the kernel, in the initramfs, and in the final system.
-    // With UEFI firmware, the first is in the firmware or the boot menu.
+    // With UEFI or BIOS firmware, the first is in the firmware or the boot menu.
     let mut moments: std::collections::VecDeque<fn(&str) -> bool> = if suspend {
         [
-            if uefi {
-                |log: &str| log.contains("BdsDxe: starting")
-            } else {
-                |log: &str| log.contains("smp: Brought up")
+            match fw {
+                Firmware::Uefi => |log: &str| log.contains("BdsDxe: starting"),
+                Firmware::Bios => |log: &str| log.contains("SeaBIOS"),
+                Firmware::Direct => |log: &str| log.contains("smp: Brought up"),
             },
             |log| log.contains("Run /init"),
             system_started,
@@ -767,7 +1085,7 @@ fn check_boot(
     let suspends = moments.len();
     let mut resumed = 0;
     let mut resumed_at = Instant::now();
-    if uefi {
+    if has_fw {
         // Some boot menus wait for a choice, and draw nothing meanwhile.
         let (tx, log) = (tx.clone(), log.clone());
         std::thread::spawn(move || {
@@ -817,7 +1135,7 @@ fn check_boot(
             &rx,
             &DisplayState::default(),
             |w, h, _, data| {
-                if !expect_gpu && !uefi {
+                if !expect_gpu && !has_fw {
                     assert_eq!((w as usize, h as usize), (width, height));
                 }
                 assert_eq!(data.len(), w as usize * h as usize * 4);
@@ -905,7 +1223,7 @@ fn check_boot(
             } else {
                 !output.contains("[1af4:1050]")
                     && match installer {
-                        _ if uefi => output.contains("[1234:1111]"),
+                        _ if has_fw => output.contains("[1234:1111]"),
                         InstallerId::Debian => {
                             output.contains(&format!("vesafb: mode is {width}x{height}x32"))
                         }
@@ -927,10 +1245,14 @@ fn check_boot(
             && output.contains("[1af4:1043]")
             && output.contains("Run /init")
             && output.contains("[vda]")
-            && output.contains("[vdb]")
+            && if is_bios {
+                output.contains("[1af4:1048]") && output.contains("sr0")
+            } else {
+                output.contains("[vdb]")
+            }
             && output.contains("virtio_net") == expect_nic
             && output.contains("[1af4:1041]") == expect_nic
-            && output.contains(if uefi {
+            && output.contains(if has_fw {
                 "Detected virtualization kvm"
             } else {
                 "Detected virtualization vm-other"
@@ -938,6 +1260,271 @@ fn check_boot(
             && system_started(&output)
             && !kernel_problem(&output),
         "{installer:?} live boot failed. Guest serial output follows\n{output}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_WIN7_ISO"]
+fn win7_bios_boot() -> Result<()> {
+    let iso = std::path::PathBuf::from(
+        std::env::var("BLUEVM_TEST_WIN7_ISO").context("set BLUEVM_TEST_WIN7_ISO")?,
+    );
+    let drivers = std::env::var_os("BLUEVM_TEST_DRIVERS_ISO").map(std::path::PathBuf::from);
+    let dir = tempfile::tempdir()?;
+    let lib = bluevm_core::Library::at(dir.path().to_path_buf())?;
+    let capture_path = std::env::var_os("BLUEVM_TEST_WIN7_CAPTURE").map(std::path::PathBuf::from);
+    let max_secs: u64 = std::env::var("BLUEVM_TEST_WIN7_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(45);
+    let vm = lib.create(
+        "win7-test".into(),
+        iso,
+        drivers,
+        true,
+        Firmware::Bios,
+        None,
+        None,
+        false,
+        bluevm_core::Resources {
+            cpus: 4,
+            memory_mib: 6144,
+            display: bluevm_core::DisplayMode::Framebuffer,
+            resolution: Resolution::Hd,
+            audio: bluevm_core::AudioMode::On,
+            microphone: false,
+            clipboard: bluevm_core::ClipboardMode::Bidirectional,
+        },
+        64,
+        bluevm_core::Network::default(),
+        Vec::new(),
+    )?;
+    let lease = lib.acquire(vm.id)?;
+    let network = NetworkSession::new(&lib, &lease.vm)?;
+    let audio = AudioSession::new(&lease.vm, Arc::new(AtomicBool::new(false)), None);
+    let shares = ShareSession::new(&lease.vm)?;
+    let discs = DiscSession::new(false);
+    let clipboard = ClipboardSession::new(
+        &lease.vm,
+        Arc::new(AtomicBool::new(false)),
+        FileSession::new(lease.vm.clipboard, false),
+        &GuestSession::new(false),
+    );
+    let log = lib.dir(vm.id).join(LOG);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let lease = Mutex::new(lease);
+    let started = Instant::now();
+    let mut high_res_at: Option<Instant> = None;
+    let mut last_size = (0u32, 0u32);
+    let mut last_nonzero = false;
+    let mut last_frame: Vec<u8> = Vec::new();
+    let mut last_dims = (0u32, 0u32);
+    let mut stopped = false;
+    let exit = run(
+        &lease,
+        &network,
+        &audio,
+        &shares,
+        &discs,
+        &clipboard,
+        &rx,
+        &DisplayState::default(),
+        |w, h, _, data| {
+            let has_pixels = data.as_chunks::<4>().0.iter().any(|p| p[..3] != [0; 3]);
+            if (w, h) != last_size || has_pixels != last_nonzero {
+                eprintln!(
+                    "win7 frame {w}x{h} (nonzero={has_pixels}) at {:.1}s",
+                    started.elapsed().as_secs_f32()
+                );
+                last_size = (w, h);
+                last_nonzero = has_pixels;
+            }
+            if data.len() == w as usize * h as usize * 4 {
+                last_frame.clear();
+                last_frame.extend_from_slice(data);
+                last_dims = (w, h);
+            }
+            if has_pixels && w >= 800 && h >= 600 && high_res_at.is_none() {
+                high_res_at = Some(Instant::now());
+            }
+            let done = if capture_path.is_some() {
+                started.elapsed() >= Duration::from_secs(max_secs)
+            } else {
+                high_res_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
+                    || started.elapsed() >= Duration::from_secs(max_secs)
+            };
+            if !stopped && done {
+                stopped = true;
+                let _ = tx.send(Input::Force);
+            }
+        },
+        |_| {},
+        |_| {},
+    )?;
+    if let Some(path) = capture_path
+        && last_dims.0 > 0
+        && last_dims.1 > 0
+    {
+        use std::io::Write;
+        let (w, h) = last_dims;
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        ppm.reserve(last_frame.len() / 4 * 3);
+        for px in last_frame.as_chunks::<4>().0 {
+            ppm.extend_from_slice(&px[..3]);
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut f = std::fs::File::create(&path)?;
+        f.write_all(&ppm)?;
+        eprintln!(
+            "wrote capture {} ({w}x{h}, nonzero={last_nonzero})",
+            path.display()
+        );
+    }
+    let output = std::fs::read_to_string(&log).unwrap_or_default();
+    eprintln!("=== win7 serial.log ===\n{output}");
+    assert_eq!(exit, Exit::Off);
+    assert!(
+        output.contains("VBE DISPI:") && !output.contains("No VBE DISPI"),
+        "missing VBE DISPI detection:\n{output}"
+    );
+    assert!(
+        high_res_at.is_some(),
+        "Windows 7 did not enter a high-res non-black VBE mode (last={last_size:?}):\n{output}"
+    );
+    assert!(
+        last_size.0 >= 800 && last_size.1 >= 600 && last_nonzero,
+        "Windows 7 did not stay in a high-res non-black mode (last={last_size:?}, nonzero={last_nonzero}):\n{output}"
+    );
+    assert!(
+        !output.contains("set VGA mode 12"),
+        "Windows 7 fell back to VGA mode 12 (BSOD):\n{output}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_REACTOS_ISO"]
+fn reactos_bios_boot() -> Result<()> {
+    let iso = std::path::PathBuf::from(
+        std::env::var("BLUEVM_TEST_REACTOS_ISO").context("set BLUEVM_TEST_REACTOS_ISO")?,
+    );
+    let detected = bluevm_core::detect_iso(&iso)?;
+    assert!(detected.bios, "ReactOS ISO should support BIOS");
+    assert!(detected.ide, "ReactOS ISO should auto-select IDE");
+    assert_eq!(detected.display(), bluevm_core::DisplayMode::Framebuffer);
+    let dir = tempfile::tempdir()?;
+    let lib = bluevm_core::Library::at(dir.path().to_path_buf())?;
+    let vm = lib.create(
+        "reactos-test".into(),
+        iso,
+        None,
+        true,
+        Firmware::Bios,
+        None,
+        None,
+        true,
+        bluevm_core::Resources {
+            cpus: 1,
+            memory_mib: 2048,
+            display: bluevm_core::DisplayMode::Framebuffer,
+            resolution: Resolution::Hd,
+            audio: bluevm_core::AudioMode::Off,
+            microphone: false,
+            clipboard: bluevm_core::ClipboardMode::Off,
+        },
+        16,
+        bluevm_core::Network::offline(),
+        Vec::new(),
+    )?;
+    assert!(vm.ide);
+    let lease = lib.acquire(vm.id)?;
+    let network = NetworkSession::new(&lib, &lease.vm)?;
+    let audio = AudioSession::new(&lease.vm, Arc::new(AtomicBool::new(false)), None);
+    let shares = ShareSession::new(&lease.vm)?;
+    let discs = DiscSession::new(false);
+    let clipboard = ClipboardSession::new(
+        &lease.vm,
+        Arc::new(AtomicBool::new(false)),
+        FileSession::new(lease.vm.clipboard, false),
+        &GuestSession::new(false),
+    );
+    let log = lib.dir(vm.id).join(LOG);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let lease = Mutex::new(lease);
+    let started = Instant::now();
+    let mut high_res_at: Option<Instant> = None;
+    let mut last_size = (0u32, 0u32);
+    let mut stopped = false;
+    let exit = run(
+        &lease,
+        &network,
+        &audio,
+        &shares,
+        &discs,
+        &clipboard,
+        &rx,
+        &DisplayState::default(),
+        |w, h, _, data| {
+            let has_pixels = data.as_chunks::<4>().0.iter().any(|p| p[..3] != [0; 3]);
+            if (w, h) != last_size {
+                eprintln!(
+                    "reactos frame {w}x{h} (nonzero={has_pixels}) at {:.1}s",
+                    started.elapsed().as_secs_f32()
+                );
+                last_size = (w, h);
+            }
+            if has_pixels && w >= 800 && h >= 600 && high_res_at.is_none() {
+                high_res_at = Some(Instant::now());
+            }
+            if !stopped
+                && (high_res_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(10))
+                    || started.elapsed() >= Duration::from_secs(45))
+            {
+                stopped = true;
+                let _ = tx.send(Input::Force);
+            }
+        },
+        |_| {},
+        |_| {},
+    )?;
+    let output = std::fs::read_to_string(&log).unwrap_or_default();
+    eprintln!("=== reactos serial.log ===\n{output}");
+    assert_eq!(exit, Exit::Off);
+    assert!(
+        output.contains("ATA controller 1") && output.contains("ATA controller 2"),
+        "SeaBIOS did not detect PIIX3 IDE channels:\n{output}"
+    );
+    assert!(
+        output.contains("BlueVM system disk") && output.contains("BlueVM DVD-ROM"),
+        "SeaBIOS did not detect IDE disk and CD-ROM:\n{output}"
+    );
+    assert!(
+        output.contains("VBE DISPI:") && !output.contains("No VBE DISPI"),
+        "missing VBE DISPI detection:\n{output}"
+    );
+    assert!(
+        !output.contains("kdb:>") && !output.contains("DbgBreakPoint"),
+        "ReactOS hit kernel debugger:\n{output}"
+    );
+    for omitted in [
+        "1af4:1052",
+        "1af4:1059",
+        "1af4:105a",
+        "1af4:1043",
+        "1af4:1044",
+        "1af4:1045",
+    ] {
+        assert!(
+            !output.contains(omitted),
+            "omitted VirtIO device {omitted} appeared in ReactOS BIOS boot:\n{output}"
+        );
+    }
+    assert!(
+        high_res_at.is_some(),
+        "ReactOS did not enter a high-res non-black VBE mode (last={last_size:?}):\n{output}"
     );
     Ok(())
 }

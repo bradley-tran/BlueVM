@@ -119,6 +119,11 @@ impl<'a> Iso<'a> {
         Ok(entries.chunks(size).any(|entry| entry[..16] == EFI_GUID))
     }
 
+    /// Whether legacy BIOS firmware finds an El Torito boot image (platform 0).
+    pub fn has_bios_boot(&self) -> Result<bool> {
+        Ok(el_torito_platforms(self.file)?.0)
+    }
+
     /// Join the Rock Ridge `NM` fields of one directory record.
     fn long_name(&self, rec: &[u8]) -> Result<Option<Vec<u8>>> {
         let name_len = rec[32] as usize;
@@ -251,6 +256,70 @@ impl BootFs for Iso<'_> {
             .filter_map(|e| String::from_utf8(e.long.unwrap_or(e.plain)).ok())
             .collect())
     }
+}
+
+/// Inspect an ISO's El Torito boot catalog and return `(bios, efi)`.
+pub(crate) fn el_torito_platforms(file: &File) -> Result<(bool, bool)> {
+    let len = file.metadata()?.len();
+    if len < 18 * SECTOR {
+        return Ok((false, false));
+    }
+    let record = read(file, 17 * SECTOR, SECTOR as usize)?;
+    if !record.starts_with(b"\0CD001\x01EL TORITO SPECIFICATION") {
+        return Ok((false, false));
+    }
+    let catalog = u64::from(u32_at(&record, 0x47)) * SECTOR;
+    if catalog.checked_add(SECTOR).is_none_or(|end| end > len) {
+        return Ok((false, false));
+    }
+    let data = read(file, catalog, SECTOR as usize)?;
+    let entries = data.as_chunks::<32>().0;
+    let validation = entries[0];
+    if validation[0] != 0x01 || validation[30..32] != [0x55, 0xaa] {
+        return Ok((false, false));
+    }
+    let checksum = validation
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .fold(0u16, |sum, &pair| {
+            sum.wrapping_add(u16::from_le_bytes(pair))
+        });
+    if checksum != 0 {
+        return Ok((false, false));
+    }
+    let (mut bios, mut efi) = (false, false);
+    let mut record_platform = |platform: u8, bootable: bool| {
+        if bootable {
+            match platform {
+                0x00 => bios = true,
+                0xef => efi = true,
+                _ => (),
+            }
+        }
+    };
+    record_platform(validation[1], entries[1][0] == 0x88);
+    let mut i = 2;
+    while i < entries.len() {
+        let header = entries[i];
+        if !matches!(header[0], 0x90 | 0x91) {
+            break;
+        }
+        let platform = header[1];
+        let count = usize::from(u16::from_le_bytes([header[2], header[3]]));
+        i += 1;
+        for _ in 0..count {
+            let Some(entry) = entries.get(i) else {
+                break;
+            };
+            record_platform(platform, entry[0] == 0x88);
+            i += 1;
+        }
+        if header[0] == 0x91 {
+            break;
+        }
+    }
+    Ok((bios, efi))
 }
 
 pub(crate) fn read(mut file: &File, pos: u64, n: usize) -> Result<Vec<u8>> {
@@ -392,6 +461,84 @@ pub(crate) mod tests {
         }
         f.rewind()?;
         Ok(f.write_all(&start)?)
+    }
+
+    /// Write a valid El Torito boot catalog with the given sections.
+    pub(crate) fn el_torito(
+        mut f: &File,
+        default_platform: u8,
+        default_bootable: bool,
+        sections: &[(u8, bool)],
+    ) -> Result<()> {
+        let mut br = vec![0u8; SECTOR as usize];
+        br[..30].copy_from_slice(b"\0CD001\x01EL TORITO SPECIFICATION");
+        br[0x47..0x4b].copy_from_slice(&18u32.to_le_bytes());
+
+        let mut cat = vec![0u8; SECTOR as usize];
+        let mut entry0 = [0u8; 32];
+        entry0[0] = 0x01;
+        entry0[1] = default_platform;
+        entry0[30..32].copy_from_slice(&[0x55, 0xaa]);
+        let sum = entry0
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .fold(0u16, |s, &pair| s.wrapping_add(u16::from_le_bytes(pair)));
+        entry0[28..30].copy_from_slice(&sum.wrapping_neg().to_le_bytes());
+        cat[..32].copy_from_slice(&entry0);
+        if default_bootable {
+            cat[32] = 0x88;
+        }
+        let mut slot = 2;
+        for (i, &(platform, bootable)) in sections.iter().enumerate() {
+            let last = i + 1 == sections.len();
+            cat[slot * 32..slot * 32 + 4].copy_from_slice(&[
+                if last { 0x91 } else { 0x90 },
+                platform,
+                1,
+                0,
+            ]);
+            slot += 1;
+            if bootable {
+                cat[slot * 32] = 0x88;
+            }
+            slot += 1;
+        }
+        if f.metadata()?.len() < 19 * SECTOR {
+            f.set_len(19 * SECTOR)?;
+        }
+        f.seek(SeekFrom::Start(17 * SECTOR))?;
+        f.write_all(&br)?;
+        f.write_all(&cat)?;
+        Ok(())
+    }
+
+    #[test]
+    fn el_torito_boot_platforms() -> Result<()> {
+        let f = image("Test", &[("/a", b"x")])?;
+        assert_eq!(el_torito_platforms(&f)?, (false, false));
+        assert!(!Iso::open(&f)?.has_bios_boot()?);
+
+        el_torito(&f, 0x00, true, &[])?;
+        assert_eq!(el_torito_platforms(&f)?, (true, false));
+        assert!(Iso::open(&f)?.has_bios_boot()?);
+
+        el_torito(&f, 0xef, true, &[])?;
+        assert_eq!(el_torito_platforms(&f)?, (false, true));
+        assert!(!Iso::open(&f)?.has_bios_boot()?);
+
+        el_torito(&f, 0x00, true, &[(0xef, true)])?;
+        assert_eq!(el_torito_platforms(&f)?, (true, true));
+        assert!(Iso::open(&f)?.has_bios_boot()?);
+
+        el_torito(&f, 0x00, false, &[(0xef, false)])?;
+        assert_eq!(el_torito_platforms(&f)?, (false, false));
+
+        // Corrupt checksum is ignored safely.
+        (&f).seek(SeekFrom::Start(18 * SECTOR + 28))?;
+        (&f).write_all(&[0xaa, 0xaa])?;
+        assert_eq!(el_torito_platforms(&f)?, (false, false));
+        Ok(())
     }
 
     #[test]

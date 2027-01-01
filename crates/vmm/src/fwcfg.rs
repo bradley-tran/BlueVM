@@ -11,8 +11,10 @@ const DMA_LOW: u16 = 0x518;
 
 const SIGNATURE: u16 = 0;
 const VERSION: u16 = 1;
+const RAM_SIZE: u16 = 0x03;
 const CPUS: u16 = 5;
-const BOOT_MENU: u16 = 0xe;
+const BOOT_MENU: u16 = 0x0e;
+const MAX_CPUS: u16 = 0x0f;
 const DIRECTORY: u16 = 0x19;
 const FIRST_FILE: u16 = 0x20;
 
@@ -37,13 +39,15 @@ struct Position {
 }
 
 impl FwCfg {
-    pub fn new(cpus: u32, files: Vec<(&str, Vec<u8>)>) -> Self {
+    pub fn new(cpus: u32, low_ram: usize, files: Vec<(&str, Vec<u8>)>) -> Self {
         let mut directory = (files.len() as u32).to_be_bytes().to_vec();
         let mut items = vec![
             (SIGNATURE, b"QEMU".to_vec()),
             (VERSION, 3u32.to_le_bytes().to_vec()), // with DMA
+            (RAM_SIZE, (low_ram as u64).to_le_bytes().to_vec()),
             (CPUS, (cpus as u16).to_le_bytes().to_vec()),
             (BOOT_MENU, 1u16.to_le_bytes().to_vec()),
+            (MAX_CPUS, (cpus as u16).to_le_bytes().to_vec()),
         ];
         for (key, (name, data)) in (FIRST_FILE..).zip(files) {
             assert!(name.len() < 56, "long fw_cfg name");
@@ -186,7 +190,11 @@ mod tests {
     use super::*;
 
     fn config() -> FwCfg {
-        FwCfg::new(3, vec![("a", vec![7; 5000]), ("etc/b", b"second".to_vec())])
+        FwCfg::new(
+            3,
+            1 << 20,
+            vec![("a", vec![7; 5000]), ("etc/b", b"second".to_vec())],
+        )
     }
 
     fn select(config: &mut FwCfg, ram: &Ram, key: u16) {

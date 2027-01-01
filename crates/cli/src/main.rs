@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use bluevm_core::{
-    AudioMode, Changes, ClipboardMode, DEFAULT_CPUS, DISCARD_WARNING, DisplayMode, ERROR, Edit,
-    Firmware, Forward, GUEST_SHARE_ROOT, INSTALLERS, Join, Joined, Library, MAX_CPUS, Member,
+    AudioMode, Changes, ClipboardMode, DEFAULT_CPUS, DISCARD_WARNING, Detected, DisplayMode, ERROR,
+    Edit, Firmware, Forward, GUEST_SHARE_ROOT, INSTALLERS, Join, Joined, Library, MAX_CPUS, Member,
     Network, NetworkMode, Resolution, Resources, Security, SharedFolder, TPM_OFF_WARNING, Vm,
     control::{self, Action, Applied},
     cpu_warning, detect_iso, size_label, windows,
@@ -67,8 +67,8 @@ enum Command {
         /// Use a Windows or Linux ISO that BlueVM cannot verify.
         #[arg(long)]
         allow_unverified: bool,
-        /// Start Linux directly, or let UEFI firmware start what the disk has. Cannot change later. [default: uefi for Windows, direct for other guests]
-        #[arg(long, value_name = "direct|uefi")]
+        /// Start Linux directly, or let UEFI or legacy BIOS firmware start what the disk has. Cannot change later. [default: uefi for Windows 8+, bios for Windows 7, direct for other guests]
+        #[arg(long, value_name = "direct|uefi|bios")]
         firmware: Option<Firmware>,
         /// Give the VM a TPM, which can keep the key of an encrypted disk. Needs UEFI firmware. [default: on for Windows, off for other guests]
         #[arg(long, value_name = "on|off", value_parser = on_or_off)]
@@ -76,15 +76,18 @@ enum Command {
         /// Only start systems that Microsoft has signed. Needs UEFI firmware. [default: on for Windows, off for other guests]
         #[arg(long, value_name = "on|off", value_parser = on_or_off)]
         secure_boot: Option<bool>,
+        /// Use legacy PCI-IDE (PIIX3) drives instead of VirtIO (BIOS only). [default: on for ReactOS, off otherwise]
+        #[arg(long, value_name = "on|off", value_parser = on_or_off)]
+        ide: Option<bool>,
         /// Number of virtual CPUs (1–8). [default: 4 for Windows, 2 for other guests]
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_CPUS)))]
         cpus: Option<u32>,
         /// RAM in MiB. [default: 6144 for Windows and Ubuntu, 4096 for other guests]
         #[arg(long)]
         memory: Option<u32>,
-        /// Virtual display adapter (gpu or framebuffer).
-        #[arg(long, default_value = "gpu", value_name = "gpu|framebuffer")]
-        display: DisplayMode,
+        /// Virtual display adapter (gpu or framebuffer). [default: framebuffer for Windows 7, gpu for other guests]
+        #[arg(long, value_name = "gpu|framebuffer")]
+        display: Option<DisplayMode>,
         /// Initial guest desktop resolution (1280x720, 1600x900 or 1920x1080).
         #[arg(long, default_value_t = Resolution::default())]
         resolution: Resolution,
@@ -362,7 +365,11 @@ async fn show(lib: &Library, vm: &Vm, json: bool) {
     if let Some(disc) = &vm.disc {
         println!("DVD drive  {}", disc.display());
     }
-    println!("Firmware   {}", vm.firmware());
+    println!(
+        "Firmware   {}{}",
+        vm.firmware(),
+        if vm.ide { " (IDE)" } else { "" }
+    );
     if vm.firmware() == Firmware::Uefi {
         let label = |on| if on { "On" } else { "Off" };
         let Security { tpm, secure_boot } = vm.security();
@@ -500,6 +507,7 @@ async fn execute(args: Args) -> Result<i32> {
             firmware,
             tpm,
             secure_boot,
+            ide,
             cpus,
             memory,
             display,
@@ -522,20 +530,32 @@ async fn execute(args: Args) -> Result<i32> {
                 shares.push(SharedFolder::parse_spec(&spec, false)?);
             }
             // `create` reports what is wrong with a file.
-            let is_windows = detect_iso(&iso).is_ok_and(|image| image.windows.is_some());
-            let (default_firmware, default_cpus, default_disk) = if is_windows {
-                let (cpus, disk) = (windows::DEFAULT_CPUS, windows::DEFAULT_DISK_GIB);
-                (Firmware::Uefi, cpus, disk)
-            } else {
-                (Firmware::Direct, DEFAULT_CPUS, 32)
+            let detected = detect_iso(&iso).ok();
+            let windows_media = detected.as_ref().and_then(|image| image.windows.as_ref());
+            let is_windows = windows_media.is_some();
+            let (default_firmware, default_cpus, default_disk) = match detected.as_ref() {
+                Some(image) if image.windows.is_some() => (
+                    image.firmware(),
+                    windows::DEFAULT_CPUS,
+                    windows::DEFAULT_DISK_GIB,
+                ),
+                Some(image) => (image.firmware(), DEFAULT_CPUS, 32),
+                None => (Firmware::Direct, DEFAULT_CPUS, 32),
             };
             let firmware = firmware.unwrap_or(default_firmware);
-            let suggested = Security::suggested(is_windows);
+            let ide = ide
+                .unwrap_or(firmware == Firmware::Bios && detected.as_ref().is_some_and(|d| d.ide));
+            let display = display.unwrap_or_else(|| {
+                detected
+                    .as_ref()
+                    .map_or_else(DisplayMode::default, Detected::display)
+            });
+            let suggested = Security::suggested(is_windows && firmware == Firmware::Uefi);
             let security = Security {
                 tpm: tpm.unwrap_or(suggested.tpm),
                 secure_boot: secure_boot.unwrap_or(suggested.secure_boot),
             };
-            for note in firmware.notes(security, is_windows) {
+            for note in firmware.notes(security, windows_media) {
                 warn(note, json);
             }
             let vm = lib.create(
@@ -546,6 +566,7 @@ async fn execute(args: Args) -> Result<i32> {
                 firmware,
                 tpm,
                 secure_boot,
+                ide,
                 Resources {
                     cpus: cpus.unwrap_or(default_cpus),
                     memory_mib: memory,
@@ -923,6 +944,16 @@ mod tests {
             Command::Create { drivers: Some(path), firmware: Some(Firmware::Uefi), .. }
                 if path.as_os_str() == "virtio-win.iso"
         ));
+        let bios = "bluevm create vm --iso old.iso --firmware bios --allow-unverified";
+        let bios = Args::try_parse_from(bios.split(' ')).unwrap();
+        assert!(matches!(
+            bios.command,
+            Command::Create {
+                firmware: Some(Firmware::Bios),
+                allow_unverified: true,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -974,7 +1005,7 @@ mod tests {
                 firmware: None,
                 disk: None,
                 memory: None,
-                display: DisplayMode::Gpu,
+                display: None,
                 audio: AudioMode::On,
                 clipboard: ClipboardMode::Bidirectional,
                 ..
@@ -985,7 +1016,7 @@ mod tests {
                 .unwrap()
                 .command,
             Command::Create {
-                display: DisplayMode::Framebuffer,
+                display: Some(DisplayMode::Framebuffer),
                 ..
             }
         ));
@@ -1002,6 +1033,25 @@ mod tests {
                 .command,
             Command::Set {
                 display: Some(DisplayMode::Framebuffer),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&[
+                "create",
+                "vm",
+                "--iso",
+                "x",
+                "--firmware",
+                "bios",
+                "--ide",
+                "on"
+            ])
+            .unwrap()
+            .command,
+            Command::Create {
+                firmware: Some(Firmware::Bios),
+                ide: Some(true),
                 ..
             }
         ));

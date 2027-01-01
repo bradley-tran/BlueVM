@@ -30,8 +30,8 @@ Upgrade all three executables together. VMs from v0.1–v0.7 keep their Debian p
 
 | Topic | What you find there |
 | --- | --- |
-| [Linux guests](docs/linux-guests.md) | Other Linux ISOs, which distributions were tested, UEFI firmware with a boot menu, and how BlueVM shortens the installation of Ubuntu |
-| [Windows 11 guests](docs/windows-guests.md) | Which files you need, how to install, what differs from Linux, and BitLocker |
+| [Linux guests](docs/linux-guests.md) | Other Linux ISOs, which distributions were tested, UEFI and legacy BIOS firmware with boot menus, and how BlueVM shortens the installation of Ubuntu |
+| [Windows guests](docs/windows-guests.md) | Which files you need, how to install Windows 11 (and older Windows 7/8/8.1/10 in BIOS mode), what differs from Linux, and BitLocker |
 | [Security](docs/security.md) | TPM 2.0, Secure Boot and disk encryption in the guest |
 | [Suspend and snapshots](docs/suspend-and-snapshots.md) | Continue a VM later, also after Windows restarts, and go back to an earlier state |
 | [Clone and back up](docs/clone-and-back-up.md) | Copy a VM, export it into one file and import it on another PC |
@@ -81,8 +81,8 @@ You can rename a VM at any time with `rename`, or in **Settings** while it is ru
 
 ## Limits and troubleshooting
 
-- BlueVM boots Linux, directly or with [UEFI firmware](docs/linux-guests.md#uefi-firmware), and [Windows 11](docs/windows-guests.md), with a `virtio-gpu` 2D display (or optional fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci block devices.
-- Guests other than Linux and Windows, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), choosing a certain audio device of the host, copying files from the guest to Windows by drag-and-drop, rich-text/HTML clipboard transfers and USB are outside v0.28.
+- BlueVM boots Linux, directly, with [UEFI firmware](docs/linux-guests.md#uefi-firmware) or with [legacy BIOS firmware](docs/linux-guests.md#legacy-bios), and [Windows](docs/windows-guests.md) (11 on UEFI; 7/8/8.1/10 on BIOS or UEFI), with a `virtio-gpu` 2D display (or Bochs VBE / VGA text mode / fixed software framebuffer), PS/2 keyboard and fallback mouse, virtio-input tablet and virtio-pci or SATA/AHCI block devices.
+- Guests other than Linux, Windows and simple real-mode BIOS images, 3D GPU acceleration ([a study of the options](docs/3d-acceleration.md)), choosing a certain audio device of the host, copying files from the guest to Windows by drag-and-drop, rich-text/HTML clipboard transfers and USB are outside v0.29.
 - All 1–8 vCPU guests require WHP Local APIC (`xAPIC`) emulation. BlueVM provides a 24-pin Intel `82093AA` I/O APIC (`0xfec0_0000`), ACPI `DSDT` `_PRT` INTx routing (GSIs 16–23), and per-device MSI-X vectors across all vCPUs. All Virtio devices use the modern Virtio 1.0 PCI transport, including multi-queue `virtio-blk` (`1af4:1042`, one queue and vector per vCPU on `/dev/vda`), `virtio-net` (`1af4:1041`, split RX/TX vectors), and `virtio-rng` (`1af4:1044`, host entropy via Windows `BCryptGenRandom`). CPU hotplug and affinity controls are unavailable.
 - Networking supports IPv4 NAT, TCP and UDP forwards from the PC or the [LAN](docs/networking.md#open-a-forward-for-the-lan), and [networks between the VMs](docs/networking.md#networks-between-vms) of one PC. IPv6 and bridging to the LAN are unavailable. For connection problems check `ip -4 addr`, `ip route` and `getent ahostsv4 deb.debian.org` inside the guest, then check Windows connectivity. A VM can boot without internet access.
 - Use trusted images and disposable workloads. This early device implementation has not been audited for hostile guests. [Export](docs/clone-and-back-up.md#back-up-and-move-a-vm) important VMs regularly.

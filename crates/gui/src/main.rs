@@ -149,6 +149,8 @@ struct Form {
     allow_unverified: bool,
     firmware: Firmware,
     firmware_edited: bool,
+    ide: bool,
+    ide_edited: bool,
     security: Security,
     security_edited: bool,
     ram_edited: bool,
@@ -156,6 +158,7 @@ struct Form {
     cpus_edited: bool,
     ram: String,
     display: DisplayMode,
+    display_edited: bool,
     resolution: Resolution,
     audio: AudioMode,
     microphone: bool,
@@ -196,8 +199,13 @@ impl Form {
                 .detected()
                 .map_or_else(Firmware::default, Detected::firmware);
         }
+        if !self.ide_edited {
+            self.ide = self.firmware == Firmware::Bios
+                && !windows
+                && self.detected().is_some_and(|d| d.ide);
+        }
         if !self.security_edited {
-            self.security = Security::suggested(windows);
+            self.security = Security::suggested(windows && self.firmware == Firmware::Uefi);
         }
         if !self.ram_edited {
             let installer = self.installer().unwrap_or_default();
@@ -206,6 +214,11 @@ impl Form {
                 false => installer.default_memory_mib(),
             }
             .to_string();
+        }
+        if !self.display_edited {
+            self.display = self
+                .detected()
+                .map_or_else(DisplayMode::default, Detected::display);
         }
         if !self.cpus_edited {
             self.cpus = match windows {
@@ -325,6 +338,8 @@ impl Default for Form {
             allow_unverified: false,
             firmware: Firmware::default(),
             firmware_edited: false,
+            ide: false,
+            ide_edited: false,
             security: Security::default(),
             security_edited: false,
             ram_edited: false,
@@ -332,6 +347,7 @@ impl Default for Form {
             cpus_edited: false,
             ram: InstallerId::default().default_memory_mib().to_string(),
             display: DisplayMode::default(),
+            display_edited: false,
             resolution: Resolution::default(),
             audio: AudioMode::default(),
             microphone: false,
@@ -397,6 +413,7 @@ enum Msg {
     Drivers(String),
     AllowUnverified(bool),
     Firmware(Firmware),
+    Ide(bool),
     Security(Security),
     Download(&'static str),
     Cpus(u32),
@@ -841,9 +858,13 @@ impl App {
                             },
                             direct: true,
                             uefi: true,
+                            bios: true,
+                            ide: i.vm.ide,
                             windows: i.vm.windows.as_ref().map(|_| windows::Media {
                                 name: "Windows",
                                 tested: true,
+                                supports_uefi: true,
+                                win11: false,
                             }),
                         })),
                         drivers: (i.vm.windows.as_ref())
@@ -851,6 +872,8 @@ impl App {
                         allow_unverified: i.vm.custom_iso.is_some(),
                         firmware: i.vm.firmware(),
                         firmware_edited: true,
+                        ide: i.vm.ide,
+                        ide_edited: true,
                         security: i.vm.security(),
                         security_edited: true,
                         ram_edited: true,
@@ -858,6 +881,7 @@ impl App {
                         cpus_edited: true,
                         ram: i.vm.memory_mib.to_string(),
                         display: i.vm.display,
+                        display_edited: true,
                         resolution: i.vm.resolution,
                         audio: i.vm.audio,
                         microphone: i.vm.microphone,
@@ -966,6 +990,16 @@ impl App {
             Msg::Firmware(v) => {
                 self.form.firmware_edited = true;
                 self.form.firmware = v;
+                if v != Firmware::Bios {
+                    self.form.ide = false;
+                } else if !self.form.ide_edited {
+                    self.form.ide =
+                        !self.form.is_windows() && self.form.detected().is_some_and(|d| d.ide);
+                }
+            }
+            Msg::Ide(v) => {
+                self.form.ide_edited = true;
+                self.form.ide = v;
             }
             Msg::Security(v) => {
                 self.form.security_edited = true;
@@ -975,7 +1009,10 @@ impl App {
                 self.form.cpus_edited = true;
                 self.form.cpus = v;
             }
-            Msg::Display(d) => self.form.display = d,
+            Msg::Display(d) => {
+                self.form.display = d;
+                self.form.display_edited = true;
+            }
             Msg::Resolution(r) => self.form.resolution = r,
             Msg::Audio(a) => self.form.audio = a,
             Msg::Microphone(on) => self.form.microphone = on,
@@ -1173,6 +1210,9 @@ impl App {
                                     let drivers =
                                         form.is_windows().then(|| form.drivers.trim().into());
                                     let uefi = form.firmware == Firmware::Uefi;
+                                    let ide = form.firmware == Firmware::Bios
+                                        && !form.is_windows()
+                                        && form.ide;
                                     let vm = lib.create(
                                         form.name,
                                         form.iso.into(),
@@ -1181,6 +1221,7 @@ impl App {
                                         form.firmware,
                                         uefi.then_some(form.security.tpm),
                                         uefi.then_some(form.security.secure_boot),
+                                        ide,
                                         Resources {
                                             memory_mib: form
                                                 .ram_edited

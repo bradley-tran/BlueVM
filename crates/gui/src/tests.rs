@@ -24,6 +24,8 @@ fn custom(label: &str, direct: bool) -> Detected {
         image: Candidate::Custom(label.into()),
         direct,
         uefi: true,
+        bios: true,
+        ide: false,
         windows: None,
     }
 }
@@ -31,8 +33,27 @@ fn custom(label: &str, direct: bool) -> Detected {
 fn windows_iso(tested: bool) -> Detected {
     let name = if tested { "Windows 11" } else { "Windows 10" };
     Detected {
-        windows: Some(windows::Media { name, tested }),
+        windows: Some(windows::Media {
+            name,
+            tested,
+            supports_uefi: true,
+            win11: tested,
+        }),
         ..custom(name, false)
+    }
+}
+
+fn windows7_iso() -> Detected {
+    Detected {
+        uefi: false,
+        bios: true,
+        windows: Some(windows::Media {
+            name: "Windows 7",
+            tested: false,
+            supports_uefi: false,
+            win11: false,
+        }),
+        ..custom("Windows 7", false)
     }
 }
 
@@ -55,6 +76,8 @@ fn library(running: bool) -> App {
         iso: bluevm_core::INSTALLERS[0].filename.into(),
         installed: false,
         uefi: None,
+        bios: false,
+        ide: false,
         windows: None,
         storage: None,
         network: Network::offline(),
@@ -1228,7 +1251,7 @@ fn firmware_follows_the_image_until_chosen() {
     };
     choose(&mut app, "mint.iso", custom("Linux Mint", true));
     assert_eq!(app.form.firmware, Firmware::Direct);
-    let notes = Firmware::Uefi.notes(Security::default(), false);
+    let notes = Firmware::Uefi.notes(Security::default(), None);
     assert!(can_submit(&app) && !shows(&app, notes[0]) && !shows(&app, "Secure Boot"));
 
     // The suggestion for one image does not stay for the next.
@@ -1240,6 +1263,20 @@ fn firmware_follows_the_image_until_chosen() {
     choose(&mut app, "mint.iso", custom("Linux Mint", true));
     assert_eq!(app.form.firmware, Firmware::Direct);
 
+    // BIOS-only ISO auto-selects BIOS and hides security checkboxes.
+    let bios_only = Detected {
+        uefi: false,
+        bios: true,
+        ..custom("Legacy Linux", false)
+    };
+    choose(&mut app, "legacy.iso", bios_only);
+    assert_eq!(app.form.firmware, Firmware::Bios);
+    assert!(can_submit(&app));
+    assert!(shows(&app, bluevm_core::NEEDS_BIOS) && !shows(&app, "Secure Boot"));
+    for note in Firmware::Bios.notes(Security::default(), None) {
+        assert!(shows(&app, note), "{note}");
+    }
+
     // BlueVM never changes what somebody chose.
     drop(app.update(Msg::Firmware(Firmware::Direct)));
     choose(&mut app, "odd.iso", custom("Odd Linux", false));
@@ -1249,10 +1286,29 @@ fn firmware_follows_the_image_until_chosen() {
     assert!(can_submit(&app));
     let old = Detected {
         uefi: false,
+        bios: false,
         ..custom("Old Linux", true)
     };
     choose(&mut app, "old.iso", old);
     assert!(!can_submit(&app) && shows(&app, bluevm_core::NEEDS_DIRECT));
+
+    // ReactOS auto-selects BIOS, legacy IDE drives, and Bochs VBE framebuffer.
+    let (mut ros, _) = App::new();
+    drop(ros.update(Msg::Navigate(Page::Create)));
+    let reactos = Detected {
+        uefi: false,
+        bios: true,
+        ide: true,
+        ..custom("ReactOS", false)
+    };
+    choose(&mut ros, "reactos.iso", reactos);
+    assert_eq!(ros.form.firmware, Firmware::Bios);
+    assert!(ros.form.ide);
+    assert_eq!(ros.form.display, DisplayMode::Framebuffer);
+    assert!(shows(
+        &ros,
+        "Legacy IDE drives (for ReactOS and older systems)"
+    ));
 }
 
 #[test]
@@ -1285,7 +1341,8 @@ fn windows_needs_drivers_and_gets_its_own_defaults() {
     };
     detected(&mut app, windows_iso(true));
     assert_eq!(app.form.security, off);
-    for note in Firmware::Uefi.notes(off, true) {
+    let win11 = windows_iso(true);
+    for note in Firmware::Uefi.notes(off, win11.windows.as_ref()) {
         assert!(Simulator::new(app.view()).find(note).is_ok(), "{note}");
     }
     drop(app.update(Msg::AllowUnverified(true)));
@@ -1300,8 +1357,28 @@ fn windows_needs_drivers_and_gets_its_own_defaults() {
     assert!(Simulator::new(app.view()).find(windows::UNTESTED).is_err());
     drop(app.update(Msg::Firmware(Firmware::Direct)));
     assert!(!creates(&app));
-    assert!(Simulator::new(app.view()).find(windows::NEEDS_UEFI).is_ok());
+    assert!(
+        Simulator::new(app.view())
+            .find(windows::NEEDS_FIRMWARE)
+            .is_ok()
+    );
     drop(app.update(Msg::Firmware(Firmware::Uefi)));
+
+    // Windows 7 auto-selects BIOS and disallows UEFI.
+    let (mut win7, _) = App::new();
+    drop(win7.update(Msg::Navigate(Page::Create)));
+    drop(win7.update(Msg::Name("Win7".into())));
+    drop(win7.update(Msg::Iso(iso.clone())));
+    drop(win7.update(Msg::Detected(iso.clone(), Some(Ok(windows7_iso())))));
+    assert_eq!(win7.form.firmware, Firmware::Bios);
+    assert_eq!(win7.form.display, DisplayMode::Framebuffer);
+    assert_eq!(win7.form.security, Security::default());
+    drop(win7.update(Msg::Firmware(Firmware::Uefi)));
+    assert!(
+        Simulator::new(win7.view())
+            .find(windows::WIN7_NEEDS_BIOS)
+            .is_ok()
+    );
 
     // A dropped file with the drivers does not replace the ISO.
     let drivers = dir.join(windows::DRIVERS.filename);

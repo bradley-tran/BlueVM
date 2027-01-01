@@ -62,6 +62,20 @@ impl Disc {
         })
     }
 
+    pub fn fixed(path: &Path, file: File) -> Result<Self> {
+        let info = file.metadata()?;
+        Ok(Self {
+            id: DiscId {
+                path: path.into(),
+                size: info.len(),
+                modified: info.last_write_time(),
+            },
+            number: 0,
+            file,
+            patches: Vec::new(),
+        })
+    }
+
     /// A disc whose sectors contain their own number.
     #[cfg(test)]
     pub fn test(number: u64, sectors: u32) -> Self {

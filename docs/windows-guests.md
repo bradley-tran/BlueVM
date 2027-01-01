@@ -37,7 +37,7 @@ The VM has two more DVD drives for this, one with the drivers and one with the a
 - **A clone is the same Windows installation**, with the same computer name, accounts and license. Change the name before you connect both to a network.
 - **Upgrades:** put the Windows ISO into the [DVD drive](disk-and-memory.md#dvd-drive) and run its `setup.exe`. It checks the PC again, which passes if the VM has a TPM and Secure Boot.
 - **Speed:** there is no 3D acceleration, so the guest's processors draw everything.
-- **Not tested:** Windows 10 and Windows Server. Their ISOs take the same path, and BlueVM says so. Windows for ARM is refused.
+- **Not tested:** Windows 7, 8, 8.1, 10 and Windows Server. Windows 8 and newer support both UEFI and [legacy BIOS](linux-guests.md#legacy-bios) firmware (defaulting to UEFI). **Windows 7 requires legacy BIOS firmware** because pure OVMF has no CSM. Note that `virtio-win-0.1.302.iso` has no `viogpudo` or `viofs` driver for Windows 7, so Windows 7 uses the Bochs VBE framebuffer and does not support shared folders. Windows for ARM and builds older than Windows 7 are refused.
 
 ## BitLocker
 

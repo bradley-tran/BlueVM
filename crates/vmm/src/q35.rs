@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 const PM_BASE: u32 = 0x600;
 /// 256 buses with 1 MiB each.
 pub const ECAM_BASE: u64 = 0xe000_0000;
+/// SeaBIOS unconditionally places Q35 PCIEXBAR here.
+pub const BIOS_ECAM_BASE: u64 = 0xb000_0000;
 pub const ECAM_SIZE: u64 = 256 << 20;
 /// The slot of the bridge to the legacy devices.
 pub const LPC_SLOT: u32 = 31;
@@ -65,10 +67,14 @@ impl Q35 {
     }
 
     /// Slot, function and register, if this address stands for a configuration
-    /// register. The firmware maps them where OVMF has them.
+    /// register. Matches the 256 MiB ECAM window programmed in `PCIEXBAR`.
     pub fn register(&self, gpa: u64) -> Option<(u32, u32)> {
-        let enabled = extract(&self.host, PCIEXBAR, 4) == ECAM_BASE as u32 | 1;
-        let offset = gpa.checked_sub(ECAM_BASE).filter(|&o| o < ECAM_SIZE)?;
-        enabled.then_some(((offset >> 12) as u32, (offset & 0xfff) as u32))
+        let bar = extract(&self.host, PCIEXBAR, 4);
+        if bar & 7 != 1 {
+            return None;
+        }
+        let base = u64::from(bar & 0xf000_0000);
+        let offset = gpa.checked_sub(base).filter(|&o| o < ECAM_SIZE)?;
+        Some(((offset >> 12) as u32, (offset & 0xfff) as u32))
     }
 }

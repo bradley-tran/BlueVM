@@ -6,7 +6,7 @@ use crate::{
     video::{Picture, VRAM},
 };
 use anyhow::{Context, Result, bail, ensure};
-use bluevm_core::Resolution;
+use bluevm_core::{Firmware, Resolution};
 use std::sync::{
     Arc, Mutex, PoisonError,
     atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering},
@@ -17,6 +17,10 @@ use whp::{
 };
 
 pub const LOW_LIMIT: usize = 0xc000_0000;
+/// SeaBIOS unconditionally places Q35 PCIEXBAR at `0xB000_0000`.
+pub const BIOS_LOW_LIMIT: usize = 0xb000_0000;
+pub const BIOS_ROM_SIZE: usize = 256 << 10;
+pub const BIOS_ROM_BASE: u64 = (1 << 32) - BIOS_ROM_SIZE as u64;
 pub const HIGH_BASE: usize = 0x1_0000_0000;
 pub const FB_BASE: usize = 0xd000_0000;
 // Linux 7 probes the AMD chipset at 0xfed803c0 on Ryzen even without a
@@ -47,6 +51,7 @@ impl Framebuffer {
             height: self.height,
             offset: 0,
             stride: 4 * self.width,
+            depth: 32,
             big_endian: false,
         }
     }
@@ -148,23 +153,30 @@ fn partition(
 /// Guest addresses are always translated and range checked before copying.
 /// Guest RAM `[0..self.len]` host accesses are serialized by `Mutex<Board>`.
 /// `Ram::frame()` reads only the disjoint framebuffer region above `self.len`.
-/// With UEFI firmware, that region is the memory of `Video` instead. The FCH
-/// page and the flash chip follow it.
+/// With UEFI or BIOS firmware, that region is the memory of `Video` instead.
+/// The FCH page and the flash/ROM chip follow it.
 pub struct Ram {
     /// Shared with the thread that returns unused memory to Windows.
     pages: Arc<Pages>,
     pub len: usize,
+    pub low_limit: usize,
     pub display: Framebuffer,
-    /// Size of the flash chip, if there is one.
+    /// Size of the flash or ROM chip, if there is one.
     flash: usize,
+    firmware: Firmware,
 }
 impl Ram {
     #[cfg(test)]
     pub(crate) fn new(len: usize) -> Result<Self> {
-        Self::with_display(len, Resolution::default(), flash::SIZE)
+        Self::with_display(len, Resolution::default(), Firmware::Uefi)
     }
-    fn with_display(len: usize, mode: Resolution, flash: usize) -> Result<Self> {
+    fn with_display(len: usize, mode: Resolution, firmware: Firmware) -> Result<Self> {
         let mut display = Framebuffer::new(mode);
+        let (low_limit, flash) = match firmware {
+            Firmware::Direct => (LOW_LIMIT, 0),
+            Firmware::Uefi => (LOW_LIMIT, flash::SIZE),
+            Firmware::Bios => (BIOS_LOW_LIMIT, BIOS_ROM_SIZE),
+        };
         if flash != 0 {
             display.mapped_len = VRAM;
         }
@@ -172,8 +184,10 @@ impl Ram {
         Ok(Self {
             pages: Arc::new(pages),
             len,
+            low_limit,
             display,
             flash,
+            firmware,
         })
     }
     pub fn pages(&self) -> &Arc<Pages> {
@@ -183,18 +197,34 @@ impl Ram {
         self.len + self.display.mapped_len + FCH_LEN
     }
     fn map(&self, p: &Partition) -> Result<()> {
-        let low = self.len.min(LOW_LIMIT);
-        self.map_part(p, 0, 0, low, 7)?;
+        let low = self.len.min(self.low_limit);
+        if self.firmware == Firmware::Bios && low > 0xb_0000 {
+            // Leave the 64 KiB VGA graphics window (0xA0000..0xB0000) unmapped so planar
+            // writes trap to Vga::mmio; keep 0xB8000 text RAM and shadow ROM mapped.
+            self.map_part(p, 0, 0, 0xa_0000, 7)?;
+            self.map_part(p, 0xb_0000, 0xb_0000, low - 0xb_0000, 7)?;
+        } else {
+            self.map_part(p, 0, 0, low, 7)?;
+        }
         self.map_part(p, low, HIGH_BASE, self.len - low, 7)?;
         let fch = self.len + self.display.mapped_len;
         self.map_part(p, fch, FCH_BASE, FCH_LEN, 3)?;
-        if self.flash == 0 {
-            return self.map_part(p, self.len, FB_BASE, self.display.mapped_len, 3);
+        match self.firmware {
+            Firmware::Direct => self.map_part(p, self.len, FB_BASE, self.display.mapped_len, 3),
+            Firmware::Uefi => {
+                // `Machine::remap` takes care of the variables and the video memory.
+                let code = self.flash_offset() + flash::VARS;
+                let addr = flash::BASE as usize + flash::VARS;
+                self.map_part(p, code, addr, self.flash - flash::VARS, 5)
+            }
+            Firmware::Bios => self.map_part(
+                p,
+                self.flash_offset(),
+                BIOS_ROM_BASE as usize,
+                self.flash,
+                5,
+            ),
         }
-        // `Machine::remap` takes care of the variables and the video memory.
-        let code = self.flash_offset() + flash::VARS;
-        let addr = flash::BASE as usize + flash::VARS;
-        self.map_part(p, code, addr, self.flash - flash::VARS, 5)
     }
     /// Show a part of the memory to the guest. `access` has 1 for read, 2 for
     /// write and 4 for execute.
@@ -244,13 +274,19 @@ impl Ram {
         }
         Ok(())
     }
+    /// Load SeaBIOS into high ROM (`0xFFFC_0000`) and shadow RAM (`0xC0000`).
+    pub fn put_bios_rom(&self, code: &[u8]) -> Result<()> {
+        ensure!(code.len() == BIOS_ROM_SIZE, "bad BIOS ROM size");
+        self.put_flash(0, code)?;
+        self.put(0xc_0000, code)
+    }
     /// Where a range of guest RAM is in `pages`.
     pub fn offset(&self, gpa: u64, len: usize) -> Result<usize> {
         let addr = usize::try_from(gpa)?;
         let (offset, limit) = if addr >= HIGH_BASE {
-            (addr - HIGH_BASE + LOW_LIMIT, self.len)
+            (addr - HIGH_BASE + self.low_limit, self.len)
         } else {
-            (addr, self.len.min(LOW_LIMIT))
+            (addr, self.len.min(self.low_limit))
         };
         ensure!(
             offset <= limit && len <= limit - offset,
@@ -340,25 +376,81 @@ impl Ram {
             height,
             offset,
             stride,
+            depth,
             big_endian,
         } = picture;
-        assert!(picture.end() <= self.display.mapped_len && offset.is_multiple_of(4));
+        assert!(picture.end() <= self.display.mapped_len);
         frame.resize(width * height * 4, 0);
         for (y, line) in frame.chunks_exact_mut(width * 4).enumerate() {
             let start = self.len + offset + y * stride;
-            // SAFETY: the page-aligned framebuffer follows RAM in the
-            // allocation, and the picture is inside it.
-            let pixels = unsafe {
-                std::slice::from_raw_parts(self.pages.at(start).cast::<AtomicU32>(), width)
-            };
-            for (px, src) in line.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
-                let pixel = src.load(Ordering::Relaxed);
-                let [b, g, r, _] = if big_endian {
-                    pixel.to_be_bytes()
-                } else {
-                    pixel.to_le_bytes()
-                };
-                *px = [r, g, b, 255];
+            match depth {
+                32 => {
+                    assert!(offset.is_multiple_of(4));
+                    // SAFETY: the page-aligned framebuffer follows RAM in the
+                    // allocation, and the picture is inside it.
+                    let pixels = unsafe {
+                        std::slice::from_raw_parts(self.pages.at(start).cast::<AtomicU32>(), width)
+                    };
+                    for (px, src) in line.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+                        let pixel = src.load(Ordering::Relaxed);
+                        let [b, g, r, _] = if big_endian {
+                            pixel.to_be_bytes()
+                        } else {
+                            pixel.to_le_bytes()
+                        };
+                        *px = [r, g, b, 255];
+                    }
+                }
+                24 => {
+                    // SAFETY: the checked framebuffer slice stays mapped.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            self.pages.at(start).cast::<AtomicU8>(),
+                            width * 3,
+                        )
+                    };
+                    for (px, src) in line
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(bytes.as_chunks::<3>().0)
+                    {
+                        let b = src[0].load(Ordering::Relaxed);
+                        let g = src[1].load(Ordering::Relaxed);
+                        let r = src[2].load(Ordering::Relaxed);
+                        *px = [r, g, b, 255];
+                    }
+                }
+                16 => {
+                    // SAFETY: the checked framebuffer slice stays mapped.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            self.pages.at(start).cast::<AtomicU8>(),
+                            width * 2,
+                        )
+                    };
+                    for (px, src) in line
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(bytes.as_chunks::<2>().0)
+                    {
+                        let v = u16::from_le_bytes([
+                            src[0].load(Ordering::Relaxed),
+                            src[1].load(Ordering::Relaxed),
+                        ]);
+                        let r = ((v >> 11) & 0x1f) as u8;
+                        let g = ((v >> 5) & 0x3f) as u8;
+                        let b = (v & 0x1f) as u8;
+                        *px = [
+                            (r << 3) | (r >> 2),
+                            (g << 2) | (g >> 4),
+                            (b << 3) | (b >> 2),
+                            255,
+                        ];
+                    }
+                }
+                other => unreachable!("unsupported framebuffer depth {other}"),
             }
         }
     }
@@ -378,6 +470,7 @@ pub struct Machine {
     pub ram: Ram,
     pub cpus: u32,
     pub platform: Platform,
+    pub firmware: Firmware,
     mappings: Mutex<Mappings>,
 }
 impl Drop for Machine {
@@ -391,7 +484,7 @@ impl Drop for Machine {
 }
 impl Machine {
     pub fn new(mib: u32, cpus: u32, mode: Resolution) -> Result<Self> {
-        Self::with_features(mib, cpus, mode, None, Platform::Direct)
+        Self::with_features(mib, cpus, mode, None, Platform::Direct, Firmware::Direct)
     }
     pub fn with_features(
         mib: u32,
@@ -399,13 +492,10 @@ impl Machine {
         mode: Resolution,
         features: Option<ProcessorFeatures>,
         platform: Platform,
+        firmware: Firmware,
     ) -> Result<Self> {
         ensure!((8..=16384).contains(&mib), "invalid RAM size");
-        let flash = match platform {
-            Platform::Direct => 0,
-            Platform::Uefi(_) | Platform::HyperV(_) => flash::SIZE,
-        };
-        let ram = Ram::with_display((mib as usize) << 20, mode, flash)?;
+        let ram = Ram::with_display((mib as usize) << 20, mode, firmware)?;
         let partition = partition(cpus, features, platform).with_context(|| {
             format!("WHP could not configure {cpus} vCPU(s). Check virtualization support or try fewer vCPUs")
         })?;
@@ -415,13 +505,14 @@ impl Machine {
             ram,
             cpus,
             platform,
+            firmware,
             mappings: Default::default(),
         })
     }
     /// Show the guest these parts of memory from now on.
     pub fn remap(&self, wanted: Mappings) -> Result<()> {
         let mut now = self.mappings.lock().unwrap_or_else(PoisonError::into_inner);
-        if now.vars != wanted.vars {
+        if self.firmware == Firmware::Uefi && now.vars != wanted.vars {
             if wanted.vars {
                 let (offset, addr) = (self.ram.flash_offset(), flash::BASE as usize);
                 self.ram
@@ -430,9 +521,9 @@ impl Machine {
                 self.partition
                     .unmap_range(flash::BASE, flash::VARS as u64)?;
             }
+            now.vars = wanted.vars;
         }
-        now.vars = wanted.vars;
-        let window = tables::pci_window(self.ram.len);
+        let window = tables::pci_window(self.ram.len, self.firmware == Firmware::Bios);
         let fits = |&at: &u64| window.contains(&at) && window.contains(&(at + VRAM as u64 - 1));
         let video = wanted.video.filter(fits);
         if now.video != video {
@@ -607,7 +698,7 @@ mod tests {
     fn framebuffer_snapshot() {
         let mut frame = Vec::new();
         for mode in Resolution::ALL {
-            let ram = Ram::with_display(8 << 20, mode, 0).unwrap();
+            let ram = Ram::with_display(8 << 20, mode, Firmware::Direct).unwrap();
             let (w, h) = mode.dimensions();
             assert_eq!(ram.display.mapped_len, (w * h * 4).next_multiple_of(65536));
             assert!(ram.read::<1>(FB_BASE as u64).is_err());
@@ -628,5 +719,37 @@ mod tests {
             ram.frame(picture, &mut frame);
             assert_eq!(&frame[frame.len() - 4..], &[0xcd, 0xab, 0, 255]);
         }
+        // 16bpp RGB565 and 24bpp BGR888.
+        let ram = Ram::with_display(8 << 20, Resolution::Hd, Firmware::Bios).unwrap();
+        // SAFETY: test owns the framebuffer region.
+        unsafe {
+            let p = ram.pages.at(ram.len);
+            std::ptr::copy_nonoverlapping([0x10u8, 0x20, 0x30].as_ptr(), p, 3);
+            std::ptr::copy_nonoverlapping(0xf800u16.to_le_bytes().as_ptr(), p.add(16), 2);
+        }
+        ram.frame(
+            Picture {
+                width: 1,
+                height: 1,
+                offset: 0,
+                stride: 3,
+                depth: 24,
+                big_endian: false,
+            },
+            &mut frame,
+        );
+        assert_eq!(frame, [0x30, 0x20, 0x10, 255]);
+        ram.frame(
+            Picture {
+                width: 1,
+                height: 1,
+                offset: 16,
+                stride: 2,
+                depth: 16,
+                big_endian: false,
+            },
+            &mut frame,
+        );
+        assert_eq!(frame, [255, 0, 0, 255]);
     }
 }

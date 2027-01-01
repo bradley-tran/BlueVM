@@ -895,6 +895,10 @@ impl Memory {
             .ok()
     }
 
+    pub fn irq_line(&self) -> u8 {
+        self.pci.irq_line()
+    }
+
     pub fn intx_asserted(&self) -> bool {
         self.pci.intx_asserted(self.state.isr)
     }

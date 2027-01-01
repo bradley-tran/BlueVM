@@ -582,6 +582,10 @@ impl Fs {
             .context("shared folders did not respond")?
     }
 
+    pub fn irq_line(&self) -> u8 {
+        self.pci.irq_line()
+    }
+
     pub fn intx_asserted(&self) -> bool {
         self.pci.intx_asserted(self.state.isr)
     }
@@ -835,6 +839,8 @@ mod tests {
             iso: "unused.iso".into(),
             installed: true,
             uefi: None,
+            bios: false,
+            ide: false,
             windows: None,
             storage: None,
             network: Network::offline(),
@@ -908,7 +914,7 @@ mod tests {
             None,
             None,
             None,
-            Serial::new(None, Default::default()),
+            Some(Serial::new(None, Default::default())),
             1,
             Arc::new(|| {}),
         )?;
@@ -925,7 +931,7 @@ mod tests {
             None,
             Some(fs),
             None,
-            Serial::new(None, Default::default()),
+            Some(Serial::new(None, Default::default())),
             1,
             Arc::new(|| {}),
         )?;

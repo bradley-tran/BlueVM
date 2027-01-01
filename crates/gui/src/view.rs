@@ -133,8 +133,11 @@ fn status<'a>(state: State) -> Ui<'a> {
     .into()
 }
 /// "UEFI" and what the VM has besides it.
-fn firmware_label(firmware: Firmware, security: Security) -> String {
+fn firmware_label(firmware: Firmware, security: Security, ide: bool) -> String {
     let mut label = firmware.to_string();
+    if ide {
+        label += " (IDE)";
+    }
     for (on, name) in [(security.tpm, "TPM"), (security.secure_boot, "Secure Boot")] {
         if on {
             label += "    ·    ";
@@ -633,7 +636,10 @@ impl App {
                     })
                 ]
                 .align_y(Center),
-                value("Firmware", firmware_label(vm.firmware(), vm.security())),
+                value(
+                    "Firmware",
+                    firmware_label(vm.firmware(), vm.security(), vm.ide)
+                ),
                 rule::horizontal(1),
                 value("Display", format!("{w} × {h}    ·    {}", vm.display)),
                 value(
@@ -1152,6 +1158,9 @@ impl App {
                 "BlueVM starts the Linux kernel itself, without a boot menu. This is right for most systems."
             }
             Firmware::Uefi => "Starts the system like a PC, with its own boot menu.",
+            Firmware::Bios => {
+                "Starts the system with a legacy PC BIOS, for older Linux or Windows."
+            }
         };
         let mut content = column![
             row![
@@ -1167,19 +1176,42 @@ impl App {
             .spacing(12)
         ]
         .spacing(8);
+        let windows_media = detected.and_then(|d| d.windows.as_ref());
         if !usable {
-            let reason = match f.firmware {
-                Firmware::Direct if f.is_windows() => windows::NEEDS_UEFI,
-                Firmware::Direct => bluevm_core::NEEDS_UEFI,
-                Firmware::Uefi => bluevm_core::NEEDS_DIRECT,
-            };
-            content = content.push(text(reason).size(13).style(text::danger));
+            if let Some(detected) = detected {
+                content = content.push(
+                    text(detected.unsupported_reason(f.firmware))
+                        .size(13)
+                        .style(text::danger),
+                );
+            }
         } else if f.firmware == Firmware::Uefi {
             if detected.is_some_and(|d| !d.direct && d.windows.is_none()) {
                 content = content.push(hint(bluevm_core::NEEDS_UEFI));
             }
             content = content.push(self.security());
-            for note in f.firmware.notes(f.security, f.is_windows()) {
+            for note in f.firmware.notes(f.security, windows_media) {
+                content = content.push(text(note).size(13).style(text::warning));
+            }
+        } else if f.firmware == Firmware::Bios {
+            if let Some(detected) = detected.filter(|d| !d.direct && !d.uefi) {
+                let reason = if detected.windows.is_some() {
+                    windows::WIN7_NEEDS_BIOS
+                } else {
+                    bluevm_core::NEEDS_BIOS
+                };
+                content = content.push(hint(reason));
+            }
+            if !f.is_windows() {
+                content = content.push(
+                    checkbox(f.ide)
+                        .label("Legacy IDE drives (for ReactOS and older systems)")
+                        .on_toggle(Msg::Ide)
+                        .size(16)
+                        .text_size(14),
+                );
+            }
+            for note in f.firmware.notes(Security::default(), windows_media) {
                 content = content.push(text(note).size(13).style(text::warning));
             }
         }
@@ -1388,7 +1420,10 @@ impl App {
                 general = general.push(text(note).size(13).style(text::warning));
             }
         } else if !creating && !running {
-            general = general.push(value("Firmware", firmware_label(f.firmware, f.security)));
+            general = general.push(value(
+                "Firmware",
+                firmware_label(f.firmware, f.security, f.ide),
+            ));
         }
         if !creating && !cloning {
             general = general.push(

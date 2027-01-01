@@ -274,7 +274,9 @@ pub fn restore(
     vcpu::restore(&machine.partition, machine.cpus, &saved.vcpus)?;
     lease.use_state()?;
     // The guest knows what time it was. Its agent can tell it what time it is.
-    board.pci.serial.correct_clock();
+    if let Some(serial) = &mut board.pci.serial {
+        serial.correct_clock();
+    }
     board.resume_time();
     machine
         .partition

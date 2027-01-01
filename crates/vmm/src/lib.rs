@@ -20,6 +20,7 @@ mod fwcfg;
 mod gpu;
 mod guest;
 mod hda;
+mod ide;
 mod ioapic;
 mod keys;
 mod machine;
@@ -50,6 +51,7 @@ mod tpm;
 mod udp;
 mod vcpu;
 mod vdagent;
+mod vga;
 mod video;
 mod virtio;
 mod volume;
@@ -289,17 +291,23 @@ impl Sessions<'_> {
         let gpu = (lease.vm.display == DisplayMode::Gpu).then(|| {
             let replug = lease.vm.desktop() == Some(Desktop::Kde);
             let gpu = gpu::Gpu::new(lease.vm.resolution, self.dpi(&lease.vm), replug);
-            match lease.vm.windows {
-                Some(_) => gpu.with_framebuffer(),
-                None => gpu,
+            match lease.vm.windows.is_some() || lease.vm.firmware() == Firmware::Bios {
+                true => gpu.with_framebuffer(),
+                false => gpu,
             }
         });
-        // Windows has no driver for virtio sound either.
+        // Windows and legacy IDE guests (e.g. ReactOS) have no driver for virtio sound.
         let output = self.audio.output()?;
         let input = self.audio.input()?;
-        let (sound, hda) = match lease.vm.windows {
-            Some(_) => (None, output.map(|output| hda::Hda::new(output, input))),
-            None => (output.map(|output| sound::Sound::new(output, input)), None),
+        let (sound, hda) = if lease.vm.windows.is_some() || lease.vm.ide {
+            (None, output.map(|output| hda::Hda::new(output, input)))
+        } else {
+            (output.map(|output| sound::Sound::new(output, input)), None)
+        };
+        let serial = if lease.vm.ide {
+            None
+        } else {
+            Some(self.clipboard.device(wake.clone())?)
         };
         let mut pci = pci::Pci::new(
             disk,
@@ -308,14 +316,14 @@ impl Sessions<'_> {
             sound,
             shares,
             gpu,
-            self.clipboard.device(wake.clone())?,
+            serial,
             machine.cpus,
             wake,
         )?;
         pci.hda = hda;
         let local_time = lease.vm.windows.is_some();
-        if local_time {
-            pci.serial.clock_is_local();
+        if local_time && let Some(serial) = &mut pci.serial {
+            serial.clock_is_local();
         }
         let serial = File::options()
             .create(true)
@@ -326,13 +334,16 @@ impl Sessions<'_> {
         Ok(board)
     }
 
-    /// Returns memory to Windows. Every guest that boots has this device.
+    /// Returns memory to Windows. Every guest that boots has this device except IDE VMs.
     fn memory(&self, vm: &Vm, machine: &Machine) -> Result<Option<Memory>> {
+        if vm.ide {
+            return Ok(None);
+        }
         let wake = Self::wake(machine);
         Memory::new(&machine.ram, vm.windows.is_some(), wake).map(Some)
     }
 
-    /// Give the board of a VM with UEFI firmware the rest of its devices.
+    /// Give the board of a VM with UEFI or BIOS firmware the rest of its devices.
     fn use_firmware(
         &self,
         vm: &Vm,
@@ -340,16 +351,20 @@ impl Sessions<'_> {
         machine: &Machine,
         firmware: firmware::Firmware,
     ) {
-        // Windows has no driver for a virtio display until BlueVM installs it.
-        let video = (vm.display == DisplayMode::Framebuffer || vm.windows.is_some())
-            .then(|| video::Video::new(vm.resolution));
-        board.use_firmware(firmware, video, &machine.ram);
+        let video = match vm.firmware() {
+            Firmware::Bios => Some(video::Video::new_vga(vm.resolution)),
+            Firmware::Uefi if vm.display == DisplayMode::Framebuffer || vm.windows.is_some() => {
+                Some(video::Video::new(vm.resolution))
+            }
+            _ => None,
+        };
+        board.use_firmware(firmware, video, &machine.ram, machine.cpus);
     }
 }
 
 fn boot(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, Origin)> {
-    if lease.vm.firmware() == Firmware::Uefi {
-        return boot_uefi(lease, sessions);
+    if lease.vm.firmware() != Firmware::Direct {
+        return boot_firmware(lease, sessions);
     }
     let disk = Arc::new(lease.disk()?);
     if lease.vm.expand {
@@ -436,10 +451,15 @@ fn discs(
     iso: Option<File>,
     drivers: Option<File>,
     security: Security,
+    uefi: bool,
 ) -> Result<Vec<(File, Vec<Patch>)>> {
     let mut discs = Vec::new();
     if let Some(iso) = iso {
-        let patches = disc::patches(&iso);
+        let patches = if uefi {
+            disc::patches(&iso)
+        } else {
+            Vec::new()
+        };
         discs.push((iso, patches));
     }
     if let Some(drivers) = drivers {
@@ -449,10 +469,14 @@ fn discs(
     Ok(discs)
 }
 
-/// The firmware starts the system on the disk. Without one it starts the ISO,
-/// which is only attached until then.
-fn boot_uefi(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, Origin)> {
-    let vars = lease.vars().context("the VM has no UEFI variables")?;
+/// The firmware (UEFI or legacy BIOS) starts the system on the disk. Without
+/// one it starts the ISO, which is only attached until then.
+fn boot_firmware(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, Origin)> {
+    let fw = lease.vm.firmware();
+    let is_bios = fw == Firmware::Bios;
+    let vars = (!is_bios)
+        .then(|| lease.vars().context("the VM has no UEFI variables"))
+        .transpose()?;
     let tpm = lease.tpm();
     let disk = Arc::new(lease.disk()?);
     if lease.vm.expand {
@@ -460,7 +484,12 @@ fn boot_uefi(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, 
     }
     if !lease.vm.installed {
         // An unfinished installation can leave anything behind.
-        match boot::has_efi_loader(&disk) {
+        let found = if is_bios {
+            boot::has_bios_loader(&disk, lease.vm.windows.is_some())
+        } else {
+            boot::has_efi_loader(&disk)
+        };
+        match found {
             Ok(true) => set_installed(lease)?,
             Ok(false) => (),
             Err(error) => tracing::warn!("starting the installer: {error:#}"),
@@ -488,12 +517,14 @@ fn boot_uefi(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, 
     let iso = (!installed)
         .then(|| lease.vm.open_iso(&lease.vm.iso))
         .transpose()?;
-    if firmware::prepare(&vars)? && installed {
-        let note = "The file with the UEFI variables of this VM was missing or damaged, so BlueVM created a new one. If the guest does not start, press Esc when the VM starts and choose its boot loader under EFI Firmware Setup, Boot Maintenance Manager, Boot From File.";
-        tracing::warn!("{note}");
-        let _ = std::fs::write(lease.dir.join(ERROR), note);
+    if let Some(vars) = &vars {
+        if firmware::prepare(vars)? && installed {
+            let note = "The file with the UEFI variables of this VM was missing or damaged, so BlueVM created a new one. If the guest does not start, press Esc when the VM starts and choose its boot loader under EFI Firmware Setup, Boot Maintenance Manager, Boot From File.";
+            tracing::warn!("{note}");
+            let _ = std::fs::write(lease.dir.join(ERROR), note);
+        }
+        prepare_variables(lease, vars)?;
     }
-    prepare_variables(lease, &vars)?;
     let drivers = match &lease.vm.windows {
         Some(windows) if !windows.ready => match bluevm_core::open_drivers(&windows.drivers) {
             Ok(file) => Some(file),
@@ -511,14 +542,15 @@ fn boot_uefi(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, 
         drivers: drivers.is_some(),
     };
     let platform = match &lease.vm.windows {
-        None => Platform::Uefi(origin.host.clocks()),
+        None => Platform::Firmware(origin.host.clocks()),
         Some(_) => Platform::HyperV(hyper_v_features()?),
     };
     let vm = &lease.vm;
-    let machine = Machine::with_features(vm.memory_mib, vm.cpus, vm.resolution, None, platform)?;
+    let machine =
+        Machine::with_features(vm.memory_mib, vm.cpus, vm.resolution, None, platform, fw)?;
     let mut tray = installed.then(|| sessions.tray(lease, &machine));
     match &mut tray {
-        Some(tray) if from_disc && vm.windows.is_some() => {
+        Some(tray) if from_disc && vm.windows.is_some() && !is_bios => {
             if let Some(disc) = &mut tray.disc {
                 disc.patches = disc::patches(&disc.file);
             }
@@ -527,16 +559,33 @@ fn boot_uefi(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, 
         None => sessions.discs.no_device(),
     }
     let drives = match (&vm.windows, tray) {
+        (None, tray) if vm.ide => Drives::Ide {
+            iso: if tray.is_none() {
+                iso.map(|f| (vm.iso.clone(), f))
+            } else {
+                None
+            },
+            tray,
+            installing: !installed,
+        },
         (None, Some(tray)) => Drives::VirtioAndTray(tray),
+        (None, None) if is_bios => {
+            Drives::VirtioAndIso(vm.iso.clone(), iso.context("missing BIOS installer ISO")?)
+        }
         (None, None) => Drives::Virtio(iso),
         (Some(_), tray) => Drives::Sata {
             tray,
-            dvds: discs(iso, drivers, vm.security())?,
+            dvds: discs(iso, drivers, vm.security(), !is_bios)?,
             installing: !installed,
         },
     };
-    let shares = sessions.shares.device(Sessions::wake(&machine))?;
-    let mut board = sessions.board(lease, &machine, disk, drives, Some(shares))?;
+    let shares = if vm.ide {
+        sessions.shares.no_device();
+        None
+    } else {
+        Some(sessions.shares.device(Sessions::wake(&machine))?)
+    };
+    let mut board = sessions.board(lease, &machine, disk, drives, shares)?;
     board.pci.memory = sessions.memory(vm, &machine)?;
     let id = vm.windows.is_some().then(|| vm.id.to_bytes_le());
     let strings = match id {
@@ -545,8 +594,19 @@ fn boot_uefi(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Board, 
     };
     #[cfg(test)]
     let strings = [strings, tests::STRINGS.with_borrow(Clone::clone)].concat();
-    let firmware =
-        firmware::Firmware::start(&machine, &vars, tpm.as_deref(), id, from_disc, &strings)?;
+    let firmware = match vars {
+        Some(vars) => {
+            firmware::Firmware::start(&machine, &vars, tpm.as_deref(), id, from_disc, &strings)?
+        }
+        None => firmware::Firmware::start_bios(
+            &machine,
+            id,
+            vm.ide,
+            vm.display == DisplayMode::Gpu,
+            from_disc,
+            &strings,
+        )?,
+    };
     sessions.use_firmware(vm, &mut board, &machine, firmware);
     machine.remap(board.mappings().unwrap_or_default())?;
     Ok((machine, board, origin))
@@ -632,23 +692,31 @@ fn resume(
         _ => None,
     };
     let host = reader.state().host();
+    let fw = lease.vm.firmware();
     let vars = lease.vars();
     let mut machine = Machine::with_features(
         lease.vm.memory_mib,
         lease.vm.cpus,
         lease.vm.resolution,
         host.pinned(&vcpu::Host::current()?),
-        match (reader.state().hyper_v(), &vars) {
+        match (reader.state().hyper_v(), fw) {
             (Some(features), _) => Platform::HyperV(features),
-            (None, Some(_)) => Platform::Uefi(host.clocks()),
-            (None, None) => Platform::Direct,
+            (None, Firmware::Uefi | Firmware::Bios) => Platform::Firmware(host.clocks()),
+            (None, Firmware::Direct) => Platform::Direct,
         },
+        fw,
     )?;
     machine.partition.suspend_time()?;
     let (saved, blobs) = reader.load(machine.image())?;
-    let firmware = vars
-        .map(|vars| firmware::Firmware::resume(&machine.ram, &vars, lease.tpm().as_deref()))
-        .transpose()?;
+    let firmware = match fw {
+        Firmware::Uefi => Some(firmware::Firmware::resume(
+            &machine.ram,
+            &vars.context("the VM has no UEFI variables")?,
+            lease.tpm().as_deref(),
+        )?),
+        Firmware::Bios => Some(firmware::Firmware::resume_bios()),
+        Firmware::Direct => None,
+    };
     // Opening a disk can already change its file, so this comes last.
     let disk = lease.disk()?;
     let result = (|| {
@@ -659,17 +727,36 @@ fn resume(
             sessions.shares.no_device();
             None
         };
-        let tray = saved.has_tray().then(|| sessions.tray(lease, &machine));
+        let ide_iso = lease.vm.ide && saved.iso();
+        let bios_iso = fw == Firmware::Bios && lease.vm.windows.is_none() && saved.iso();
+        let tray =
+            (!bios_iso && !ide_iso && saved.has_tray()).then(|| sessions.tray(lease, &machine));
         if tray.is_none() {
             sessions.discs.no_device();
         }
         let drives = match (&lease.vm.windows, tray) {
+            (None, tray) if lease.vm.ide => Drives::Ide {
+                iso: if ide_iso {
+                    Some((
+                        lease.vm.iso.clone(),
+                        iso.context("missing IDE installer ISO")?,
+                    ))
+                } else {
+                    None
+                },
+                tray,
+                installing: ide_iso,
+            },
             (None, Some(tray)) => Drives::VirtioAndTray(tray),
+            (None, None) if bios_iso => Drives::VirtioAndIso(
+                lease.vm.iso.clone(),
+                iso.context("missing BIOS installer ISO")?,
+            ),
             (None, None) => Drives::Virtio(iso),
             (Some(_), tray) => Drives::Sata {
                 tray,
                 installing: iso.is_some(),
-                dvds: discs(iso, drivers, lease.vm.security())?,
+                dvds: discs(iso, drivers, lease.vm.security(), fw == Firmware::Uefi)?,
             },
         };
         let mut board = sessions.board(lease, &machine, disk, drives, shares)?;
@@ -950,14 +1037,20 @@ fn run_guest(
                 }
             }
         }
-        board.pci.serial.continued();
+        if let Some(serial) = &mut board.pci.serial {
+            serial.continued();
+        }
     };
     display.tablet_ready.store(false, Ordering::Release);
     display.gpu_ready.store(false, Ordering::Release);
     display.clipboard_ready.store(false, Ordering::Release);
     *lock(&display.no_picture) = NoPicture::Fine;
     display.cancel_requests();
-    let has_tools = board.pci.serial.agent_answered();
+    let has_tools = board
+        .pci
+        .serial
+        .as_ref()
+        .is_some_and(|s| s.agent_answered());
     board.close(&machine.ram)?;
     let mut lease = lock(lease);
     if let Err(error) = note_secure_boot(&mut lease) {

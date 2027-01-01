@@ -52,15 +52,30 @@ struct Pic {
     mask: u8,
     irr: u8,
     isr: u8,
+    /// Level-triggered input lines currently asserted (kept asserted in `irr`
+    /// while high so level-triggered PCI INTx re-triggers after EOI until the
+    /// guest clears the device's ISR).
+    #[serde(default)]
+    level: u8,
     init: u8,
     read_isr: bool,
 }
 impl Pic {
+    fn set_level(&mut self, n: u8, asserted: bool) {
+        let bit = 1u8 << n;
+        if asserted {
+            self.level |= bit;
+            self.irr |= bit;
+        } else {
+            self.level &= !bit;
+            self.irr &= !bit;
+        }
+    }
     fn write(&mut self, data: bool, v: u8) {
         if !data {
             if v & 0x10 != 0 {
                 self.init = 1;
-                self.irr = 0;
+                self.irr = self.level;
                 self.isr = 0
             } else if v & 8 != 0 {
                 if v & 2 != 0 {
@@ -73,6 +88,7 @@ impl Pic {
                     self.isr.trailing_zeros().min(7) as u8
                 };
                 self.isr &= !(1 << irq);
+                self.irr |= self.level;
             }
         } else {
             match self.init {
@@ -110,6 +126,14 @@ struct Pics([Pic; 2]);
 impl Pics {
     fn raise(&mut self, n: u8) {
         self.0[(n / 8) as usize].irr |= 1 << (n % 8)
+    }
+    fn level_mask(&self) -> u16 {
+        u16::from(self.0[0].level) | (u16::from(self.0[1].level) << 8)
+    }
+    fn set_level(&mut self, n: u8, asserted: bool) {
+        if n < 16 && n != 2 {
+            self.0[(n / 8) as usize].set_level(n % 8, asserted);
+        }
     }
     fn next(&mut self) -> Option<u8> {
         let slave = self.0[1].next();
@@ -319,6 +343,10 @@ impl Ps2 {
         )
     }
 }
+fn default_elcr() -> [u8; 2] {
+    [0x00, 0x02] // IRQ 9 ACPI SCI level-triggered
+}
+
 pub struct Board {
     pub pci: Pci,
     firmware: Option<Firmware>,
@@ -330,7 +358,10 @@ pub struct Board {
     thre: bool,
     cmos: u8,
     rtc: [u8; 128],
+    rtc_irqs: u8,
+    rtc_next: Option<Duration>,
     pics: Pics,
+    elcr: [u8; 2],
     ioapic: IoApic,
     sink: Arc<dyn InterruptSink>,
     pit: [Pit; 3],
@@ -342,6 +373,8 @@ pub struct Board {
     pm_status: u16,
     pm_enable: u16,
     pub exit: Option<Exit>,
+    /// News about `Input::Reclaim` when no guest agent device exists.
+    pub reclaim_report: Option<crate::agent::Reclaim>,
     /// News about `Input::ReclaimMemory`.
     pub memory_report: Option<MemoryReclaim>,
 }
@@ -353,7 +386,13 @@ saved! {
         cmos: u8,
         #[serde(with = "crate::state::array")]
         rtc: [u8; 128],
+        #[serde(default)]
+        rtc_irqs: u8,
+        #[serde(default)]
+        rtc_next: Option<Duration>,
         pics: Pics,
+        #[serde(default = "default_elcr")]
+        elcr: [u8; 2],
         ioapic: IoApic,
         pit: [Pit; 3],
         speaker: u8,
@@ -388,7 +427,10 @@ impl Board {
             thre: false,
             cmos: 0,
             rtc,
+            rtc_irqs: 0,
+            rtc_next: None,
             pics: Pics::default(),
+            elcr: default_elcr(),
             ioapic: IoApic::default(),
             sink,
             pit: Default::default(),
@@ -405,20 +447,45 @@ impl Board {
             pm_status: 0,
             pm_enable: 0,
             exit: None,
+            reclaim_report: None,
             memory_report: None,
         }
     }
 
-    /// Become the board of a VM with UEFI firmware.
-    pub fn use_firmware(&mut self, firmware: Firmware, video: Option<Video>, ram: &Ram) {
+    /// Become the board of a VM with UEFI or legacy BIOS firmware.
+    pub fn use_firmware(&mut self, firmware: Firmware, video: Option<Video>, ram: &Ram, cpus: u32) {
+        if firmware.flash.is_none() {
+            self.init_bios_cmos(ram.len, ram.low_limit, cpus);
+        }
         self.firmware = Some(firmware);
         self.pci.use_q35(video, ram, &*self.sink);
+    }
+
+    fn init_bios_cmos(&mut self, ram_len: usize, low_limit: usize, cpus: u32) {
+        let low = ram_len.min(low_limit);
+        let high = ram_len - low;
+        let put16 = |rtc: &mut [u8; 128], at: usize, val: u16| {
+            let [lo, hi] = val.to_le_bytes();
+            rtc[at] = lo;
+            rtc[at + 1] = hi;
+        };
+        put16(&mut self.rtc, 0x15, 640); // base memory in KiB
+        let ext_kib = (low.saturating_sub(1 << 20) >> 10).min(0xffff) as u16;
+        put16(&mut self.rtc, 0x17, ext_kib);
+        put16(&mut self.rtc, 0x30, ext_kib);
+        let ext2_64k = (low.saturating_sub(16 << 20) >> 16) as u16;
+        put16(&mut self.rtc, 0x34, ext2_64k);
+        let high_64k = high >> 16;
+        self.rtc[0x5b] = high_64k as u8;
+        self.rtc[0x5c] = (high_64k >> 8) as u8;
+        self.rtc[0x5d] = (high_64k >> 16) as u8;
+        self.rtc[0x5f] = cpus.saturating_sub(1) as u8;
     }
 
     /// The memory that the guest can see now, if that can change at all.
     pub fn mappings(&self) -> Option<Mappings> {
         self.firmware.as_ref().map(|firmware| Mappings {
-            vars: firmware.flash.is_readable(),
+            vars: firmware.flash.as_ref().is_some_and(Flash::is_readable),
             video: self.pci.video.as_ref().and_then(Video::address),
         })
     }
@@ -455,7 +522,7 @@ impl Board {
     /// Finish everything the guest has asked for. All vCPUs must be stopped.
     pub fn quiesce(&mut self, ram: &Ram) -> Result<()> {
         self.pci.quiesce(ram, &*self.sink)?;
-        self.pci.sync_intx(&mut self.ioapic, &*self.sink);
+        self.sync_pci_intx();
         self.sync_firmware(ram)
     }
 
@@ -530,11 +597,22 @@ impl Board {
                 Some(_) => (),
             },
             Input::Force => self.exit = Some(Exit::Off),
-            Input::Reclaim => self.pci.serial.trim(),
+            Input::Reclaim => match &mut self.pci.serial {
+                Some(serial) => serial.trim(),
+                None => {
+                    self.reclaim_report = Some(crate::agent::Reclaim::Failed(
+                        crate::agent::NOT_RUNNING.into(),
+                    ));
+                }
+            },
             Input::ReclaimMemory => match &mut self.pci.memory {
                 Some(memory) => memory.reclaim(),
                 None => {
-                    let reason = "This works after the guest has restarted once";
+                    let reason = if self.pci.ide.is_some() {
+                        "This VM does not have a memory balloon device"
+                    } else {
+                        "This works after the guest has restarted once"
+                    };
                     self.memory_report = Some(MemoryReclaim::Failed(reason.into()));
                 }
             },
@@ -545,11 +623,15 @@ impl Board {
                 y,
                 buttons,
                 wheel,
-            } => self.pci.tablet.push(x, y, buttons, wheel),
+            } => {
+                if let Some(tablet) = &mut self.pci.tablet {
+                    tablet.push(x, y, buttons, wheel);
+                }
+            }
             Input::Resize { width, height, dpi } => {
                 if let Some(gpu) = self.pci.gpu.as_mut() {
                     gpu.request_resize(width, height, dpi, &*self.sink);
-                    self.pci.sync_intx(&mut self.ioapic, &*self.sink);
+                    self.sync_pci_intx();
                 }
             }
         }
@@ -558,23 +640,58 @@ impl Board {
 
     pub fn poll(&mut self, ram: &Ram) -> Option<u8> {
         if let Some(firmware) = &mut self.firmware
-            && let Err(error) = firmware.flash.poll(ram)
+            && let Some(flash) = &mut firmware.flash
+            && let Err(error) = flash.poll(ram)
         {
             tracing::warn!("{error:#}");
         }
         self.pci.poll(ram, &*self.sink);
+        self.raise_ide_irqs();
         if let Some(memory) = &mut self.pci.memory {
             if memory.step(ram, &*self.sink) {
                 self.exit.get_or_insert(Exit::Trim);
             }
             self.memory_report = memory.take_report().or(self.memory_report.take());
         }
-        self.pci.sync_intx(&mut self.ioapic, &*self.sink);
-        if self.pit[0].expired(self.clock.now()) {
+        self.sync_pci_intx();
+        let now = self.clock.now();
+        if self.pit[0].expired(now) {
             self.ioapic.pulse(2, &*self.sink);
             self.pics.raise(0);
         }
+        if let (Some(next), Some(period)) = (self.rtc_next, self.rtc_period())
+            && now >= next
+        {
+            let steps =
+                ((now.saturating_sub(next)).as_nanos() / period.as_nanos().max(1)) as u32 + 1;
+            self.rtc_next = Some(next + period * steps);
+            if self.rtc_irqs & 0x80 == 0 {
+                self.rtc_irqs |= 0xc0;
+                self.ioapic.pulse(8, &*self.sink);
+                self.pics.raise(8);
+            }
+        }
         self.pics.next()
+    }
+
+    fn sync_pci_intx(&mut self) {
+        let pic_irqs = self.pci.sync_intx(&mut self.ioapic, &*self.sink);
+        let active = pic_irqs | self.pics.level_mask();
+        for irq in 0..16u8 {
+            if active & (1 << irq) != 0 {
+                self.pics.set_level(irq, pic_irqs & (1 << irq) != 0);
+            }
+        }
+    }
+
+    fn raise_ide_irqs(&mut self) {
+        let mut mask = self.pci.take_ide_irqs();
+        while mask != 0 {
+            let irq = mask.trailing_zeros() as u8;
+            mask &= mask - 1;
+            self.ioapic.pulse(irq, &*self.sink);
+            self.pics.raise(irq);
+        }
     }
 
     pub fn ack(&mut self, irq: u8) -> u8 {
@@ -590,12 +707,13 @@ impl Board {
             self.ioapic
                 .mmio(gpa - ioapic::BASE, data, write, &*self.sink);
         } else if let Some(firmware) = &mut self.firmware
+            && let Some(flash) = &mut firmware.flash
             && Flash::contains(gpa)
         {
             if write {
-                firmware.flash.write(ram, gpa, data)?;
+                flash.write(ram, gpa, data)?;
             } else {
-                firmware.flash.read(data);
+                flash.read(data);
             }
         } else if let Some(firmware) = &mut self.firmware
             && let Some(tpm) = &mut firmware.tpm
@@ -603,14 +721,36 @@ impl Board {
         {
             tpm.mmio(gpa, data, write);
         } else if self.pci.mmio(ram, gpa, data, write, &*self.sink) {
-            self.pci.sync_intx(&mut self.ioapic, &*self.sink);
+            self.sync_pci_intx();
         } else if !write {
             data.fill(0xff);
         }
         Ok(())
     }
 
-    fn rtc_read(&self) -> u8 {
+    fn rtc_period(&self) -> Option<Duration> {
+        if self.rtc[0xb] & 0x40 == 0 || matches!(self.rtc[0xa] & 0x70, 0x60 | 0x70) {
+            return None;
+        }
+        let rs = match self.rtc[0xa] & 0x0f {
+            0 => return None,
+            1 => 8,
+            2 => 9,
+            r => r,
+        };
+        Some(Duration::from_nanos((1_000_000_000u64 << (rs - 1)) / 32768))
+    }
+
+    fn sync_rtc(&mut self) {
+        if let Some(period) = self.rtc_period() {
+            self.rtc_next = Some(self.clock.now() + period);
+        } else {
+            self.rtc_next = None;
+            self.rtc_irqs = 0;
+        }
+    }
+
+    fn rtc_read(&mut self) -> u8 {
         let mut now = windows_sys::Win32::Foundation::SYSTEMTIME::default();
         // SAFETY: both functions fill one writable SYSTEMTIME.
         unsafe {
@@ -633,7 +773,7 @@ impl Board {
             // no alarm is waiting, and the battery is good. UEFI firmware
             // writes to all of them, and does not tell the time without them.
             0xa => return self.rtc[0xa] & 0x7f,
-            0xc => return 0,
+            0xc => return std::mem::take(&mut self.rtc_irqs),
             0xd => return 0x80,
             n => return self.rtc[n as usize],
         } as u8;
@@ -689,9 +829,16 @@ impl Board {
             }
             0x71 => {
                 if w {
-                    self.rtc[self.cmos as usize] = v
+                    if !matches!(self.cmos, 0xc | 0xd) {
+                        self.rtc[self.cmos as usize] = v;
+                    }
+                    if matches!(self.cmos, 0xa | 0xb) {
+                        self.sync_rtc();
+                    }
+                    0
+                } else {
+                    self.rtc_read()
                 }
-                self.rtc_read()
             }
             0x64 => {
                 if w {
@@ -785,9 +932,25 @@ impl Board {
                     ((self.clock.now().as_nanos() * 3579545 / 1_000_000_000) as u32) & 0xffffff,
                 );
             }
-            0x92 => 2,
-            0x4d0 => 0x00,
-            0x4d1 => 0x02, // IRQ 9 ACPI SCI level-triggered
+            0x92 => {
+                if w && v & 1 != 0 {
+                    self.exit = Some(Exit::Reboot);
+                }
+                2
+            }
+            0x402 if self.firmware.is_some() => {
+                if w {
+                    let _ = self.serial.write_all(&[v]);
+                }
+                0xe9
+            }
+            0x4d0 | 0x4d1 => {
+                let idx = (port - 0x4d0) as usize;
+                if w {
+                    self.elcr[idx] = v;
+                }
+                self.elcr[idx]
+            }
             0xcf9 if w && v & 4 != 0 => {
                 self.exit = Some(Exit::Reboot);
                 0
@@ -797,9 +960,21 @@ impl Board {
             {
                 return Ok(firmware.config.io(r, port, width, write));
             }
+            _ if let Some(video) = &mut self.pci.video
+                && let Some(value) = video.io(port, width, write) =>
+            {
+                return Ok(value);
+            }
+            _ if crate::ide::Ide::is_legacy_port(port)
+                && let Some(value) = self.pci.ide_io(r, port, width, write) =>
+            {
+                self.raise_ide_irqs();
+                return Ok(value);
+            }
             _ => {
                 let value = self.pci.access(r, port, width, write, &*self.sink)?;
-                self.pci.sync_intx(&mut self.ioapic, &*self.sink);
+                self.sync_pci_intx();
+                self.raise_ide_irqs();
                 return Ok(value);
             }
         };
@@ -822,7 +997,7 @@ mod tests {
             None,
             None,
             gpu,
-            crate::serial::Serial::new(None, Default::default()),
+            Some(crate::serial::Serial::new(None, Default::default())),
             cpus,
             Arc::new(|| {}),
         )?;
@@ -1011,7 +1186,7 @@ mod tests {
             let mut board = new_board(1)?;
             let firmware = Firmware::resume(&ram, &vars, None)?;
             let video = Some(Video::new(Default::default()));
-            board.use_firmware(firmware, video, &ram);
+            board.use_firmware(firmware, video, &ram, 1);
             Ok(board)
         };
         let mut board = uefi()?;
@@ -1101,7 +1276,7 @@ mod tests {
             let gpu = Gpu::new(Default::default(), 96, false).with_framebuffer();
             let mut board = board_with(1, Some(gpu))?;
             let video = Some(Video::new(Default::default()));
-            board.use_firmware(Firmware::resume(&ram, &vars, None)?, video, &ram);
+            board.use_firmware(Firmware::resume(&ram, &vars, None)?, video, &ram, 1);
             Ok(board)
         };
         let mut board = new()?;
@@ -1187,9 +1362,98 @@ mod tests {
         assert_eq!(status(&mut board)?, 1);
         // A display without the framebuffer is another device.
         let mut other = board_with(1, Some(Gpu::new(Default::default(), 96, false)))?;
-        other.use_firmware(Firmware::resume(&ram, &vars, None)?, None, &ram);
+        other.use_firmware(Firmware::resume(&ram, &vars, None)?, None, &ram, 1);
         let saved = serde_json::from_slice(&saved)?;
         assert!(other.restore(saved, pixels, &ram).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn rtc_periodic_interrupt_fires_irq8() -> Result<()> {
+        let ram = Ram::new(8 << 20)?;
+        let mut board = new_board(1)?;
+        // Program master & slave PICs and unmask cascade IRQ 2 + RTC IRQ 8.
+        board.io(&ram, 0x20, 1, Some(0x11))?;
+        board.io(&ram, 0x21, 1, Some(0x20))?;
+        board.io(&ram, 0x21, 1, Some(0x04))?;
+        board.io(&ram, 0x21, 1, Some(0x01))?;
+        board.io(&ram, 0x21, 1, Some(!(1 << 2)))?;
+        board.io(&ram, 0xa0, 1, Some(0x11))?;
+        board.io(&ram, 0xa1, 1, Some(0x28))?;
+        board.io(&ram, 0xa1, 1, Some(0x02))?;
+        board.io(&ram, 0xa1, 1, Some(0x01))?;
+        board.io(&ram, 0xa1, 1, Some(!1))?;
+
+        // Enable 1024 Hz periodic RTC interrupt (Reg A = 0x26, Reg B = 0x42).
+        board.io(&ram, 0x70, 1, Some(0x0a))?;
+        board.io(&ram, 0x71, 1, Some(0x26))?;
+        board.io(&ram, 0x70, 1, Some(0x0b))?;
+        board.io(&ram, 0x71, 1, Some(0x42))?;
+
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(board.poll(&ram), Some(8));
+        board.ack(8);
+        board.io(&ram, 0x70, 1, Some(0x0c))?;
+        assert_eq!(board.io(&ram, 0x71, 1, None)?, 0xc0);
+        assert_eq!(board.io(&ram, 0x71, 1, None)?, 0x00);
+
+        // Next tick fires again and EOIs cleanly.
+        board.io(&ram, 0xa0, 1, Some(0x20))?;
+        board.io(&ram, 0x20, 1, Some(0x20))?;
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(board.poll(&ram), Some(8));
+
+        // Disabling PIE clears pending flags and stops firing.
+        board.io(&ram, 0x70, 1, Some(0x0b))?;
+        board.io(&ram, 0x71, 1, Some(0x02))?;
+        board.ack(8);
+        board.io(&ram, 0xa0, 1, Some(0x20))?;
+        board.io(&ram, 0x20, 1, Some(0x20))?;
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(board.poll(&ram), None);
+        board.io(&ram, 0x70, 1, Some(0x0c))?;
+        assert_eq!(board.io(&ram, 0x71, 1, None)?, 0x00);
+        Ok(())
+    }
+
+    #[test]
+    fn pic_level_triggered_pci_intx() {
+        let mut pics = Pics::default();
+        // Program master & slave PICs, unmask cascade IRQ 2 and PCI IRQ 11.
+        pics.0[0].write(false, 0x11);
+        pics.0[0].write(true, 0x20);
+        pics.0[0].write(true, 0x04);
+        pics.0[0].write(true, 0x01);
+        pics.0[0].write(true, !(1 << 2));
+        pics.0[1].write(false, 0x11);
+        pics.0[1].write(true, 0x28);
+        pics.0[1].write(true, 0x02);
+        pics.0[1].write(true, 0x01);
+        pics.0[1].write(true, !(1 << 3));
+
+        // Asserted level IRQ 11 delivers, and re-triggers after EOI while high.
+        pics.set_level(11, true);
+        assert_eq!(pics.next(), Some(11));
+        assert_eq!(pics.ack(11), 0x2b);
+        assert_eq!(pics.next(), None);
+        pics.0[1].write(false, 0x20);
+        pics.0[0].write(false, 0x20);
+        assert_eq!(pics.next(), Some(11));
+
+        // Deasserting IRQ 11 stops re-triggering after EOI.
+        assert_eq!(pics.ack(11), 0x2b);
+        pics.set_level(11, false);
+        pics.0[1].write(false, 0x20);
+        pics.0[0].write(false, 0x20);
+        assert_eq!(pics.next(), None);
+
+        // Edge-triggered IRQ 8 stays independent of level lines.
+        pics.0[1].write(true, !((1 << 3) | 1));
+        pics.raise(8);
+        assert_eq!(pics.next(), Some(8));
+        assert_eq!(pics.ack(8), 0x28);
+        pics.0[1].write(false, 0x20);
+        pics.0[0].write(false, 0x20);
+        assert_eq!(pics.next(), None);
     }
 }

@@ -33,8 +33,9 @@ mod udf;
 pub mod windows;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 pub use installer::{
-    Candidate, CustomIso, Detected, INSTALLERS, Installer, InstallerId, NEEDS_DIRECT, NEEDS_UEFI,
-    UNVERIFIED_WARNING, check_start, detect_iso, open_disc, open_drivers,
+    Candidate, CustomIso, Detected, INSTALLERS, Installer, InstallerId, NEEDS_BIOS,
+    NEEDS_BIOS_ONLY, NEEDS_DIRECT, NEEDS_UEFI, NEEDS_UEFI_FOR_BIOS, UNVERIFIED_WARNING,
+    check_start, detect_iso, open_disc, open_drivers,
 };
 pub use network::{Forward, LAN_NOTE, Network, NetworkMode, PRIVATE_NEEDS_NETWORK, Protocol};
 use serde::{Deserialize, Serialize};
@@ -54,7 +55,7 @@ pub use uuid::Uuid;
 pub use windows::Windows;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
 /// Version of the configuration of a VM that uses everything there is.
-const NEWEST_VERSION: u32 = 7;
+const NEWEST_VERSION: u32 = 8;
 pub const DISK: &str = "disk.raw";
 pub const LOG: &str = "serial.log";
 pub const ERROR: &str = "last-error.txt";
@@ -311,6 +312,12 @@ pub struct Vm {
     /// Without this, BlueVM starts the kernel itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uefi: Option<Uefi>,
+    /// Start with legacy BIOS firmware (SeaBIOS).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bios: bool,
+    /// Use legacy PCI-IDE (PIIX3) drives instead of virtio-blk/scsi (BIOS only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ide: bool,
     /// Without this, the guest is Linux.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows: Option<Windows>,
@@ -382,7 +389,8 @@ impl Vm {
     pub fn resource_warning(&self) -> Option<&'static str> {
         let (cpus, memory, disk) = (self.cpus, self.memory_mib, self.disk_gib);
         match self.windows {
-            Some(_) => windows::warning(cpus, memory, disk),
+            Some(_) if self.guest_name() == "Windows 11" => windows::warning(cpus, memory, disk),
+            Some(_) => None,
             None => self.installer_id.warning(cpus, memory, disk),
         }
     }
@@ -432,8 +440,9 @@ impl Vm {
             .chain(self.uefi)
             .map(|uefi| uefi.security());
         match (self.uefi, &self.storage) {
+            _ if self.bios => NEWEST_VERSION,
             // An older version would give a private VM access to the internet.
-            _ if self.uses_networks() => NEWEST_VERSION,
+            _ if self.uses_networks() => 7,
             (_, Some(storage)) if storage.origin.is_some() => 6,
             _ if security.any(|security| security != Security::default()) => 5,
             _ if self.windows.is_some() => 4,
@@ -458,8 +467,21 @@ impl Vm {
             "missing or unexpected installation image details"
         );
         ensure!(
-            self.windows.is_none() || self.uefi.is_some() && self.custom_iso.is_some(),
-            windows::NEEDS_UEFI
+            !(self.uefi.is_some() && self.bios),
+            "a VM cannot have both UEFI and BIOS firmware"
+        );
+        ensure!(
+            !self.ide || self.bios,
+            "IDE drives need legacy BIOS firmware"
+        );
+        ensure!(
+            !self.ide || self.windows.is_none(),
+            "Windows guests use SATA, not IDE"
+        );
+        ensure!(
+            self.windows.is_none()
+                || self.firmware() != Firmware::Direct && self.custom_iso.is_some(),
+            windows::NEEDS_FIRMWARE
         );
         self.network.validate()?;
         validate_shares(&self.shares)?;
@@ -760,6 +782,7 @@ impl Library {
         firmware: Firmware,
         tpm: Option<bool>,
         secure_boot: Option<bool>,
+        ide: bool,
         resources: Resources<impl Into<Option<u32>>>,
         disk_gib: u32,
         network: Network,
@@ -781,6 +804,13 @@ impl Library {
                 Some(Windows::new(drivers.canonicalize()?))
             }
         };
+        if ide {
+            ensure!(
+                firmware == Firmware::Bios,
+                "IDE drives need legacy BIOS firmware"
+            );
+            ensure!(windows.is_none(), "Windows guests use SATA, not IDE");
+        }
         let mut vm = Vm {
             version: 1,
             id,
@@ -801,6 +831,8 @@ impl Library {
             custom_iso,
             installed: false,
             uefi: firmware::choose(firmware, is_windows, tpm, secure_boot)?,
+            bios: firmware == Firmware::Bios,
+            ide,
             windows,
             storage: None,
             network,
@@ -1010,6 +1042,8 @@ mod tests {
             iso: "missing.iso".into(),
             installed: false,
             uefi: None,
+            bios: false,
+            ide: false,
             windows: None,
             storage: None,
             network: Network::default(),
@@ -1103,6 +1137,18 @@ mod tests {
         assert!(legacy.get("custom_iso").is_none());
         assert!(legacy.get("suspended").is_none());
         assert!(legacy.get("uefi").is_none());
+        assert!(legacy.get("bios").is_none());
+        let mut bios = vm.clone();
+        bios.bios = true;
+        bios.version = bios.needed_version();
+        assert_eq!(bios.version, 8);
+        assert_eq!(bios.firmware(), Firmware::Bios);
+        bios.validate()?;
+        bios.uefi = Some(Uefi::new(Security::default()));
+        assert!(bios.validate().is_err());
+        assert!(firmware::choose(Firmware::Bios, false, Some(true), None).is_err());
+        assert!(firmware::choose(Firmware::Bios, false, None, Some(true)).is_err());
+        assert!(firmware::choose(Firmware::Bios, true, None, None)?.is_none());
         // Only an image outside the catalog carries its own details.
         let mut custom = vm.clone();
         custom.installer_id = InstallerId::Other;

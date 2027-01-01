@@ -25,6 +25,10 @@ try {
         $writer.WriteLine("---- OVMF, the UEFI firmware from EDK II edk2-stable202611 with scripts/build-firmware.patch, with OpenSSL    BSD-2-Clause-Patent AND MIT AND Apache-2.0 ----")
         $writer.WriteLine("https://github.com/tianocore/edk2")
         $writer.WriteLine([System.IO.File]::ReadAllText((Resolve-Path 'crates/vmm/firmware/LICENSE.txt')))
+        $writer.WriteLine()
+        $writer.WriteLine("---- SeaBIOS and SeaVGABIOS rel-1.17.0    LGPL-3.0-or-later ----")
+        $writer.WriteLine("https://www.seabios.org")
+        $writer.WriteLine([System.IO.File]::ReadAllText((Resolve-Path 'crates/vmm/firmware/BIOS-LICENSE.txt')))
         foreach ($package in ($metadata.packages | Where-Object source | Sort-Object name,version)) {
             $writer.WriteLine()
             $writer.WriteLine("---- $($package.name) $($package.version)    $($package.license) ----")

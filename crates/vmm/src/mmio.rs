@@ -46,6 +46,14 @@ enum AluOp {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum BitOp {
+    Test,
+    Set,
+    Reset,
+    Complement,
+}
+
+#[derive(Debug, Clone, Copy)]
 enum Op {
     /// MOV [mem], reg
     StoreReg {
@@ -95,6 +103,8 @@ enum Op {
     },
     /// ALU [mem], imm (or TEST/CMP without writeback)
     AluMemImm { op: AluOp, imm: u64, size: usize },
+    /// BT / BTS / BTR / BTC [mem], imm8
+    BitImm { op: BitOp, bit: u8, size: usize },
 }
 
 /// `movs` and `stos`. They work on memory only, and `rep` repeats them.
@@ -104,6 +114,7 @@ struct Row {
     copy: bool,
     repeat: bool,
     size: usize,
+    addr_size: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -289,15 +300,21 @@ fn decode(bytes: &[u8], mode: Mode) -> Result<Decoded> {
 
     let opcode = read_u8(bytes, &mut pos)?;
     if let 0xa4 | 0xa5 | 0xaa | 0xab = opcode {
-        // Elsewhere, segments would change the addresses.
+        // Elsewhere, segments or address-size overrides would change the addresses.
+        let supported_addr = if mode.is_64 {
+            addr_size == 8
+        } else {
+            matches!(addr_size, 2 | 4)
+        };
         ensure!(
-            addr_size == 8 && !segment,
+            supported_addr && !segment,
             "unsupported form of MMIO opcode {opcode:#x}"
         );
         let row = Row {
             copy: opcode < 0xa8,
             repeat,
             size: if opcode & 1 == 0 { 1 } else { op_size },
+            addr_size,
         };
         return Ok(Decoded {
             action: Action::Row(row),
@@ -515,6 +532,22 @@ fn decode(bytes: &[u8], mode: Mode) -> Result<Decoded> {
                     dst_size: op_size,
                     mem_size: 2,
                 },
+                0xba => {
+                    let sub = (modrm >> 3) & 7;
+                    let op = match sub {
+                        4 => BitOp::Test,
+                        5 => BitOp::Set,
+                        6 => BitOp::Reset,
+                        7 => BitOp::Complement,
+                        _ => bail!("unsupported 0x0f 0xba /{sub}"),
+                    };
+                    let bit = read_u8(bytes, &mut pos)?;
+                    Op::BitImm {
+                        op,
+                        bit,
+                        size: op_size,
+                    }
+                }
                 _ => bail!("unsupported 0x0f MMIO opcode {op2:#x}"),
             }
         }
@@ -806,6 +839,22 @@ fn execute(
                 write_mem(&mut bus, size, res)?;
             }
         }
+        Op::BitImm { op, bit, size } => {
+            let val = read_mem(&mut bus, size)?;
+            let shift = usize::from(bit) & (size * 8 - 1);
+            let bit_mask = 1u64 << shift;
+            if (val & bit_mask) != 0 {
+                *rflags |= FLAG_CF;
+            } else {
+                *rflags &= !FLAG_CF;
+            }
+            match op {
+                BitOp::Test => (),
+                BitOp::Set => write_mem(&mut bus, size, val | bit_mask)?,
+                BitOp::Reset => write_mem(&mut bus, size, val & !bit_mask)?,
+                BitOp::Complement => write_mem(&mut bus, size, val ^ bit_mask)?,
+            }
+        }
     }
     Ok((dirty_reg, *rflags != old_flags))
 }
@@ -891,13 +940,64 @@ pub fn emulate(
     let op = match decoded.action {
         Action::One(op) => op,
         Action::Row(row) => {
+            let mode = Mode::from_ctx(ctx);
             let mut last = [None; 2];
+            if mode.is_64 {
+                let done = execute_row(row, &mut gps, rflags, |gva, data, write| {
+                    access(vp, ram, &mut last, gva, data, write, &mut bus)
+                })?;
+                let len = if done { decoded.len as u64 } else { 0 };
+                let registers = [R::Rcx, R::Rsi, R::Rdi, R::Rip].map(|r| r.as_abi());
+                let values = [gps[1], gps[6], gps[7], ctx.Rip.wrapping_add(len)];
+                return Ok(vp.set_registers(&registers, &values.map(|v| v.as_abi()))?);
+            }
+            // 16-bit real/protected or 32-bit protected mode: apply DS.Base / ES.Base and mask.
+            let mut seg_vals = [whp::abi::WHV_REGISTER_VALUE::default(); 2];
+            vp.get_registers(
+                &[
+                    whp::RegisterSegment::Ds.as_abi(),
+                    whp::RegisterSegment::Es.as_abi(),
+                ],
+                &mut seg_vals,
+            )?;
+            let ds_base = whp::abi::WHV_X64_SEGMENT_REGISTER::from_abi(&seg_vals[0]).Base;
+            let es_base = whp::abi::WHV_X64_SEGMENT_REGISTER::from_abi(&seg_vals[1]).Base;
+            let mask: u64 = if row.addr_size == 2 {
+                0xffff
+            } else {
+                0xffff_ffff
+            };
+            let orig = [gps[1], gps[6], gps[7]];
+            gps[1] &= mask;
+            gps[6] &= mask;
+            gps[7] &= mask;
             let done = execute_row(row, &mut gps, rflags, |gva, data, write| {
-                access(vp, ram, &mut last, gva, data, write, &mut bus)
+                let base = if write { es_base } else { ds_base };
+                access(
+                    vp,
+                    ram,
+                    &mut last,
+                    base.wrapping_add(gva & mask),
+                    data,
+                    write,
+                    &mut bus,
+                )
             })?;
             let len = if done { decoded.len as u64 } else { 0 };
+            let write_reg = |old: u64, new: u64| {
+                if row.addr_size == 2 {
+                    (old & !mask) | (new & mask)
+                } else {
+                    new & mask
+                }
+            };
             let registers = [R::Rcx, R::Rsi, R::Rdi, R::Rip].map(|r| r.as_abi());
-            let values = [gps[1], gps[6], gps[7], ctx.Rip.wrapping_add(len)];
+            let values = [
+                write_reg(orig[0], gps[1]),
+                write_reg(orig[1], gps[6]),
+                write_reg(orig[2], gps[7]),
+                ctx.Rip.wrapping_add(len),
+            ];
             return Ok(vp.set_registers(&registers, &values.map(|v| v.as_abi()))?);
         }
     };
@@ -1214,6 +1314,121 @@ mod tests {
         for unsupported in [&[0x64, 0xa5][..], &[0x67, 0xa5]] {
             assert!(decode(unsupported, M64).is_err());
         }
-        assert!(decode(&[0xa5], M32).is_err());
+        const M16: Mode = Mode {
+            is_64: false,
+            default_op: 2,
+            default_addr: 2,
+        };
+        assert!(decode(&[0xa5], M32).is_ok());
+        assert!(decode(&[0x67, 0xa5], M32).is_ok());
+        assert!(decode(&[0xa5], M16).is_ok());
+    }
+
+    #[test]
+    fn bit_test_immediate() {
+        let mut gps = [0u64; 16];
+        let mut rflags = 2u64 | FLAG_ZF;
+        let mut mem = [0u8; 8];
+
+        // Exact Windows 7 AHCI instruction: bt dword ptr [rax+0x18], 0x12
+        let bt_insn = [0x0f, 0xba, 0x60, 0x18, 0x12];
+        let decoded = decode(&bt_insn, M64).unwrap();
+        assert_eq!(decoded.len, 5);
+        let Action::One(op) = decoded.action else {
+            panic!("expected single op")
+        };
+        let mut wrote = false;
+        execute(op, 0, &mut gps, &mut rflags, |_, data, write| {
+            if write {
+                wrote = true;
+            } else {
+                data.copy_from_slice(&0u32.to_le_bytes());
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(!wrote);
+        assert_eq!(rflags & FLAG_CF, 0);
+        assert_ne!(rflags & FLAG_ZF, 0);
+
+        mem[..4].copy_from_slice(&(1u32 << 18).to_le_bytes());
+        assert_eq!(run_insn(&bt_insn, M64, &mut gps, &mut rflags, &mut mem), 5);
+        assert_ne!(rflags & FLAG_CF, 0);
+        assert_ne!(rflags & FLAG_ZF, 0);
+
+        // bts dword ptr [rax], 3 -> sets bit 3, old CF=0
+        mem = [0; 8];
+        assert_eq!(
+            run_insn(
+                &[0x0f, 0xba, 0x28, 0x03],
+                M64,
+                &mut gps,
+                &mut rflags,
+                &mut mem
+            ),
+            4
+        );
+        assert_eq!(rflags & FLAG_CF, 0);
+        assert_eq!(u32::from_le_bytes(mem[..4].try_into().unwrap()), 1 << 3);
+
+        // btr dword ptr [rax], 3 -> clears bit 3, old CF=1
+        assert_eq!(
+            run_insn(
+                &[0x0f, 0xba, 0x30, 0x03],
+                M64,
+                &mut gps,
+                &mut rflags,
+                &mut mem
+            ),
+            4
+        );
+        assert_ne!(rflags & FLAG_CF, 0);
+        assert_eq!(u32::from_le_bytes(mem[..4].try_into().unwrap()), 0);
+
+        // btc dword ptr [rax], 5 -> toggles bit 5, old CF=0
+        assert_eq!(
+            run_insn(
+                &[0x0f, 0xba, 0x38, 0x05],
+                M64,
+                &mut gps,
+                &mut rflags,
+                &mut mem
+            ),
+            4
+        );
+        assert_eq!(rflags & FLAG_CF, 0);
+        assert_eq!(u32::from_le_bytes(mem[..4].try_into().unwrap()), 1 << 5);
+
+        // 16-bit operand wraps imm8 mod 16: 0x12 & 15 == 2
+        mem = [0; 8];
+        mem[..2].copy_from_slice(&(1u16 << 2).to_le_bytes());
+        assert_eq!(
+            run_insn(
+                &[0x66, 0x0f, 0xba, 0x20, 0x12],
+                M64,
+                &mut gps,
+                &mut rflags,
+                &mut mem
+            ),
+            5
+        );
+        assert_ne!(rflags & FLAG_CF, 0);
+
+        // 64-bit operand (REX.W): bit 37
+        mem = (1u64 << 37).to_le_bytes();
+        assert_eq!(
+            run_insn(
+                &[0x48, 0x0f, 0xba, 0x20, 37],
+                M64,
+                &mut gps,
+                &mut rflags,
+                &mut mem
+            ),
+            5
+        );
+        assert_ne!(rflags & FLAG_CF, 0);
+
+        // Invalid extension /0
+        assert!(decode(&[0x0f, 0xba, 0x00, 0x01], M64).is_err());
     }
 }

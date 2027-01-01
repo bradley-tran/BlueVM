@@ -413,6 +413,21 @@ impl Console {
         let task = this.open();
         (this, task)
     }
+    /// Current resolution of the guest's `virtio-gpu`, or the VM's configured
+    /// resolution while firmware or a boot console still owns the screen.
+    fn gpu_resolution(&self) -> (u32, u32) {
+        let (w, h) = self.shared.resolution.dimensions();
+        let configured = (w as u32, h as u32);
+        if !self.shared.display.gpu_ready.load(Ordering::Acquire) {
+            return configured;
+        }
+        self.shared
+            .frame
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(configured, |f| (f.width, f.height))
+    }
     fn open(&mut self) -> Task<Msg> {
         if let Some(id) = self.id {
             return Task::batch([window::minimize(id, false), window::gain_focus(id)]);
@@ -421,13 +436,8 @@ impl Console {
             DisplayMode::Gpu => {
                 let (available, scale_factor) = primary_client_size();
                 self.set_scale(scale_factor);
-                // The guest may have changed modes while the console was closed.
-                let frame = self.shared.frame.lock().unwrap();
-                let (w, h) = self.shared.resolution.dimensions();
-                let pixels = frame
-                    .as_ref()
-                    .map_or((w as u32, h as u32), |f| (f.width, f.height));
-                gpu_window_size(pixels, available, scale_factor)
+                // The guest may have changed modes while the console was closed, or resumed.
+                gpu_window_size(self.gpu_resolution(), available, scale_factor)
             }
             DisplayMode::Framebuffer => FRAMEBUFFER_WINDOW,
         };
@@ -541,7 +551,7 @@ impl Console {
     /// some questions. Both get the keyboard without a click, until the guest
     /// has a driver for the tablet.
     fn focus_early(&mut self) {
-        let early = self.shared.uefi || self.notified;
+        let early = self.shared.firmware || self.notified;
         if self.active && early && !self.seamless && !self.manual {
             self.focused = true;
         }
@@ -574,13 +584,7 @@ impl Console {
         // A VM that is being suspended keeps its last picture.
         if started || !(ready || self.shared.suspending.load(Ordering::Acquire)) {
             // A resumed guest keeps the size that it had.
-            let size = self.shared.frame.lock().unwrap().as_ref().map_or_else(
-                || {
-                    let (w, h) = self.shared.resolution.dimensions();
-                    (w as u32, h as u32)
-                },
-                |frame| (frame.width, frame.height),
-            );
+            let size = self.gpu_resolution();
             self.release();
             self.host_key = false;
             self.frame = None;
@@ -1603,12 +1607,41 @@ mod tests {
     }
 
     #[test]
+    fn bios_boot_frame_does_not_shrink_initial_gpu_window() {
+        let (tx, _rx) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            firmware: true,
+            display_mode: DisplayMode::Gpu,
+            resolution: Resolution::Hd,
+            ..Shared::sample(tx)
+        });
+        // SeaBIOS publishes a 640x400 VGA text frame before virtio-gpu activates.
+        show_frame(&shared, 640, 400);
+        assert!(!shared.display.gpu_ready.load(Ordering::Acquire));
+
+        let (mut ui, _) = Console::new(shared.clone());
+        let (available, scale) = primary_client_size();
+        assert_eq!(ui.size, gpu_window_size((1280, 720), available, scale));
+        let dpi = shared.display.dpi.load(Ordering::Acquire);
+        shared.boot.store(1, Ordering::Release);
+        drop(ui.tick());
+        assert_eq!(ui.last_requested, (1280, 720, dpi));
+    }
+
+    #[test]
     fn reopening_gpu_console_fits_the_current_frame() {
         let (mut ui, rx) = console();
+        let (available, scale) = primary_client_size();
+        // While firmware or a boot console owns the screen, keep configured size.
         drop(ui.update(Msg::Event(Event::Window(window::Event::Closed))));
+        show_frame(&ui.shared, 640, 400);
+        drop(ui.open());
+        assert_eq!(ui.size, gpu_window_size((1600, 900), available, scale));
+
+        drop(ui.update(Msg::Event(Event::Window(window::Event::Closed))));
+        ui.shared.display.gpu_ready.store(true, Ordering::Release);
         show_frame(&ui.shared, 800, 600);
         drop(ui.open());
-        let (available, scale) = primary_client_size();
         assert_eq!(ui.size, gpu_window_size((800, 600), available, scale));
         assert!(ui.pending_resize.is_none());
         assert!(rx.try_recv().is_err());
@@ -1847,10 +1880,10 @@ mod tests {
     }
     #[test]
     fn boot_menus_get_the_keyboard_without_a_click() {
-        for uefi in [false, true] {
+        for firmware in [false, true] {
             let (tx, rx) = mpsc::channel();
             let shared = Shared {
-                uefi,
+                firmware,
                 ..Shared::sample(tx)
             };
             let (mut ui, _) = Console::new(Arc::new(shared));
@@ -1865,14 +1898,14 @@ mod tests {
             let window = |event| Msg::Event(Event::Window(event));
             assert!(!press(&mut ui));
             drop(ui.update(window(window::Event::Focused)));
-            assert_eq!(press(&mut ui), uefi);
+            assert_eq!(press(&mut ui), firmware);
             drop(ui.shortcut(Code::ControlRight, true, false));
             drop(ui.shortcut(Code::ControlRight, false, false));
             assert!(!press(&mut ui));
             // The next start has a boot menu again.
             ui.shared.boot.store(1, Ordering::Release);
             drop(ui.tick());
-            assert_eq!(press(&mut ui), uefi);
+            assert_eq!(press(&mut ui), firmware);
             drop(ui.tick());
             drop(ui.update(window(window::Event::Unfocused)));
             assert!(!press(&mut ui));
@@ -1880,7 +1913,7 @@ mod tests {
             drop(ui.tick());
             assert!(!press(&mut ui));
             drop(ui.update(window(window::Event::Focused)));
-            assert_eq!(press(&mut ui), uefi);
+            assert_eq!(press(&mut ui), firmware);
             // The desktop needs a click, as in every other VM.
             let tablet = &ui.shared.display.tablet_ready;
             tablet.store(true, Ordering::Release);

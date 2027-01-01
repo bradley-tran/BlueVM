@@ -33,6 +33,8 @@ fn setup() -> Result<(tempfile::TempDir, Library, Uuid)> {
         expand: false,
         resume_after_sign_in: false,
         uefi: None,
+        bios: false,
+        ide: false,
         windows: None,
         storage: None,
     })?;

@@ -1051,6 +1051,10 @@ impl Ahci {
         }
     }
 
+    pub fn irq_line(&self) -> u8 {
+        self.function.irq_line()
+    }
+
     pub fn intx_asserted(&self) -> bool {
         self.function.uses_intx() && self.interrupts()
     }

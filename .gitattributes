@@ -3,3 +3,4 @@ scripts/*.patch text eol=lf
 crates/vmm/src/live/* text eol=lf
 crates/vmm/src/windows/* text eol=crlf
 crates/vmm/firmware/*.fd binary
+crates/vmm/firmware/*.bin binary

@@ -179,7 +179,7 @@ fn board(m: &Machine) -> Result<Board> {
         None,
         None,
         None,
-        serial::Serial::new(None, Default::default()),
+        Some(serial::Serial::new(None, Default::default())),
         m.cpus,
         Arc::new(|| {}),
     )?;
@@ -652,6 +652,7 @@ pub(super) fn live_vm(
         firmware(),
         security(),
         security(),
+        false,
         bluevm_core::Resources {
             cpus,
             memory_mib: None,
@@ -925,6 +926,7 @@ fn live_busy_host() -> Result<()> {
             bluevm_core::Firmware::Direct,
             None,
             None,
+            false,
             bluevm_core::Resources {
                 cpus,
                 memory_mib: None,

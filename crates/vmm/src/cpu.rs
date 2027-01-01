@@ -16,8 +16,12 @@ use std::{
     time::{Duration, Instant},
 };
 use whp::{
-    ExitReason, Processor, Register64 as R, Register128, RegisterName, RegisterValue,
-    abi::{WHV_VP_EXIT_CONTEXT, WHV_X64_IO_PORT_ACCESS_CONTEXT, WHvTranslateGvaFlagValidateWrite},
+    ExitReason, Processor, Register64 as R, Register128, RegisterName, RegisterSegment,
+    RegisterValue,
+    abi::{
+        WHV_VP_EXIT_CONTEXT, WHV_X64_IO_PORT_ACCESS_CONTEXT, WHvTranslateGvaFlagValidateRead,
+        WHvTranslateGvaFlagValidateWrite,
+    },
     get_registers,
 };
 
@@ -161,6 +165,7 @@ fn primary(
         let mut pending_cursor: Option<CursorUpdate> = None;
         // Where that frame is, unless it comes from the virtio display.
         let mut picture = None;
+        let mut text_rendered = false;
         let pending_pic_irq: Option<u8>;
         {
             let mut b = board.lock().unwrap();
@@ -170,7 +175,7 @@ fn primary(
             if let Some(exit) = b.exit {
                 return Ok(exit);
             }
-            let tablet_ready = b.pci.tablet.ready();
+            let tablet_ready = b.pci.tablet.as_ref().is_some_and(|t| t.ready());
             if display.tablet_ready.load(Ordering::Relaxed) != tablet_ready {
                 display.tablet_ready.store(tablet_ready, Ordering::Release);
             }
@@ -178,13 +183,19 @@ fn primary(
             if display.gpu_ready.load(Ordering::Relaxed) != gpu_active {
                 display.gpu_ready.store(gpu_active, Ordering::Release);
             }
-            let clip_active = b.pci.serial.ready();
+            let clip_active = b.pci.serial.as_ref().is_some_and(|s| s.ready());
             if display.clipboard_ready.load(Ordering::Relaxed) != clip_active {
                 display
                     .clipboard_ready
                     .store(clip_active, Ordering::Release);
             }
-            if let Some(report) = b.pci.serial.take_reclaim() {
+            if let Some(report) = b
+                .pci
+                .serial
+                .as_mut()
+                .and_then(|s| s.take_reclaim())
+                .or_else(|| b.reclaim_report.take())
+            {
                 *display.reclaim.lock().unwrap() = report;
             }
             if let Some(report) = b.memory_report.take() {
@@ -229,8 +240,17 @@ fn primary(
                         Some(video) => video.picture(),
                         None => Some(mode.picture()),
                     };
-                    let size = picture.map_or((mode.width, mode.height), |p| (p.width, p.height));
-                    pending_frame = Some((size.0 as u32, size.1 as u32, None));
+                    if let Some(p) = picture {
+                        pending_frame = Some((p.width as u32, p.height as u32, None));
+                    } else if let Some(video) = &b.pci.video
+                        && let Some((w, h)) = video.render_vga(&m.ram, &mut frame)
+                    {
+                        // VGA frame is already rendered into `frame`.
+                        text_rendered = true;
+                        pending_frame = Some((w, h, None));
+                    } else {
+                        pending_frame = Some((mode.width as u32, mode.height as u32, None));
+                    }
                 }
             }
         }
@@ -239,7 +259,7 @@ fn primary(
         if let Some((w, h, changed)) = pending_frame {
             if let Some(picture) = picture {
                 m.ram.frame(picture, &mut frame);
-            } else if changed.is_none() {
+            } else if changed.is_none() && !text_rendered {
                 blank(&mut frame, w as usize * h as usize);
             }
             tracing::trace!(visible = active, width = w, height = h, "presenting frame");
@@ -335,47 +355,238 @@ fn wake(vp: &Processor<'_>, m: &Machine) -> Result<()> {
     Ok(())
 }
 
-/// `rep insb`, with which UEFI firmware reads its configuration. Handles one
-/// page and leaves the rest to the next exit.
-fn read_string(
+const IO_STRING_BATCH: u64 = 512;
+
+#[allow(clippy::too_many_arguments)]
+fn execute_io_string(
+    size: u8,
+    is_write: bool,
+    backwards: bool,
+    addr_mask: u64,
+    mut ptr: u64,
+    count: u64,
+    mut mem: impl FnMut(u64, &mut [u8], bool) -> Result<()>,
+    mut port_io: impl FnMut(Option<u32>) -> Result<(u32, bool)>,
+) -> Result<(u64, u64, bool)> {
+    let step = if backwards {
+        u64::from(size).wrapping_neg()
+    } else {
+        u64::from(size)
+    };
+    let n = count.min(IO_STRING_BATCH);
+    let mut done = 0u64;
+    let mut exiting = false;
+    while done < n {
+        let mut buf = [0u8; 4];
+        let slice = &mut buf[..usize::from(size)];
+        if is_write {
+            mem(ptr & addr_mask, slice, false)?;
+            let (_, exit) = port_io(Some(u32::from_le_bytes(buf)))?;
+            exiting = exit;
+        } else {
+            let (val, exit) = port_io(None)?;
+            exiting = exit;
+            slice.copy_from_slice(&val.to_le_bytes()[..usize::from(size)]);
+            mem(ptr & addr_mask, slice, true)?;
+        }
+        ptr = ptr.wrapping_add(step) & addr_mask;
+        done += 1;
+        if exiting {
+            break;
+        }
+    }
+    Ok((ptr, done, exiting))
+}
+
+fn translate_mem(
+    vp: &Processor<'_>,
+    m: &Machine,
+    last: &mut Option<(u64, u64)>,
+    gva: u64,
+    data: &mut [u8],
+    write: bool,
+) -> Result<()> {
+    let first = data.len().min((0x1000 - (gva & 0xfff)) as usize);
+    let (here, next) = data.split_at_mut(first);
+    for (gva, part) in [(gva, here), (gva.wrapping_add(first as u64), next)] {
+        if part.is_empty() {
+            continue;
+        }
+        let (page, offset) = (gva & !0xfff, gva & 0xfff);
+        let base = match *last {
+            Some((known, base)) if known == page => base,
+            _ => {
+                let flags = if write {
+                    WHvTranslateGvaFlagValidateWrite
+                } else {
+                    WHvTranslateGvaFlagValidateRead
+                };
+                let base = vp
+                    .translate_gva(page, flags)?
+                    .map_err(|code| anyhow::anyhow!("no memory at {gva:#x}: {code:?}"))?;
+                *last = Some((page, base));
+                base
+            }
+        };
+        let gpa = base + offset;
+        if write {
+            m.ram.put(gpa, part)?;
+        } else {
+            m.ram.get(gpa, part)?;
+        }
+    }
+    Ok(())
+}
+
+/// String I/O (`ins`/`outs`, with or without `rep`). Uses the fast page path
+/// for `fw_cfg` `rep insb` and handles general 1/2/4-byte string I/O in batches.
+fn io_string(
     vp: &Processor<'_>,
     m: &Machine,
     board: &Mutex<Board>,
     context: &WHV_VP_EXIT_CONTEXT,
     io: &WHV_X64_IO_PORT_ACCESS_CONTEXT,
+    stop: &AtomicBool,
     next: u64,
-) -> Result<()> {
+) -> Result<bool> {
     let a = io.AccessInfo;
-    let long_mode = context.ExecutionState.EferLma() && context.Cs.Attributes & (1 << 13) != 0;
-    let backwards = context.Rflags & (1 << 10) != 0;
-    let gva = io.Rdi;
-    let count = if a.RepPrefix() { io.Rcx } else { 1 };
-    let mut buffer = [0; 4096];
-    let len = count.min(4096 - gva % 4096);
-    let data = &mut buffer[..len as usize];
+    let size = a.AccessSize();
     ensure!(
-        a.AccessSize() == 1
-            && !a.IsWrite()
-            && long_mode
-            && !backwards
-            && board.lock().unwrap().read_string(io.PortNumber, data),
+        matches!(size, 1 | 2 | 4),
         "unsupported I/O instruction on {:#x}",
         io.PortNumber
     );
-    if len > 0 {
-        let gpa = vp
-            .translate_gva(gva, WHvTranslateGvaFlagValidateWrite)?
-            .map_err(|code| anyhow::anyhow!("no memory at {gva:#x}: {code:?}"))?;
-        m.ram.put(gpa, data)?;
+    let long_mode = context.ExecutionState.EferLma() && context.Cs.Attributes & (1 << 13) != 0;
+    let cs_d = context.Cs.Attributes & (1 << 14) != 0;
+    let mut addr_override = false;
+    let mut seg_override: Option<u8> = None;
+    let byte_count = usize::from(io.InstructionByteCount).min(io.InstructionBytes.len());
+    for &b in &io.InstructionBytes[..byte_count] {
+        match b {
+            0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 => seg_override = Some(b),
+            0x67 => addr_override = true,
+            0x66 | 0xf0 | 0xf2 | 0xf3 => (),
+            0x40..=0x4f if long_mode => (),
+            _ => break,
+        }
     }
-    vp.set_register(R::Rdi, gva + len)?;
+    let addr_size = if long_mode {
+        if addr_override { 4 } else { 8 }
+    } else if cs_d {
+        if addr_override { 2 } else { 4 }
+    } else if addr_override {
+        4
+    } else {
+        2
+    };
+    let addr_mask = match addr_size {
+        8 => u64::MAX,
+        4 => u64::from(u32::MAX),
+        _ => u64::from(u16::MAX),
+    };
+    let write_reg = |old: u64, new_low: u64| -> u64 {
+        match addr_size {
+            8 => new_low,
+            4 => new_low & addr_mask,
+            _ => (old & !addr_mask) | (new_low & addr_mask),
+        }
+    };
+    let backwards = context.Rflags & (1 << 10) != 0;
+    let count = if a.RepPrefix() { io.Rcx & addr_mask } else { 1 };
+    if count == 0 {
+        vp.set_register(R::Rip, next)?;
+        return Ok(false);
+    }
+
+    // Fast path for `fw_cfg` `rep insb` (one page at a time).
+    if size == 1 && !a.IsWrite() && !backwards {
+        let di_off = io.Rdi & addr_mask;
+        let gva = if long_mode {
+            di_off
+        } else {
+            io.Es.Base.wrapping_add(di_off)
+        };
+        let mut buffer = [0; 4096];
+        let len = count.min(4096 - gva % 4096);
+        let data = &mut buffer[..len as usize];
+        if board.lock().unwrap().read_string(io.PortNumber, data) {
+            let gpa = vp
+                .translate_gva(gva, WHvTranslateGvaFlagValidateWrite)?
+                .map_err(|code| anyhow::anyhow!("no memory at {gva:#x}: {code:?}"))?;
+            m.ram.put(gpa, data)?;
+            vp.set_register(R::Rdi, write_reg(io.Rdi, di_off.wrapping_add(len)))?;
+            if a.RepPrefix() {
+                vp.set_register(R::Rcx, write_reg(io.Rcx, count - len))?;
+            }
+            if len == count {
+                vp.set_register(R::Rip, next)?;
+            }
+            return Ok(false);
+        }
+    }
+
+    let (ptr_reg, ptr_orig, seg_base) = if a.IsWrite() {
+        let seg_base = match (long_mode, seg_override) {
+            (true, Some(0x64)) => vp.get_register(RegisterSegment::Fs)?.Base,
+            (true, Some(0x65)) => vp.get_register(RegisterSegment::Gs)?.Base,
+            (true, _) => 0,
+            (false, Some(0x26)) => io.Es.Base,
+            (false, Some(0x2e)) => context.Cs.Base,
+            (false, Some(0x36)) => vp.get_register(RegisterSegment::Ss)?.Base,
+            (false, Some(0x64)) => vp.get_register(RegisterSegment::Fs)?.Base,
+            (false, Some(0x65)) => vp.get_register(RegisterSegment::Gs)?.Base,
+            (false, _) => io.Ds.Base,
+        };
+        (R::Rsi, io.Rsi, seg_base)
+    } else {
+        // Per x86 spec, `ins` always writes to ES:rDI.
+        (R::Rdi, io.Rdi, if long_mode { 0 } else { io.Es.Base })
+    };
+
+    let mut last_page = None;
+    let port = io.PortNumber;
+    let (new_ptr, done, exiting) = execute_io_string(
+        size,
+        a.IsWrite(),
+        backwards,
+        addr_mask,
+        ptr_orig & addr_mask,
+        count,
+        |offset, data, write| {
+            translate_mem(
+                vp,
+                m,
+                &mut last_page,
+                seg_base.wrapping_add(offset),
+                data,
+                write,
+            )
+        },
+        |write| {
+            let mut b = board.lock().unwrap();
+            let val = b.io(&m.ram, port, size, write)?;
+            if write.is_some()
+                && Pci::is_config(port)
+                && let Some(mappings) = b.mappings()
+            {
+                m.remap(mappings)?;
+            }
+            Ok((val, b.exit.is_some()))
+        },
+    )?;
+
+    vp.set_register(ptr_reg, write_reg(ptr_orig, new_ptr))?;
     if a.RepPrefix() {
-        vp.set_register(R::Rcx, count - len)?;
+        vp.set_register(R::Rcx, write_reg(io.Rcx, count - done))?;
     }
-    if len == count {
+    if done == count {
         vp.set_register(R::Rip, next)?;
     }
-    Ok(())
+    if exiting {
+        stop.store(true, Ordering::Release);
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn emulate(
@@ -391,8 +602,7 @@ fn emulate(
         ExitReason::IoPortAccess(io) => {
             let a = io.AccessInfo;
             if a.StringOp() {
-                read_string(vp, m, board, context, io, next)?;
-                return Ok(false);
+                return io_string(vp, m, board, context, io, stop, next);
             }
             ensure!(
                 matches!(a.AccessSize(), 1 | 2 | 4),
@@ -522,5 +732,128 @@ mod tests {
         pace.shown(now, second / 60);
         assert!(!pace.due(now + second / 100));
         assert!(pace.due(now + second / 60));
+    }
+
+    #[test]
+    fn string_io_transfers_words_and_bytes() {
+        // rep outsw (16-bit writes, forward, e.g. VGA 0x3c4 register pairs)
+        let mut mem = [0u8; 64];
+        mem[4..10].copy_from_slice(&[0x00, 0x03, 0x02, 0x0f, 0x04, 0x06]);
+        let mut written = Vec::new();
+        let (ptr, done, exit) = execute_io_string(
+            2,
+            true,
+            false,
+            u64::MAX,
+            4,
+            3,
+            |at, data, write| {
+                assert!(!write);
+                data.copy_from_slice(&mem[at as usize..at as usize + data.len()]);
+                Ok(())
+            },
+            |val| {
+                written.push(val.unwrap());
+                Ok((0, false))
+            },
+        )
+        .unwrap();
+        assert_eq!((ptr, done, exit), (10, 3, false));
+        assert_eq!(written, [0x0300, 0x0f02, 0x0604]);
+
+        // rep outsb backwards (DF = 1)
+        let mut written = Vec::new();
+        let (ptr, done, exit) = execute_io_string(
+            1,
+            true,
+            true,
+            u64::MAX,
+            6,
+            3,
+            |at, data, write| {
+                assert!(!write);
+                data.copy_from_slice(&mem[at as usize..at as usize + data.len()]);
+                Ok(())
+            },
+            |val| {
+                written.push(val.unwrap());
+                Ok((0, false))
+            },
+        )
+        .unwrap();
+        assert_eq!((ptr, done, exit), (3, 3, false));
+        assert_eq!(written, [0x02, 0x03, 0x00]);
+
+        // rep insd (32-bit reads, batching > 512 elements across two calls)
+        let mut buf = vec![0u8; 600 * 4];
+        let mut next_val = 100u32;
+        let (ptr1, done1, exit1) = execute_io_string(
+            4,
+            false,
+            false,
+            u64::MAX,
+            0,
+            600,
+            |at, data, write| {
+                assert!(write);
+                buf[at as usize..at as usize + data.len()].copy_from_slice(data);
+                Ok(())
+            },
+            |val| {
+                assert!(val.is_none());
+                let v = next_val;
+                next_val += 1;
+                Ok((v, false))
+            },
+        )
+        .unwrap();
+        assert_eq!((ptr1, done1, exit1), (512 * 4, 512, false));
+        let (ptr2, done2, exit2) = execute_io_string(
+            4,
+            false,
+            false,
+            u64::MAX,
+            ptr1,
+            600 - done1,
+            |at, data, write| {
+                assert!(write);
+                buf[at as usize..at as usize + data.len()].copy_from_slice(data);
+                Ok(())
+            },
+            |val| {
+                assert!(val.is_none());
+                let v = next_val;
+                next_val += 1;
+                Ok((v, false))
+            },
+        )
+        .unwrap();
+        assert_eq!((ptr2, done2, exit2), (600 * 4, 88, false));
+        for i in 0..600usize {
+            assert_eq!(
+                u32::from_le_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap()),
+                100 + i as u32
+            );
+        }
+
+        // 16-bit address wrap-around
+        let mut reads = Vec::new();
+        let (ptr, done, exit) = execute_io_string(
+            2,
+            true,
+            false,
+            0xffff,
+            0xfffe,
+            2,
+            |at, data, _| {
+                reads.push(at);
+                data.copy_from_slice(&[1, 2]);
+                Ok(())
+            },
+            |_| Ok((0, false)),
+        )
+        .unwrap();
+        assert_eq!((ptr, done, exit), (2, 2, false));
+        assert_eq!(reads, [0xfffe, 0]);
     }
 }

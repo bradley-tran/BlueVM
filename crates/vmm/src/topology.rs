@@ -17,9 +17,9 @@ const TSC_ADJUST: u32 = 0x3b;
 pub enum Platform {
     /// BlueVM starts the kernel itself.
     Direct,
-    /// UEFI firmware, which cannot measure the clocks.
-    Uefi(Clocks),
-    /// UEFI firmware on Hyper-V. The hypervisor of the host provides its
+    /// UEFI or BIOS firmware, which cannot measure the clocks.
+    Firmware(Clocks),
+    /// UEFI or BIOS firmware on Hyper-V. The hypervisor of the host provides its
     /// features, and also describes them and the clocks to the guest.
     HyperV(u64),
 }
@@ -39,7 +39,7 @@ pub fn leaves(vendor: whp::abi::WHV_PROCESSOR_VENDOR, platform: Platform) -> Vec
     }
     match platform {
         Platform::Direct => leaves.push(HYPERVISOR),
-        Platform::Uefi(_) => {
+        Platform::Firmware(_) => {
             leaves.push(7);
             leaves.extend(HYPERVISOR..=CLOCKS);
         }
@@ -58,7 +58,7 @@ fn topology(
 ) -> [u32; 4] {
     let bits = cpus.next_power_of_two().ilog2();
     let clocks = match platform {
-        Platform::Uefi(clocks) => Some(clocks),
+        Platform::Firmware(clocks) => Some(clocks),
         Platform::Direct | Platform::HyperV(_) => None,
     };
     match function {
@@ -232,7 +232,7 @@ mod tests {
 
     #[test]
     fn uefi_guests_can_trust_the_clocks() {
-        let platform = Platform::Uefi(Clocks {
+        let platform = Platform::Firmware(Clocks {
             tsc_hz: 2_894_561_000,
             apic_hz: 200_000_000,
         });

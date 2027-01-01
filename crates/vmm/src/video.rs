@@ -3,7 +3,7 @@
 //! it. VMs with UEFI firmware use it instead of the virtio display if their
 //! adapter is the framebuffer. All other VMs have a framebuffer that never
 //! moves, which BlueVM describes to the kernel itself.
-use crate::{gpu::build_edid, pci::extract};
+use crate::{gpu::build_edid, machine::Ram, pci::extract, vga::Vga};
 use bluevm_core::Resolution;
 use serde::{Deserialize, Serialize};
 
@@ -25,11 +25,22 @@ const WIDTH: usize = 1;
 const HEIGHT: usize = 2;
 const DEPTH: usize = 3;
 const ENABLE: usize = 4;
+#[allow(dead_code)]
+const BANK: usize = 5;
 const VIRTUAL_WIDTH: usize = 6;
+const VIRTUAL_HEIGHT: usize = 7;
 const X_OFFSET: usize = 8;
 const Y_OFFSET: usize = 9;
 /// Read-only, in units of 64 KiB.
 const MEMORY: usize = 10;
+
+const ENABLED: u16 = 0x01;
+const GETCAPS: u16 = 0x02;
+const ID_MIN: u16 = 0xb0c0;
+const ID_MAX: u16 = 0xb0c5;
+const MAX_XRES: u16 = 16000;
+const MAX_YRES: u16 = 12000;
+const MAX_BPP: u16 = 32;
 
 /// Where the picture is in the video memory.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -38,6 +49,8 @@ pub struct Picture {
     pub height: usize,
     pub offset: usize,
     pub stride: usize,
+    /// Bits per pixel (`16`, `24`, or `32`).
+    pub depth: u8,
     /// Whether blue is the last byte of each pixel and not the first.
     pub big_endian: bool,
 }
@@ -53,6 +66,12 @@ pub struct Video {
     /// Where the video memory was when the guest last switched it on.
     #[serde(default)]
     place: Option<u64>,
+    /// Legacy VGA registers and text renderer, present on BIOS VMs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vga: Option<Vga>,
+    /// Selected Bochs DISPI register via port `0x01ce`.
+    #[serde(default)]
+    dispi_index: u16,
 }
 
 impl Video {
@@ -74,16 +93,27 @@ impl Video {
             big_endian: false,
             edid: build_edid(width as u32, height as u32, 96).to_vec(),
             place: None,
+            vga: None,
+            dispi_index: 0,
         }
+    }
+
+    /// Standard VGA + Bochs VBE adapter for legacy BIOS VMs.
+    pub fn new_vga(resolution: Resolution) -> Self {
+        let mut video = Self::new(resolution);
+        video.config[10] = 0x00; // PCI_CLASS_DISPLAY_VGA
+        video.vga = Some(Vga::new());
+        video
     }
 
     pub fn config(&mut self, offset: usize, width: u8, write: Option<u32>) -> u32 {
         if let Some(value) = write {
+            let cmd_mask = if self.vga.is_some() { 0b111 } else { 0b110 };
             let bytes = value.to_le_bytes();
             for (at, byte) in (offset..offset + usize::from(width)).zip(bytes) {
                 // The addresses are multiples of the size of each window.
                 let mask = match at {
-                    4 => 0b110,
+                    4 => cmd_mask,
                     19 | 26 | 27 | 60 => 0xff,
                     25 => 0xf0,
                     _ => 0,
@@ -93,6 +123,80 @@ impl Video {
             self.place = self.window(16).or(self.place);
         }
         extract(&self.config, offset, width)
+    }
+
+    fn read_dispi(&self, index: usize) -> u16 {
+        if self.registers[ENABLE] & GETCAPS != 0 {
+            match index {
+                WIDTH => return MAX_XRES,
+                HEIGHT => return MAX_YRES,
+                DEPTH => return MAX_BPP,
+                _ => (),
+            }
+        }
+        self.registers.get(index).copied().unwrap_or(0)
+    }
+
+    fn write_dispi(&mut self, index: usize, value: u16) {
+        match index {
+            ID => {
+                if (ID_MIN..=ID_MAX).contains(&value) {
+                    self.registers[ID] = value;
+                }
+            }
+            ENABLE => {
+                let was_enabled = self.registers[ENABLE] & ENABLED != 0;
+                self.registers[ENABLE] = value;
+                if !was_enabled && value & ENABLED != 0 {
+                    self.registers[VIRTUAL_WIDTH] = self.registers[WIDTH];
+                    let bpp = usize::from(self.registers[DEPTH].max(8) / 8).max(1);
+                    let line = usize::from(self.registers[WIDTH]) * bpp;
+                    self.registers[VIRTUAL_HEIGHT] =
+                        VRAM.checked_div(line).map_or(self.registers[HEIGHT], |h| {
+                            h.min(usize::from(u16::MAX)) as u16
+                        });
+                    self.registers[X_OFFSET] = 0;
+                    self.registers[Y_OFFSET] = 0;
+                }
+            }
+            1..MEMORY => self.registers[index] = value,
+            _ => (),
+        }
+    }
+
+    /// Handle Bochs DISPI (`0x01ce`/`0x01cf`) and legacy VGA I/O ports.
+    pub fn io(&mut self, port: u16, width: u8, write: Option<u32>) -> Option<u32> {
+        match port {
+            0x01ce => {
+                if let Some(v) = write {
+                    self.dispi_index = v as u16;
+                }
+                Some(u32::from(self.dispi_index))
+            }
+            0x01cf => {
+                let index = usize::from(self.dispi_index);
+                if let Some(v) = write {
+                    self.write_dispi(index, v as u16);
+                }
+                Some(u32::from(self.read_dispi(index)))
+            }
+            _ => self.vga.as_mut()?.io(port, width, write),
+        }
+    }
+
+    /// Render the VGA text buffer or planar graphics mode when VBE is disabled.
+    pub fn render_vga(&self, ram: &Ram, frame: &mut Vec<u8>) -> Option<(u32, u32)> {
+        if self.registers[ENABLE] & ENABLED != 0 {
+            return None;
+        }
+        let vga = self.vga.as_ref()?;
+        if vga.is_text_mode() {
+            Some(vga.render_text(ram, frame))
+        } else if vga.is_planar_mode() {
+            Some(vga.render_planar(frame))
+        } else {
+            None
+        }
     }
 
     fn window(&self, offset: usize) -> Option<u64> {
@@ -110,6 +214,11 @@ impl Video {
     }
 
     pub fn mmio(&mut self, gpa: u64, data: &mut [u8], write: bool) -> bool {
+        if let Some(vga) = &mut self.vga
+            && vga.mmio(gpa, data, write)
+        {
+            return true;
+        }
         let Some(at) = self
             .window(24)
             .and_then(|base| gpa.checked_sub(base))
@@ -137,18 +246,22 @@ impl Video {
         let at = at as usize;
         let index = at.wrapping_sub(REGISTERS) / 2;
         if write {
-            if let (&mut [low, high], 1..MEMORY, 0) = (data, index, at % 2) {
-                self.registers[index] = u16::from_le_bytes([low, high]);
+            if let (&mut [low, high], 0..MEMORY, 0) = (data, index, at % 2) {
+                self.write_dispi(index, u16::from_le_bytes([low, high]));
             }
             return true;
         }
         for (at, byte) in (at..).zip(data) {
             *byte = match at.checked_sub(REGISTERS) {
                 None => self.edid.get(at).copied().unwrap_or(0),
-                Some(at) => self
-                    .registers
-                    .get(at / 2)
-                    .map_or(0, |value| value.to_le_bytes()[at % 2]),
+                Some(at) => {
+                    let index = at / 2;
+                    if index < self.registers.len() {
+                        self.read_dispi(index).to_le_bytes()[at % 2]
+                    } else {
+                        0
+                    }
+                }
             };
         }
         true
@@ -159,26 +272,28 @@ impl Video {
     pub fn picture(&self) -> Option<Picture> {
         let [width, height, x, y, line] = [WIDTH, HEIGHT, X_OFFSET, Y_OFFSET, VIRTUAL_WIDTH]
             .map(|i| usize::from(self.registers[i]));
-        let stride = 4 * width.max(line);
+        let depth = self.registers[DEPTH];
+        let bpp = usize::from(depth / 8);
+        if !matches!(depth, 16 | 24 | 32) {
+            return None;
+        }
+        let stride = bpp * width.max(line);
         let picture = Picture {
             width,
             height,
-            offset: y * stride + 4 * x,
+            offset: y * stride + bpp * x,
             stride,
+            depth: depth as u8,
             big_endian: self.big_endian,
         };
-        (self.registers[ENABLE] & 1 != 0
-            && self.registers[DEPTH] == 32
-            && width >= 64
-            && height >= 64
-            && picture.end() <= VRAM)
+        (self.registers[ENABLE] & 1 != 0 && width >= 64 && height >= 64 && picture.end() <= VRAM)
             .then_some(picture)
     }
 }
 
 impl Picture {
     pub fn end(&self) -> usize {
-        self.offset + self.stride * (self.height - 1) + 4 * self.width
+        self.offset + self.stride * (self.height - 1) + usize::from(self.depth / 8) * self.width
     }
 }
 
@@ -273,6 +388,7 @@ mod tests {
             height: 600,
             offset: 0,
             stride: 3200,
+            depth: 32,
             big_endian: false,
         };
         assert_eq!(video.picture(), Some(wanted));
@@ -281,6 +397,15 @@ mod tests {
         set(&mut video, X_OFFSET, 8);
         (wanted.stride, wanted.offset) = (4096, 600 * 4096 + 32);
         assert_eq!(video.picture(), Some(wanted));
+        for depth in [16u16, 24] {
+            set(&mut video, DEPTH, depth);
+            let bpp = usize::from(depth / 8);
+            assert_eq!(
+                video.picture().map(|p| (p.depth, p.stride, p.offset)),
+                Some((depth as u8, 1024 * bpp, (600 * 1024 + 8) * bpp))
+            );
+        }
+        set(&mut video, DEPTH, 32);
         // Linux only changes the byte order if it finds the two registers.
         let mut word = |at: u64, value: Option<u32>| {
             let mut data = value.unwrap_or(0).to_le_bytes();
@@ -305,11 +430,84 @@ mod tests {
             assert!(video.picture().is_some_and(|p| p.end() <= VRAM), "{index}");
             set(&mut video, index, before);
         }
-        for (index, value) in [(DEPTH, 16), (WIDTH, 0), (HEIGHT, 0), (ENABLE, 0)] {
+        for (index, value) in [(DEPTH, 8), (WIDTH, 0), (HEIGHT, 0), (ENABLE, 0)] {
             let before = get(&mut video, index);
             set(&mut video, index, value);
             assert_eq!(video.picture(), None);
             set(&mut video, index, before);
         }
+    }
+
+    #[test]
+    fn dispi_ports_and_vga_text_mode() {
+        let mut video = Video::new_vga(Resolution::Hd);
+        assert_eq!(video.config(10, 1, None), 0x00); // VGA class
+        assert_eq!(video.config(4, 2, Some(7)), 7); // allows I/O bit
+        let write_reg = |v: &mut Video, reg: usize, val: u16| {
+            v.io(0x01ce, 2, Some(reg as u32));
+            v.io(0x01cf, 2, Some(u32::from(val)));
+        };
+        let read_reg = |v: &mut Video, reg: usize| {
+            v.io(0x01ce, 2, Some(reg as u32));
+            v.io(0x01cf, 2, None).unwrap() as u16
+        };
+        // SeaVGABIOS probes DISPI by writing VBE_DISPI_ID0 and reading it back.
+        assert_eq!(read_reg(&mut video, ID), 0xb0c5);
+        write_reg(&mut video, ID, 0xb0c0);
+        assert_eq!(read_reg(&mut video, ID), 0xb0c0);
+        write_reg(&mut video, ID, 0x1234);
+        assert_eq!(read_reg(&mut video, ID), 0xb0c0);
+        write_reg(&mut video, ID, 0xb0c5);
+        assert_eq!(read_reg(&mut video, ID), 0xb0c5);
+        assert_eq!(read_reg(&mut video, MEMORY), (VRAM / 65536) as u16);
+
+        // VBE_DISPI_GETCAPS exposes max capabilities without overwriting active mode values.
+        write_reg(&mut video, WIDTH, 800);
+        write_reg(&mut video, HEIGHT, 600);
+        write_reg(&mut video, DEPTH, 16);
+        write_reg(&mut video, ENABLE, GETCAPS);
+        assert_eq!(read_reg(&mut video, WIDTH), MAX_XRES);
+        assert_eq!(read_reg(&mut video, HEIGHT), MAX_YRES);
+        assert_eq!(read_reg(&mut video, DEPTH), MAX_BPP);
+        write_reg(&mut video, ENABLE, 0);
+        assert_eq!(read_reg(&mut video, WIDTH), 800);
+        assert_eq!(read_reg(&mut video, HEIGHT), 600);
+        assert_eq!(read_reg(&mut video, DEPTH), 16);
+
+        let ram = Ram::new(8 << 20).unwrap();
+        let mut frame = Vec::new();
+        assert_eq!(video.render_vga(&ram, &mut frame), Some((640, 400)));
+        // Planar VGA graphics mode (mode 0x12) renders planar framebuffer.
+        video.io(0x3da, 1, None);
+        video.io(0x3c0, 1, Some(0x10));
+        video.io(0x3c0, 1, Some(0x01));
+        video.io(0x3ce, 2, Some(0x0005));
+        assert_eq!(
+            video.render_vga(&ram, &mut frame).map(|(w, _)| w),
+            Some(640)
+        );
+        // Chain-4 mode (mode 0x13) is not rendered by the planar renderer.
+        video.io(0x3c4, 2, Some(0x0a04));
+        assert_eq!(video.render_vga(&ram, &mut frame), None);
+        // Back to text mode.
+        video.io(0x3c4, 2, Some(0x0204));
+        video.io(0x3da, 1, None);
+        video.io(0x3c0, 1, Some(0x10));
+        video.io(0x3c0, 1, Some(0x0c));
+        assert_eq!(video.render_vga(&ram, &mut frame), Some((640, 400)));
+
+        // Enabling VBE initializes virtual width/height and resets pan offsets.
+        write_reg(&mut video, X_OFFSET, 10);
+        write_reg(&mut video, Y_OFFSET, 20);
+        write_reg(&mut video, ENABLE, 0x41);
+        assert_eq!(read_reg(&mut video, VIRTUAL_WIDTH), 800);
+        assert_eq!(
+            read_reg(&mut video, VIRTUAL_HEIGHT),
+            (VRAM / (800 * 2)) as u16
+        );
+        assert_eq!(read_reg(&mut video, X_OFFSET), 0);
+        assert_eq!(read_reg(&mut video, Y_OFFSET), 0);
+        assert!(video.picture().is_some_and(|p| p.depth == 16));
+        assert_eq!(video.render_vga(&ram, &mut frame), None);
     }
 }
