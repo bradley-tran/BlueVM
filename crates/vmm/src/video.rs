@@ -42,6 +42,53 @@ const MAX_XRES: u16 = 16000;
 const MAX_YRES: u16 = 12000;
 const MAX_BPP: u16 = 32;
 
+/// Build an EDID 1.4 block capped at `resolution` so VESA drivers (such as
+/// GhostBSD's `xf86-video-vesa`, which selects the largest permitted mode rather
+/// than DTD #1) pick the configured resolution.
+fn fixed_edid(resolution: Resolution) -> [u8; 128] {
+    let (width, height) = resolution.dimensions();
+    let mut edid = build_edid(width as u32, height as u32, 96);
+    edid[35] = 0x01; // 800x600@60
+    edid[36] = if height >= 768 { 0x08 } else { 0x00 }; // 1024x768@60
+    edid[37] = 0x00;
+
+    const STD: [(usize, usize, u8, u8); 8] = [
+        (1280, 720, 129, 0xc0),
+        (1600, 900, 169, 0xc0),
+        (1920, 1080, 209, 0xc0),
+        (1280, 800, 129, 0x00),
+        (1440, 900, 149, 0x00),
+        (1680, 1050, 179, 0x00),
+        (1280, 1024, 129, 0x80),
+        (1600, 1200, 169, 0x40),
+    ];
+    let mut slot = 0;
+    for (sw, sh, w_byte, f_byte) in STD {
+        if sw <= width && sh <= height {
+            edid[38 + slot * 2] = w_byte;
+            edid[38 + slot * 2 + 1] = f_byte;
+            slot += 1;
+        }
+    }
+    while slot < 8 {
+        edid[38 + slot * 2] = 0x01;
+        edid[38 + slot * 2 + 1] = 0x01;
+        slot += 1;
+    }
+
+    let (max_khz, max_pclk_10mhz) = match resolution {
+        Resolution::Hd => (47, 7),
+        Resolution::HdPlus => (58, 13),
+        Resolution::FullHd => (70, 18),
+    };
+    edid[80] = max_khz;
+    edid[81] = max_pclk_10mhz;
+
+    let sum = edid[..127].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+    edid[127] = sum.wrapping_neg();
+    edid
+}
+
 /// Where the picture is in the video memory.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Picture {
@@ -86,12 +133,11 @@ impl Video {
         let mut registers = [0; 11];
         registers[ID] = 0xb0c5;
         registers[MEMORY] = (VRAM / 65536) as u16;
-        let (width, height) = resolution.dimensions();
         Self {
             config,
             registers,
             big_endian: false,
-            edid: build_edid(width as u32, height as u32, 96).to_vec(),
+            edid: fixed_edid(resolution).to_vec(),
             place: None,
             vga: None,
             dispi_index: 0,
@@ -509,5 +555,41 @@ mod tests {
         assert_eq!(read_reg(&mut video, Y_OFFSET), 0);
         assert!(video.picture().is_some_and(|p| p.depth == 16));
         assert_eq!(video.render_vga(&ram, &mut frame), None);
+    }
+
+    #[test]
+    fn fixed_edid_caps_modes_and_range_limits() {
+        for (res, max_khz, max_pclk) in [
+            (Resolution::Hd, 47u8, 7u8),
+            (Resolution::HdPlus, 58, 13),
+            (Resolution::FullHd, 70, 18),
+        ] {
+            let (width, height) = res.dimensions();
+            let edid = fixed_edid(res);
+            assert_eq!(edid.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
+            let dtd_w = usize::from(edid[56]) | (usize::from(edid[58] & 0xf0) << 4);
+            let dtd_h = usize::from(edid[59]) | (usize::from(edid[61] & 0xf0) << 4);
+            assert_eq!((dtd_w, dtd_h), (width, height));
+            assert_eq!(edid[35], 0x01);
+            assert_eq!(edid[36] & 0x08 != 0, height >= 768);
+            assert_eq!(edid[80], max_khz);
+            assert_eq!(edid[81], max_pclk);
+            let mut found = false;
+            for entry in edid[38..54].as_chunks::<2>().0 {
+                if *entry == [0x01, 0x01] {
+                    continue;
+                }
+                let sw = (usize::from(entry[0]) + 31) * 8;
+                let sh = match entry[1] >> 6 {
+                    0 => sw * 10 / 16,
+                    1 => sw * 3 / 4,
+                    2 => sw * 4 / 5,
+                    _ => sw * 9 / 16,
+                };
+                assert!(sw <= width && sh <= height, "{sw}x{sh} exceeds {width}x{height}");
+                found |= (sw, sh) == (width, height);
+            }
+            assert!(found, "{width}x{height} missing from standard timings");
+        }
     }
 }

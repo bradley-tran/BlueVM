@@ -396,6 +396,10 @@ impl Transport {
         self.agent.reset();
     }
 
+    fn features_ok(&self) -> bool {
+        self.status & (FEATURES_OK | NEEDS_RESET | FAILED) == FEATURES_OK
+    }
+
     fn driver_ok(&self) -> bool {
         self.status & (DRIVER_OK | FEATURES_OK | NEEDS_RESET | FAILED) == DRIVER_OK | FEATURES_OK
     }
@@ -652,12 +656,14 @@ impl Transport {
         index: usize,
         sink: &dyn InterruptSink,
     ) -> Result<()> {
-        if !self.driver_ok() || index >= NUM_QUEUES {
+        if index >= NUM_QUEUES {
             return Ok(());
         }
         match index {
-            CTRL_RX => self.flush_ctrl_rx(pci, ram, sink),
-            CTRL_TX => self.handle_ctrl_tx(pci, ram, sink),
+            CTRL_RX if self.features_ok() => self.flush_ctrl_rx(pci, ram, sink),
+            CTRL_TX if self.features_ok() => self.handle_ctrl_tx(pci, ram, sink),
+            CTRL_RX | CTRL_TX => Ok(()),
+            _ if !self.driver_ok() => Ok(()),
             _ => {
                 let port = index / PORT_RX[AGENT];
                 if index == PORT_RX[port] {
@@ -703,6 +709,9 @@ impl Transport {
                     self.status = v as u8 | (self.status & NEEDS_RESET);
                     if self.features & !OFFERED != 0 || self.features & VERSION_1 == 0 {
                         self.status &= !(FEATURES_OK | DRIVER_OK);
+                    }
+                    if self.driver_ok() {
+                        self.handle_ctrl_tx(pci, ram, sink)?;
                     }
                 }
                 (22, 2) => self.selected = v as u16,
@@ -1359,5 +1368,61 @@ mod tests {
         dev.io(&ram, 28, 2, Some(1), &sink);
         assert!(dev.intx_asserted());
         assert_ne!(dev.io(&ram, 20, 1, None, &sink) as u8 & NEEDS_RESET, 0);
+    }
+
+    #[test]
+    fn ctrl_tx_completes_before_driver_ok() {
+        let ram = Ram::new(4 << 20).unwrap();
+        let sink = crate::ioapic::TestSink::new();
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut dev = Serial::new(
+            Some(Box::new(MockBackend(state))),
+            Arc::new(AtomicBool::new(false)),
+        );
+        // Negotiate features and enable all queues without setting DRIVER_OK.
+        dev.io(&ram, 20, 1, Some(0), &sink);
+        dev.io(&ram, 8, 4, Some(0), &sink);
+        dev.io(&ram, 12, 4, Some(OFFERED as u32), &sink);
+        dev.io(&ram, 8, 4, Some(1), &sink);
+        dev.io(&ram, 12, 4, Some((OFFERED >> 32) as u32), &sink);
+        dev.io(&ram, 20, 1, Some(u32::from(FEATURES_OK)), &sink);
+        assert_ne!(dev.io(&ram, 20, 1, None, &sink) as u8 & FEATURES_OK, 0);
+        assert_eq!(dev.io(&ram, 20, 1, None, &sink) as u8 & DRIVER_OK, 0);
+        for idx in 0..NUM_QUEUES {
+            let base = q_base(idx);
+            dev.io(&ram, 22, 2, Some(idx as u32), &sink);
+            dev.io(&ram, 24, 2, Some(u32::from(Q_SIZE)), &sink);
+            dev.io(&ram, 32, 4, Some(base as u32), &sink);
+            dev.io(&ram, 36, 4, Some(0), &sink);
+            dev.io(&ram, 40, 4, Some((base + 0x1000) as u32), &sink);
+            dev.io(&ram, 44, 4, Some(0), &sink);
+            dev.io(&ram, 48, 4, Some((base + 0x2000) as u32), &sink);
+            dev.io(&ram, 52, 4, Some(0), &sink);
+            dev.io(&ram, 28, 2, Some(1), &sink);
+        }
+        // Post CTRL_RX buffers.
+        for i in 0..4u16 {
+            put_desc(
+                &ram,
+                q_base(CTRL_RX),
+                i,
+                0x30000 + u64::from(i) * 256,
+                256,
+                2,
+            );
+            post_avail(&ram, CTRL_RX, i);
+        }
+        // Send CTRL_DEVICE_READY(1) on CTRL_TX before DRIVER_OK.
+        let msg = encode_ctrl(0, CTRL_DEVICE_READY, 1, &[]);
+        ram.put(0x40000, &msg).unwrap();
+        put_desc(&ram, q_base(CTRL_TX), 0, 0x40000, msg.len() as u32, 0);
+        post_avail(&ram, CTRL_TX, 0);
+        dev.io(&ram, NOTIFY, 2, Some(CTRL_TX as u32), &sink);
+        assert_eq!(ram.load_index(q_base(CTRL_TX) + 0x2002).unwrap(), 1);
+        assert_eq!(pop_used(&ram, CTRL_RX, 0), (0, 8));
+        assert_eq!(
+            ram.read::<8>(0x30000).unwrap(),
+            encode_ctrl(0, CTRL_PORT_ADD, 0, &[])[..]
+        );
     }
 }

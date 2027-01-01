@@ -128,6 +128,10 @@ impl SavedPci {
             || self.sata.as_ref().is_some_and(SavedAhci::has_tray)
             || self.ide.as_ref().is_some_and(SavedIde::has_tray)
     }
+
+    pub fn has_dvd(&self) -> bool {
+        self.dvd.is_some()
+    }
 }
 
 /// Restore an optional device, which must exist on both sides or on neither.

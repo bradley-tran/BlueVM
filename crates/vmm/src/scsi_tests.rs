@@ -370,3 +370,19 @@ fn bad_requests_stop_the_queue() -> Result<()> {
     assert_ne!(guest.dev.state.status & NEEDS_RESET, 0);
     Ok(())
 }
+
+#[test]
+fn advertises_non_zero_bounds_and_rejects_other_targets() -> Result<()> {
+    let mut guest = Guest::new(Some(Disc::test(1, 64)))?;
+    let cfg = Transport::device_config();
+    assert_eq!(u16::from_le_bytes([cfg[28], cfg[29]]), 0);
+    assert_eq!(u16::from_le_bytes([cfg[30], cfg[31]]), 1);
+    assert_eq!(u32::from_le_bytes(cfg[32..36].try_into()?), 1);
+
+    for bad_lun in [[1, 1, 0x40, 0], [1, 0, 0x40, 1]] {
+        let head = guest.send_to(bad_lun, &READY, 5);
+        guest.kick();
+        assert_eq!(guest.end(head, 5).0, RESPONSE_BAD_TARGET);
+    }
+    Ok(())
+}

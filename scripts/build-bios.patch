@@ -1,0 +1,14 @@
+BlueVM exposes the Bochs MMIO/EDID BAR2 window on virtio-vga (1af4:1050) just
+like stdvga (1234:1111). Read it in SeaVGABIOS so VBE DDC (INT 10h AX=4F15h)
+reports the configured resolution to BIOS guests such as GhostBSD/FreeBSD.
+
+--- a/vgasrc/bochsvga.c
++++ b/vgasrc/bochsvga.c
+@@ -328,6 +328,7 @@
+         case 0x15ad: /* qemu vmware vga */
+             barid = 1;
+             break;
++        case 0x1af4: /* virtio-vga */
+         case 0x1234: /* stdvga */
+             bar = pci_config_readl(bdf, PCI_BASE_ADDRESS_2);
+             io_addr = bar & PCI_BASE_ADDRESS_IO_MASK;

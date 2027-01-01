@@ -32,7 +32,7 @@ If BlueVM cannot start the installed system, it starts the installer again and e
 | Debian 13.8 network installer | Tested with the default installation. |
 | Pop!_OS 26.04 | Tested with the default installation, with and without encryption. Its COSMIC desktop does not follow the [display scaling](display-and-sound.md#display-scaling) or the size of the window. |
 | Other distributions | Not tested. Without systemd, [mount shared folders](clipboard-and-files.md#shared-folders) yourself. |
-| BSD | Not supported. |
+| BSD (FreeBSD, GhostBSD, OpenBSD, NetBSD) | Supported via UEFI or legacy BIOS firmware. See [BSD guests](#bsd-guests). |
 
 For Windows, see [Windows 11 guests](windows-guests.md).
 
@@ -87,6 +87,17 @@ A new VM can also start with a legacy PC BIOS (SeaBIOS + SeaVGABIOS), for BIOS-o
 - **v0.28 and older show a note instead of a VM with BIOS firmware.** Existing Direct and UEFI VMs do not change.
 
 BlueVM contains SeaBIOS and SeaVGABIOS `rel-1.17.0` from the [SeaBIOS](https://www.seabios.org) project, built by [build-bios.sh](../scripts/build-bios.sh). Its [license](../crates/vmm/firmware/BIOS-LICENSE.txt) is LGPL-3.0-or-later.
+
+## BSD guests
+
+BlueVM detects x86-64 **FreeBSD / GhostBSD**, **OpenBSD**, and **NetBSD** installation ISOs (including pure El Torito UEFI images):
+
+- **Display and audio:** BSD guests default to the Bochs GOP/VBE **Software framebuffer** (`1234:1111`) and **Intel HD Audio** (`8086:293e`), which work with `vt_efifb`/`scfb`/`efifb`/`wsfb`/`genfb` and `snd_hda`/`azalia`/`hdaudio`.
+- **Storage and network:** Installer ISOs attach as a `virtio-scsi` CD-ROM alongside the `virtio-blk` system disk and `virtio-net` adapter.
+- **Memory:** GhostBSD LiveCD defaults to **6144 MiB** RAM (its `/init.sh` requires at least 4 GiB usable `hw.realmem` for its ZFS memdisk).
+- **Input:** Captured PS/2 mouse mode supports the IntelliMouse scroll-wheel protocol.
+- **Clipboard and file copy (FreeBSD / GhostBSD):** Use **Paste** (`Right Ctrl + V`) in the console toolbar for instant host-to-guest text pasting with zero setup. For full bidirectional text/image clipboard and file copy, click **Set up clipboard** in the console toolbar (or run `fetch -qo - http://10.0.2.1/bsd | sudo sh` inside the guest; on FreeBSD without `sudo`, run `su root -c 'fetch -qo - http://10.0.2.1/bsd | sh'`). It installs the zero-dependency X11 VDAgent bridge, loads `virtio_console`, configures `devfs` permissions, and registers XDG autostart.
+- **Not built in:** VirtIO shared folders and automatic disk growth.
 
 ## Ubuntu installation speed
 

@@ -14,6 +14,7 @@ TAG=rel-1.17.0
 COMMIT=b52ca86e094d19b58e2304417787e96b940e39c6
 
 target=$(cd "$(dirname "$0")/.." && pwd)/crates/vmm/firmware
+patch=$(cd "$(dirname "$0")" && pwd)/build-bios.patch
 if [ $# -gt 0 ]; then
     work=$1
     mkdir "$work"
@@ -28,6 +29,7 @@ git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$TAG" \
     https://git.seabios.org/seabios.git
 cd seabios
 [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "$TAG is another commit" >&2; exit 1; }
+git apply --ignore-whitespace "$patch"
 
 export PYTHON=python3
 mkdir -p "$work/bin"

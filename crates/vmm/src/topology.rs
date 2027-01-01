@@ -11,6 +11,9 @@ const HYPERVISOR: u32 = 0x4000_0000;
 const CLOCKS: u32 = 0x4000_0010;
 /// MSR that says how far software has moved the time stamp counter.
 const TSC_ADJUST: u32 = 0x3b;
+/// AMD hardware configuration MSR. OpenBSD reads it unconditionally on AMD
+/// Family 10h+ to check TscFreqSel before checking the hypervisor clock leaf.
+const AMD_HWCR: u32 = 0xc001_0015;
 
 /// What the guest believes to run on.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -148,11 +151,17 @@ pub fn emulate(
 
 /// The value to read, or `None` for an access that faults.
 fn msr(number: u32, write: Option<u64>) -> Option<u64> {
-    // Nothing moves the counter, and Linux only writes this to correct it.
-    (number == TSC_ADJUST && write.unwrap_or(0) == 0).then_some(0)
+    match (number, write) {
+        // Nothing moves the counter, and Linux only writes this to correct it.
+        (TSC_ADJUST, None | Some(0)) => Some(0),
+        // Returning 0 leaves HWCR.TscFreqSel clear so OpenBSD skips P-state
+        // MSRs and falls through to the hypervisor clock leaf or calibration.
+        (AMD_HWCR, None) => Some(0),
+        _ => None,
+    }
 }
 
-/// Handle an MSR that WHP does not have. UEFI guests only.
+/// Handle an MSR that WHP does not have. Firmware guests only.
 pub fn emulate_msr(
     vp: &Processor<'_>,
     ctx: &WHV_X64_MSR_ACCESS_CONTEXT,
@@ -252,7 +261,8 @@ mod tests {
         assert_eq!(msr(TSC_ADJUST, None), Some(0));
         assert_eq!(msr(TSC_ADJUST, Some(0)), Some(0));
         assert_eq!(msr(TSC_ADJUST, Some(1)), None);
-        assert_eq!(msr(0xc001_0015, None), None);
-        assert_eq!(msr(0xc001_0015, Some(0)), None);
+        assert_eq!(msr(AMD_HWCR, None), Some(0));
+        assert_eq!(msr(AMD_HWCR, Some(0)), None);
+        assert_eq!(msr(0xc001_0064, None), None);
     }
 }

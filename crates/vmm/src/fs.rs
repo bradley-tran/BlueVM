@@ -841,6 +841,7 @@ mod tests {
             uefi: None,
             bios: false,
             ide: false,
+            bsd: false,
             windows: None,
             storage: None,
             network: Network::offline(),

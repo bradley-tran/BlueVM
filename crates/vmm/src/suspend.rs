@@ -55,6 +55,11 @@ impl Saved {
         self.board.pci.has_tray()
     }
 
+    /// Whether the guest uses a `virtio-scsi` CD-ROM/DVD controller.
+    pub fn has_dvd(&self) -> bool {
+        self.board.pci.has_dvd()
+    }
+
     /// Before v0.27 no guest had the device that returns memory to Windows.
     pub fn has_memory(&self) -> bool {
         self.board.pci.memory.is_some()

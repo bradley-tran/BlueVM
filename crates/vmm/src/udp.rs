@@ -33,6 +33,7 @@ const ANSWER_TIME: Duration = Duration::from_secs(5 * 60);
 const MAX_CLIENTS: usize = 1024;
 
 /// Both ends of the virtual network, as in the NAT's own packets.
+#[derive(Clone, Copy)]
 pub struct Ends {
     pub gateway: ([u8; 6], Ipv4Addr),
     pub guest: ([u8; 6], Ipv4Addr),

@@ -26,7 +26,12 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::POINT,
-    System::Threading::GetCurrentThreadId,
+    System::{
+        DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard},
+        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+        Ole::CF_UNICODETEXT,
+        Threading::GetCurrentThreadId,
+    },
     UI::{
         HiDpi::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem,
@@ -43,6 +48,9 @@ const TOOLBAR: f32 = 44.;
 const MIN_WINDOW: Size = Size::new(840., 380.);
 const FRAMEBUFFER_WINDOW: Size = Size::new(1024., 576. + TOOLBAR);
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(250);
+const BSD_SETUP_CMD: &str = "fetch -qo - http://10.0.2.1/bsd | sudo sh\n";
+const MAX_PASTE_CHARS: usize = 4096;
+const TYPE_KEY_DELAY: Duration = Duration::from_millis(6);
 pub fn run(shared: Arc<Shared>) -> iced::Result {
     iced::daemon(
         move || Console::new(shared.clone()),
@@ -65,6 +73,9 @@ enum Msg {
     MouseMode,
     AutoResize,
     ToggleClipboard,
+    PasteText,
+    ToggleBsdSetup,
+    TypeBsdSetup,
     ToggleMute,
     ToggleMicrophone,
     /// All files of a drop have arrived.
@@ -369,6 +380,7 @@ struct Console {
     hovered: bool,
     dropped: Vec<std::path::PathBuf>,
     on_note: bool,
+    bsd_setup: bool,
 }
 impl Console {
     fn new(shared: Arc<Shared>) -> (Self, Task<Msg>) {
@@ -409,6 +421,7 @@ impl Console {
             hovered: false,
             dropped: Vec::new(),
             on_note: false,
+            bsd_setup: false,
         };
         let task = this.open();
         (this, task)
@@ -503,6 +516,53 @@ impl Console {
         }
         self.send(Input::Key(scan as u8 | if down { 0 } else { 128 }));
     }
+    fn type_text(&mut self, text: &str) {
+        for k in std::mem::take(&mut self.keys) {
+            self.key(k, false);
+        }
+        let keys: Vec<(u16, bool)> = text
+            .chars()
+            .filter_map(keys::ascii_key)
+            .take(MAX_PASTE_CHARS)
+            .collect();
+        if keys.is_empty()
+            || self
+                .shared
+                .typing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return;
+        }
+        let tx = self.shared.tx.clone();
+        let typing = self.shared.typing.clone();
+        let _ = std::thread::Builder::new()
+            .name("bluevm-type".into())
+            .spawn(move || {
+                struct Guard(Arc<AtomicBool>);
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = Guard(typing);
+                const SHIFT: u8 = 42;
+                for (scan, shift) in keys {
+                    if shift {
+                        let _ = tx.send(Input::Key(SHIFT));
+                        std::thread::sleep(TYPE_KEY_DELAY);
+                    }
+                    let _ = tx.send(Input::Key(scan as u8));
+                    std::thread::sleep(TYPE_KEY_DELAY);
+                    let _ = tx.send(Input::Key(scan as u8 | 128));
+                    std::thread::sleep(TYPE_KEY_DELAY);
+                    if shift {
+                        let _ = tx.send(Input::Key(SHIFT | 128));
+                        std::thread::sleep(TYPE_KEY_DELAY);
+                    }
+                }
+            });
+    }
     fn tablet(&mut self, wheel: i16) {
         let (x, y) = self.last;
         self.send(Input::Tablet {
@@ -518,7 +578,7 @@ impl Console {
             if self.seamless {
                 self.tablet(0)
             } else {
-                self.send(Input::Mouse(0, 0, 0))
+                self.send(Input::Mouse(0, 0, 0, 0))
             }
         }
         self.scroll = 0.;
@@ -660,6 +720,7 @@ impl Console {
                 (p.x - a.x).clamp(-255, 255) as i16,
                 (p.y - a.y).clamp(-255, 255) as i16,
                 self.buttons,
+                0,
             ));
             // SAFETY: coordinates from GetCursorPos while focused and captured.
             unsafe {
@@ -732,7 +793,7 @@ impl Console {
         if self.seamless {
             self.tablet(0)
         } else {
-            self.send(Input::Mouse(0, 0, self.buttons))
+            self.send(Input::Mouse(0, 0, self.buttons, 0))
         }
     }
     fn shortcut(&mut self, code: Code, down: bool, repeat: bool) -> Task<Msg> {
@@ -747,6 +808,9 @@ impl Console {
             }
             if code == Code::KeyB && down && !repeat && self.shared.clipboard.is_enabled() {
                 return self.update(Msg::ToggleClipboard);
+            }
+            if code == Code::KeyV && down && !repeat {
+                return self.update(Msg::PasteText);
             }
             if code == Code::KeyM && down && !repeat && self.shared.audio == AudioMode::On {
                 return self.update(Msg::ToggleMute);
@@ -792,6 +856,21 @@ impl Console {
                         .fetch_xor(true, Ordering::AcqRel);
                     tracing::debug!(paused, "console clipboard pause toggled");
                 }
+            }
+            Msg::PasteText => {
+                if let Some(text) = read_host_clipboard_text() {
+                    self.type_text(&text);
+                }
+            }
+            Msg::ToggleBsdSetup => {
+                self.bsd_setup = !self.bsd_setup;
+                self.on_note = false;
+            }
+            Msg::TypeBsdSetup => {
+                self.bsd_setup = false;
+                self.on_note = false;
+                self.focused = true;
+                self.type_text(BSD_SETUP_CMD);
             }
             Msg::ToggleMute => {
                 if self.shared.audio == AudioMode::On {
@@ -914,7 +993,8 @@ impl Console {
                 mouse::Event::ButtonPressed(b) => self.click(b, true),
                 mouse::Event::ButtonReleased(b) => self.click(b, false),
                 mouse::Event::WheelScrolled { delta }
-                    if self.seamless && self.pointer.is_some() =>
+                    if (self.seamless && self.pointer.is_some())
+                        || (!self.seamless && self.anchor.is_some()) =>
                 {
                     self.scroll += match delta {
                         mouse::ScrollDelta::Lines { y, .. } => y,
@@ -923,7 +1003,11 @@ impl Console {
                     let steps = self.scroll.trunc() as i16;
                     self.scroll = self.scroll.fract();
                     if steps != 0 {
-                        self.tablet(steps)
+                        if self.seamless {
+                            self.tablet(steps)
+                        } else {
+                            self.send(Input::Mouse(0, 0, self.buttons, steps.clamp(-8, 7) as i8))
+                        }
                     }
                 }
                 _ => (),
@@ -1040,7 +1124,35 @@ impl Console {
                 .align_bottom(Fill)
                 .align_right(Fill)
         });
-        let area = stack![area].push(saving).push(note);
+        let clipboard_ready = self.shared.display.clipboard_ready.load(Ordering::Acquire);
+        let setup_card = (self.bsd_setup && !clipboard_ready).then(|| {
+            let content = column![
+                text("Open a terminal in the guest, click in it, then click Type command:").size(14),
+                text(BSD_SETUP_CMD.trim_end())
+                    .size(14)
+                    .font(iced::Font::MONOSPACE),
+                row![
+                    button(text("Type command").size(14))
+                        .style(button::primary)
+                        .on_press(Msg::TypeBsdSetup),
+                    button(text("Close").size(14))
+                        .style(button::secondary)
+                        .on_press(Msg::ToggleBsdSetup),
+                ]
+                .spacing(10)
+                .align_y(iced::Alignment::Center),
+            ]
+            .spacing(10);
+            let card = mouse_area(container(content).padding([12, 16]).style(card))
+                .on_enter(Msg::OnNote(true))
+                .on_exit(Msg::OnNote(false))
+                .interaction(mouse::Interaction::Idle);
+            container(card)
+                .padding(16)
+                .align_bottom(Fill)
+                .align_right(Fill)
+        });
+        let area = stack![area].push(saving).push(note).push(setup_card);
         let status = if self.focused {
             "Right Ctrl to release"
         } else if self.seamless {
@@ -1080,17 +1192,32 @@ impl Console {
                     .on_press(Msg::AutoResize),
             );
         }
-        if self.shared.clipboard.is_enabled() {
-            let label = if self.shared.clipboard_paused.load(Ordering::Acquire) {
-                "Clipboard paused"
-            } else {
-                "Clipboard"
-            };
+        if !clipboard_ready {
             controls = controls.push(
-                button(text(label).size(14))
+                button(text("Paste").size(14))
                     .style(button::secondary)
-                    .on_press(Msg::ToggleClipboard),
+                    .on_press(Msg::PasteText),
             );
+        }
+        if self.shared.clipboard.is_enabled() {
+            if self.shared.bsd && self.shared.has_network && !clipboard_ready {
+                controls = controls.push(
+                    button(text("Set up clipboard").size(14))
+                        .style(button::secondary)
+                        .on_press(Msg::ToggleBsdSetup),
+                );
+            } else {
+                let label = if self.shared.clipboard_paused.load(Ordering::Acquire) {
+                    "Clipboard paused"
+                } else {
+                    "Clipboard"
+                };
+                controls = controls.push(
+                    button(text(label).size(14))
+                        .style(button::secondary)
+                        .on_press(Msg::ToggleClipboard),
+                );
+            }
         }
         if self.shared.audio == AudioMode::On {
             let label = if self.shared.muted.load(Ordering::Acquire) {
@@ -1140,6 +1267,55 @@ impl Console {
             area.into()
         }
     }
+}
+
+fn read_host_clipboard_text() -> Option<String> {
+    let mut opened = false;
+    for _ in 0..5 {
+        // SAFETY: HWND null opens clipboard for the current task.
+        if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !opened {
+        return None;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY: paired with successful OpenClipboard above.
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+    let _guard = Guard;
+    // SAFETY: CF_UNICODETEXT is valid while the clipboard is open.
+    let handle = unsafe { GetClipboardData(CF_UNICODETEXT.into()) };
+    if handle.is_null() {
+        return None;
+    }
+    // SAFETY: handle comes from GetClipboardData while clipboard is open.
+    let len = unsafe { GlobalSize(handle) } / 2;
+    if len == 0 {
+        return None;
+    }
+    // SAFETY: paired with GlobalUnlock below.
+    let ptr = unsafe { GlobalLock(handle) }.cast::<u16>();
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: GlobalLock returned a valid allocation of at least `len` u16 values.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    let text = String::from_utf16_lossy(&slice[..end]);
+    // SAFETY: paired with GlobalLock above.
+    unsafe {
+        GlobalUnlock(handle);
+    }
+    Some(text.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
 #[cfg(test)]
@@ -1947,6 +2123,15 @@ mod tests {
             rx.try_recv(),
             Ok(Input::Tablet { buttons: 0, .. })
         ));
+        // Captured PS/2 mouse forwards scroll wheel deltas.
+        ui.anchor = Some(windows_sys::Win32::Foundation::POINT { x: 100, y: 100 });
+        drop(
+            ui.update(Msg::Event(Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0., y: -2. },
+            }))),
+        );
+        assert!(matches!(rx.try_recv(), Ok(Input::Mouse(0, 0, 0, -2))));
+        ui.anchor = None;
         drop(ui.update(Msg::MouseMode));
         assert!(ui.seamless);
         // The guest learns where the pointer is without another movement.
@@ -1976,5 +2161,49 @@ mod tests {
         drop(ui.open());
         assert!(ui.shared.display.visible.load(Ordering::Acquire));
         assert!(!ui.fullscreen);
+    }
+
+    #[test]
+    fn bsd_toolbar_shows_paste_and_setup_until_agent_connects() {
+        let (tx, rx) = mpsc::channel();
+        let state = Arc::new(Shared {
+            bsd: true,
+            has_network: true,
+            display_mode: DisplayMode::Framebuffer,
+            ..Shared::sample(tx)
+        });
+        let (mut ui, _) = Console::new(state);
+        ui.scale_factor = 1.;
+        {
+            let mut sim = simulator(&ui);
+            assert!(sim.find("Paste").is_ok());
+            assert!(sim.find("Set up clipboard").is_ok());
+            assert!(sim.find("Clipboard").is_err());
+        }
+        click(&mut ui, "Set up clipboard");
+        assert!(ui.bsd_setup);
+        {
+            let mut sim = simulator(&ui);
+            assert!(sim.find("Type command").is_ok());
+        }
+        click(&mut ui, "Type command");
+        assert!(!ui.bsd_setup);
+        assert!(ui.focused);
+        // Drain typed scancodes and verify the first character ('f' = scan 33) arrives.
+        let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(first, Input::Key(33)));
+        while ui.shared.typing.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Once the guest agent connects, the toolbar switches to Clipboard.
+        ui.shared
+            .display
+            .clipboard_ready
+            .store(true, Ordering::Release);
+        let mut sim = simulator(&ui);
+        assert!(sim.find("Clipboard").is_ok());
+        assert!(sim.find("Set up clipboard").is_err());
+        assert!(sim.find("Paste").is_err());
     }
 }

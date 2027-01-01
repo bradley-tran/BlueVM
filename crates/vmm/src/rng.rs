@@ -159,6 +159,18 @@ impl Transport {
                     if (self.features & VIRTIO_F_VERSION_1) == 0 {
                         self.status &= !(FEATURES_OK | DRIVER_OK);
                     }
+                    if self.status & (DRIVER_OK | FEATURES_OK | NEEDS_RESET | FAILED)
+                        == DRIVER_OK | FEATURES_OK
+                    {
+                        if !self.queue.enabled
+                            && self.queue.desc != 0
+                            && self.queue.avail != 0
+                            && self.queue.used != 0
+                        {
+                            self.queue.enable(ram)?;
+                        }
+                        self.process(pci, ram, sink)?;
+                    }
                 }
                 (22, 2) => self.selected = v as u16,
                 (26, 2) if self.selected == 0 => {
@@ -501,6 +513,42 @@ mod tests {
             assert!(dev.intx_asserted());
             assert_eq!(dev.io(&ram, ISR, 1, None, &sink), 1);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pre_driver_ok_notify_without_queue_enable_completes_on_driver_ok() -> Result<()> {
+        let ram = Ram::new(8 << 20)?;
+        let sink = TestSink::new();
+        let mut dev = Rng::with_filler(Box::new(|buf| {
+            buf.fill(0xa5);
+            Ok(())
+        }));
+        for (off, w, v) in [
+            (20, 1, 3),
+            (8, 4, 1),
+            (12, 4, 1),
+            (20, 1, 11),
+            (22, 2, 0),
+            (24, 2, 8),
+            (32, 4, 0x1000),
+            (40, 4, 0x2000),
+            (48, 4, 0x3000),
+        ] {
+            dev.io(&ram, off, w, Some(v), &sink);
+        }
+        ram.put(0x1000, &0x4000u64.to_le_bytes())?;
+        ram.put(0x1008, &16u32.to_le_bytes())?;
+        ram.put(0x100c, &2u16.to_le_bytes())?;
+        ram.put(0x2004, &0u16.to_le_bytes())?;
+        ram.store_index(0x2002, 1)?;
+        // Kick before DRIVER_OK and without writing Q_ENABLE = 1.
+        dev.io(&ram, NOTIFY, 2, Some(0), &sink);
+        assert_eq!(ram.load_index(0x3002)?, 0);
+        // Setting DRIVER_OK enables the configured queue and drains the request.
+        dev.io(&ram, 20, 1, Some(15), &sink);
+        assert_eq!(ram.read::<16>(0x4000)?, [0xa5; 16]);
+        assert_eq!(ram.load_index(0x3002)?, 1);
         Ok(())
     }
 }

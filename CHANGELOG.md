@@ -1,5 +1,16 @@
 # Revision history of BlueVM
 
+## 0.30.0 -- 2027-01-01
+
+- **BSD guests (FreeBSD / GhostBSD, OpenBSD, NetBSD):** auto-detected from installation ISOs (including El Torito UEFI images), booting with a `virtio-scsi` CD-ROM, Bochs GOP/VBE **Software framebuffer**, **Intel HD Audio**, PS/2 IntelliMouse scroll wheel, and 6144 MiB default RAM for GhostBSD LiveCD. See [BSD guests](docs/linux-guests.md#bsd-guests).
+- **Console Paste (`Right Ctrl + V` or Paste button):** types Windows clipboard text into the guest as paced PS/2 keystrokes whenever no clipboard agent is connected—works in BSD, ReactOS, login prompts, and BIOS/UEFI menus with no setup.
+- **BSD clipboard and file copy (FreeBSD / GhostBSD):** click **Set up clipboard** in the console toolbar (or run `fetch -qo - http://10.0.2.1/bsd | sudo sh`, served directly from the NAT gateway with no ISO) to install BlueVM's zero-dependency X11 SPICE VDAgent bridge. Supports bidirectional UTF-8 text, PNG/BMP images, and drag-and-drop file copy into the guest. See [Shared clipboard](docs/clipboard-and-files.md#shared-clipboard).
+- **Configured display resolution for BIOS and BSD guests:** constrained Bochs EDID timings and range limits to the VM's configured resolution, patched SeaVGABIOS to read BAR2 EDID on `virtio-vga` (`1af4:1050`), and enabled the Bochs GOP framebuffer for UEFI BSD guests so guests start at the selected 720p, 900p, or 1080p mode instead of locking to 720p or jumping to 1080p.
+- **FreeBSD / GhostBSD VirtIO, MMIO, and SMBIOS compatibility:** handled pre-`DRIVER_OK` `virtio-console` control-queue handshakes and `virtio-rng` notifications without `Q_ENABLE`, raised `virtio-blk` `SIZE_MAX` to 4 MiB for FreeBSD's `maxphys`, added SSE/SSE2 XMM MMIO load/store emulation (`movups`/`movaps`/`movdqu`/`movdqa` and scalar moves) for Xorg VGA planar saves at `0xA0000`, and fixed SMBIOS 3.0 Type 17 `Size` reporting on UEFI so FreeBSD / GhostBSD read actual VM RAM instead of 32767 MiB during installation.
+- **OpenBSD BIOS and UEFI boot compatibility:** emulated reads of AMD `MSR_HWCR` (`0xc001_0015`) returning `0` so OpenBSD does not `#GP`-panic and reboot during `tsc_identify()` on AMD Family 10h+ hosts; handled 32-bit PCI configuration writes to `MSIX_CAP_OFF` and allowed VirtIO BAR1 MSI-X table decoding when `PCI_COMMAND_IO` is enabled on I/O-BAR devices so OpenBSD receives MSI-X interrupts on both BIOS and UEFI instead of hanging in `diskconf()` / `softraid0`.
+- **NetBSD virtual CD-ROM compatibility:** implemented SCSI `READ(6)` (`0x08`) and no-op `SYNCHRONIZE CACHE(10)` (`0x35`) in the virtual `virtio-scsi` DVD-ROM so NetBSD's `cd(4)` driver mounts `cd0a` cleanly on both UEFI and BIOS.
+- VMs that you suspended with v0.16 or newer resume in v0.30. Existing VMs need no changes.
+
 ## 0.29.0 -- 2027-01-01
 
 - **Legacy BIOS firmware (SeaBIOS + SeaVGABIOS):** choose **BIOS** under **Firmware** in **New VM**, or pass `--firmware bios` to `bluevm create`. Boots BIOS-only Linux ISOs (isolinux / GRUB-on-MBR / non-hybrid El Torito CDs), MBR-installed Linux disks, real-mode BIOS payloads, and older x64 Windows (**Windows 7, 8, 8.1, and 10**) in legacy BIOS mode. See [Legacy BIOS](docs/linux-guests.md#legacy-bios) and [Windows guests](docs/windows-guests.md).

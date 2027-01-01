@@ -6,6 +6,7 @@ mod ahci;
 mod audio;
 mod block;
 mod boot;
+mod bsd_http;
 mod cdrom;
 mod clipboard;
 mod cpu;
@@ -185,7 +186,7 @@ pub struct CursorUpdate {
 #[derive(Debug, Copy, Clone)]
 pub enum Input {
     Key(u8),
-    Mouse(i16, i16, u8),
+    Mouse(i16, i16, u8, i8),
     /// Absolute axes in 0..=32767, L/R/M mask, signed wheel detents.
     Tablet {
         x: u16,
@@ -291,15 +292,15 @@ impl Sessions<'_> {
         let gpu = (lease.vm.display == DisplayMode::Gpu).then(|| {
             let replug = lease.vm.desktop() == Some(Desktop::Kde);
             let gpu = gpu::Gpu::new(lease.vm.resolution, self.dpi(&lease.vm), replug);
-            match lease.vm.windows.is_some() || lease.vm.firmware() == Firmware::Bios {
+            match lease.vm.windows.is_some() || lease.vm.bsd || lease.vm.firmware() == Firmware::Bios {
                 true => gpu.with_framebuffer(),
                 false => gpu,
             }
         });
-        // Windows and legacy IDE guests (e.g. ReactOS) have no driver for virtio sound.
+        // Windows, legacy IDE (e.g. ReactOS), and BSD guests have no driver for virtio sound.
         let output = self.audio.output()?;
         let input = self.audio.input()?;
-        let (sound, hda) = if lease.vm.windows.is_some() || lease.vm.ide {
+        let (sound, hda) = if lease.vm.uses_hda() {
             (None, output.map(|output| hda::Hda::new(output, input)))
         } else {
             (output.map(|output| sound::Sound::new(output, input)), None)
@@ -353,7 +354,9 @@ impl Sessions<'_> {
     ) {
         let video = match vm.firmware() {
             Firmware::Bios => Some(video::Video::new_vga(vm.resolution)),
-            Firmware::Uefi if vm.display == DisplayMode::Framebuffer || vm.windows.is_some() => {
+            Firmware::Uefi
+                if vm.display == DisplayMode::Framebuffer || vm.windows.is_some() || vm.bsd =>
+            {
                 Some(video::Video::new(vm.resolution))
             }
             _ => None,
@@ -558,6 +561,13 @@ fn boot_firmware(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Boa
         Some(_) => (),
         None => sessions.discs.no_device(),
     }
+    let use_cdrom = is_bios
+        || vm.bsd
+        || iso.as_ref().is_some_and(|f| {
+            !bluevm_core::iso::Iso::open(f)
+                .and_then(|i| i.has_efi_partition())
+                .unwrap_or(true)
+        });
     let drives = match (&vm.windows, tray) {
         (None, tray) if vm.ide => Drives::Ide {
             iso: if tray.is_none() {
@@ -569,8 +579,8 @@ fn boot_firmware(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Boa
             installing: !installed,
         },
         (None, Some(tray)) => Drives::VirtioAndTray(tray),
-        (None, None) if is_bios => {
-            Drives::VirtioAndIso(vm.iso.clone(), iso.context("missing BIOS installer ISO")?)
+        (None, None) if use_cdrom => {
+            Drives::VirtioAndIso(vm.iso.clone(), iso.context("missing installer ISO")?)
         }
         (None, None) => Drives::Virtio(iso),
         (Some(_), tray) => Drives::Sata {
@@ -588,9 +598,10 @@ fn boot_firmware(lease: &mut Lease, sessions: &Sessions) -> Result<(Machine, Boa
     let mut board = sessions.board(lease, &machine, disk, drives, shares)?;
     board.pci.memory = sessions.memory(vm, &machine)?;
     let id = vm.windows.is_some().then(|| vm.id.to_bytes_le());
-    let strings = match id {
-        Some(_) => Vec::new(),
-        None => firmware::credentials(sessions.dpi(vm), grow),
+    let strings = if vm.windows.is_some() || vm.bsd {
+        Vec::new()
+    } else {
+        firmware::credentials(sessions.dpi(vm), grow)
     };
     #[cfg(test)]
     let strings = [strings, tests::STRINGS.with_borrow(Clone::clone)].concat();
@@ -728,9 +739,12 @@ fn resume(
             None
         };
         let ide_iso = lease.vm.ide && saved.iso();
-        let bios_iso = fw == Firmware::Bios && lease.vm.windows.is_none() && saved.iso();
+        let scsi_iso = lease.vm.windows.is_none()
+            && !lease.vm.ide
+            && saved.iso()
+            && (fw == Firmware::Bios || saved.has_dvd());
         let tray =
-            (!bios_iso && !ide_iso && saved.has_tray()).then(|| sessions.tray(lease, &machine));
+            (!scsi_iso && !ide_iso && saved.has_tray()).then(|| sessions.tray(lease, &machine));
         if tray.is_none() {
             sessions.discs.no_device();
         }
@@ -748,10 +762,9 @@ fn resume(
                 installing: ide_iso,
             },
             (None, Some(tray)) => Drives::VirtioAndTray(tray),
-            (None, None) if bios_iso => Drives::VirtioAndIso(
-                lease.vm.iso.clone(),
-                iso.context("missing BIOS installer ISO")?,
-            ),
+            (None, None) if scsi_iso => {
+                Drives::VirtioAndIso(lease.vm.iso.clone(), iso.context("missing installer ISO")?)
+            }
             (None, None) => Drives::Virtio(iso),
             (Some(_), tray) => Drives::Sata {
                 tray,

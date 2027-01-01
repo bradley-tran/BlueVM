@@ -202,7 +202,11 @@ fn smbios(
         module[16] = 1; // name of the slot
         module[18] = 7; // RAM
         module[19] = 2; // type "other"
-        module[28..32].copy_from_slice(&((ram >> 20) as u32).to_le_bytes());
+        if (ram >> 20) < 0x7fff {
+            module[12..14].copy_from_slice(&((ram >> 20) as u16).to_le_bytes());
+        } else {
+            module[28..32].copy_from_slice(&((ram >> 20) as u32).to_le_bytes());
+        }
         add(17, 0, &mut module, &["RAM"]);
         let low = ram.min(low_limit as u64);
         for (nth, start, len) in [(0, 0, low), (1, 1 << 32, ram - low)] {
@@ -618,8 +622,30 @@ mod tests {
                 .collect();
             assert_eq!(listed, ranges);
             let module = found.iter().find(|s| s.0 == 17).unwrap().1;
-            assert_eq!(u32_at(module, 28) as u64, ram >> 20);
+            let size = u16::from_le_bytes(module[12..14].try_into().unwrap());
+            assert_eq!(u64::from(size), ram >> 20);
+            assert_eq!(u32_at(module, 28), 0);
             assert_eq!(found.last().unwrap().0, 127);
+        }
+    }
+
+    #[test]
+    fn smbios_sets_type17_size_for_small_ram() {
+        let gib = |n: u64| n << 30;
+        for smbios_21 in [false, true] {
+            for (ram, expected_size, expected_ext) in [
+                (gib(2), 2048u16, 0u32),
+                (gib(6), 6144u16, 0u32),
+                (gib(8), 8192u16, 0u32),
+                (gib(32), 0x7fffu16, 32768u32),
+            ] {
+                let (_, tables) = smbios(0, ram, LOW_LIMIT, None, &[], smbios_21);
+                let found = structures(&tables);
+                let module = found.iter().find(|s| s.0 == 17).unwrap().1;
+                let size = u16::from_le_bytes(module[12..14].try_into().unwrap());
+                assert_eq!(size, expected_size);
+                assert_eq!(u32_at(module, 28), expected_ext);
+            }
         }
     }
 
@@ -674,10 +700,10 @@ mod tests {
             }
             crc32fast::hash(&all)
         };
-        // The same as in v0.21
+        // Updated in v0.30 for spec-compliant SMBIOS 3.0 Type 17 Size (< 32 GiB RAM).
         assert_eq!(
             [hash(2, 1), hash(4, 4), hash(16, 8)],
-            [765604108, 3220495761, 4165662039]
+            [243840759, 768575782, 3141361142]
         );
     }
 

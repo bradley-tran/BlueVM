@@ -862,3 +862,16 @@ fn large_request_waits_for_all_parts_and_keeps_the_first_error() -> Result<()> {
     assert_eq!(ram.load_index(0x12002)?, 1);
     Ok(())
 }
+
+#[test]
+fn size_max_at_least_1_mib_and_matches_device_config() -> Result<()> {
+    let file = tempfile::tempfile()?;
+    file.set_len(8192)?;
+    let ram = Ram::new(2 << 20)?;
+    let sink = TestSink::new();
+    let mut dev = Block::new_sync(1, Disk::raw(file)?, false, 1);
+    const { assert!(SIZE_MAX >= 1 << 20) };
+    let cfg_size_max = dev.io(&ram, dev.state.device_off + 8, 4, None, &sink);
+    assert_eq!(cfg_size_max, SIZE_MAX);
+    Ok(())
+}

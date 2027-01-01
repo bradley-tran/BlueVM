@@ -1528,3 +1528,207 @@ fn reactos_bios_boot() -> Result<()> {
     );
     Ok(())
 }
+
+fn ghostbsd_boot(firmware: Firmware) -> Result<()> {
+    let iso = std::path::PathBuf::from(
+        std::env::var("BLUEVM_TEST_BSD_ISO").context("set BLUEVM_TEST_BSD_ISO")?,
+    );
+    let detected = bluevm_core::detect_iso(&iso)?;
+    assert!(detected.bsd, "GhostBSD ISO should be detected as BSD");
+    assert!(
+        detected.uefi && detected.bios,
+        "GhostBSD ISO is hybrid UEFI+BIOS"
+    );
+    assert_eq!(detected.display(), bluevm_core::DisplayMode::Framebuffer);
+    assert_eq!(detected.default_memory_mib(), 6144);
+    let dir = tempfile::tempdir()?;
+    let lib = bluevm_core::Library::at(dir.path().to_path_buf())?;
+    let vm = lib.create(
+        format!("ghostbsd-{firmware:?}").to_lowercase(),
+        iso,
+        None,
+        true,
+        firmware,
+        None,
+        None,
+        false,
+        bluevm_core::Resources {
+            cpus: 2,
+            memory_mib: 6144,
+            display: bluevm_core::DisplayMode::Framebuffer,
+            resolution: Resolution::Hd,
+            audio: bluevm_core::AudioMode::Off,
+            microphone: false,
+            clipboard: bluevm_core::ClipboardMode::Off,
+        },
+        24,
+        bluevm_core::Network::offline(),
+        Vec::new(),
+    )?;
+    assert!(vm.bsd && vm.uses_hda());
+    let lease = lib.acquire(vm.id)?;
+    let network = NetworkSession::new(&lib, &lease.vm)?;
+    let audio = AudioSession::new(&lease.vm, Arc::new(AtomicBool::new(false)), None);
+    let shares = ShareSession::new(&lease.vm)?;
+    let discs = DiscSession::new(false);
+    let clipboard = ClipboardSession::new(
+        &lease.vm,
+        Arc::new(AtomicBool::new(false)),
+        FileSession::new(lease.vm.clipboard, false),
+        &GuestSession::new(false),
+    );
+    let capture_path = std::env::var_os("BLUEVM_TEST_BSD_CAPTURE").map(std::path::PathBuf::from);
+    let max_secs: u64 = std::env::var("BLUEVM_TEST_BSD_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(if firmware == Firmware::Bios { 60 } else { 90 });
+    let log = lib.dir(vm.id).join(LOG);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let lease = Mutex::new(lease);
+    let started = Instant::now();
+    let mut high_res_at: Option<Instant> = None;
+    let mut last_size = (0u32, 0u32);
+    let mut last_nonzero = false;
+    let mut last_frame: Vec<u8> = Vec::new();
+    let mut last_dims = (0u32, 0u32);
+    let mut last_hash = 0u64;
+    let mut hash_changes = 0u32;
+    let mut stopped = false;
+    let exit = run(
+        &lease,
+        &network,
+        &audio,
+        &shares,
+        &discs,
+        &clipboard,
+        &rx,
+        &DisplayState::default(),
+        |w, h, _, data| {
+            let has_pixels = data.as_chunks::<4>().0.iter().any(|p| p[..3] != [0; 3]);
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for &b in data.iter().step_by(16) {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            if (w, h) != last_size || has_pixels != last_nonzero {
+                eprintln!(
+                    "ghostbsd {firmware:?} frame {w}x{h} (nonzero={has_pixels}) at {:.1}s",
+                    started.elapsed().as_secs_f32()
+                );
+                last_size = (w, h);
+                last_nonzero = has_pixels;
+            }
+            if hash != last_hash {
+                last_hash = hash;
+                hash_changes += 1;
+                if hash_changes <= 10 {
+                    eprintln!(
+                        "ghostbsd {firmware:?} content change #{hash_changes}: {w}x{h} (nonzero={has_pixels}) at {:.1}s",
+                        started.elapsed().as_secs_f32()
+                    );
+                }
+            }
+            if data.len() == w as usize * h as usize * 4 {
+                last_frame.clear();
+                last_frame.extend_from_slice(data);
+                last_dims = (w, h);
+            }
+            if has_pixels && w >= 800 && h >= 600 && high_res_at.is_none() {
+                eprintln!(
+                    "ghostbsd {firmware:?} first high-res pixels {w}x{h} at {:.1}s",
+                    started.elapsed().as_secs_f32()
+                );
+                high_res_at = Some(Instant::now());
+            }
+            let done = if capture_path.is_some() {
+                started.elapsed() >= Duration::from_secs(max_secs)
+            } else if firmware == Firmware::Bios {
+                (last_nonzero && hash_changes >= 15 && started.elapsed() >= Duration::from_secs(15))
+                    || high_res_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
+                    || started.elapsed() >= Duration::from_secs(max_secs)
+            } else {
+                high_res_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(10))
+                    || started.elapsed() >= Duration::from_secs(max_secs)
+            };
+            if !stopped && done {
+                stopped = true;
+                let _ = tx.send(Input::Force);
+            }
+        },
+        |_| {},
+        |_| {},
+    )?;
+    if let Some(path) = capture_path
+        && last_dims.0 > 0
+        && last_dims.1 > 0
+    {
+        use std::io::Write;
+        let (w, h) = last_dims;
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        ppm.reserve(last_frame.len() / 4 * 3);
+        for px in last_frame.as_chunks::<4>().0 {
+            ppm.extend_from_slice(&px[..3]);
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut f = std::fs::File::create(&path)?;
+        f.write_all(&ppm)?;
+        eprintln!(
+            "wrote capture {} ({w}x{h}, nonzero={last_nonzero}, changes={hash_changes})",
+            path.display()
+        );
+    }
+    let output = std::fs::read_to_string(&log).unwrap_or_default();
+    eprintln!("=== ghostbsd {firmware:?} serial.log ===\n{output}");
+    assert_eq!(exit, Exit::Off);
+    match firmware {
+        Firmware::Uefi => {
+            assert!(
+                output.contains("UEFI BlueVM DVD-ROM"),
+                "OVMF did not find BlueVM DVD-ROM:\n{output}"
+            );
+            assert!(
+                output.contains("FreeBSD/amd64 EFI loader"),
+                "GhostBSD EFI loader did not start:\n{output}"
+            );
+            assert!(
+                high_res_at.is_some(),
+                "GhostBSD Uefi did not enter a high-res non-black mode (last={last_size:?}):\n{output}"
+            );
+        }
+        Firmware::Bios => {
+            assert!(
+                output.contains("VBE DISPI:") && !output.contains("No VBE DISPI"),
+                "missing VBE DISPI detection:\n{output}"
+            );
+            assert!(
+                output.contains("virtio-scsi vendor='BlueVM' product='DVD-ROM'"),
+                "SeaBIOS did not detect virtio-scsi DVD-ROM:\n{output}"
+            );
+            assert!(
+                output.contains("Booting from DVD/CD...")
+                    && output.contains("Booting from 0000:7c00"),
+                "SeaBIOS did not boot from DVD/CD:\n{output}"
+            );
+            assert!(
+                last_nonzero && hash_changes >= 15,
+                "GhostBSD Bios did not render active VGA console output (last={last_size:?}, nonzero={last_nonzero}, changes={hash_changes}):\n{output}"
+            );
+        }
+        Firmware::Direct => unreachable!(),
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_BSD_ISO"]
+fn ghostbsd_uefi_boot() -> Result<()> {
+    ghostbsd_boot(Firmware::Uefi)
+}
+
+#[test]
+#[ignore = "requires WHP and BLUEVM_TEST_BSD_ISO"]
+fn ghostbsd_bios_boot() -> Result<()> {
+    ghostbsd_boot(Firmware::Bios)
+}

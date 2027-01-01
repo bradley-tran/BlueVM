@@ -108,3 +108,86 @@ pub fn scan(code: Code) -> Option<u16> {
         _ => return None,
     })
 }
+
+/// Map printable US-ASCII characters, newline, and tab to `(set1_scancode, shift)`.
+pub fn ascii_key(ch: char) -> Option<(u16, bool)> {
+    Some(match ch {
+        '\n' => (28, false),
+        '\t' => (15, false),
+        ' ' => (57, false),
+        'a'..='z' => {
+            const MAP: [u16; 26] = [
+                30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22,
+                47, 17, 45, 21, 44,
+            ];
+            (MAP[(ch as u8 - b'a') as usize], false)
+        }
+        'A'..='Z' => {
+            let (scan, _) = ascii_key(ch.to_ascii_lowercase())?;
+            (scan, true)
+        }
+        '1' => (2, false),
+        '!' => (2, true),
+        '2' => (3, false),
+        '@' => (3, true),
+        '3' => (4, false),
+        '#' => (4, true),
+        '4' => (5, false),
+        '$' => (5, true),
+        '5' => (6, false),
+        '%' => (6, true),
+        '6' => (7, false),
+        '^' => (7, true),
+        '7' => (8, false),
+        '&' => (8, true),
+        '8' => (9, false),
+        '*' => (9, true),
+        '9' => (10, false),
+        '(' => (10, true),
+        '0' => (11, false),
+        ')' => (11, true),
+        '-' => (12, false),
+        '_' => (12, true),
+        '=' => (13, false),
+        '+' => (13, true),
+        '[' => (26, false),
+        '{' => (26, true),
+        ']' => (27, false),
+        '}' => (27, true),
+        ';' => (39, false),
+        ':' => (39, true),
+        '\'' => (40, false),
+        '"' => (40, true),
+        '`' => (41, false),
+        '~' => (41, true),
+        '\\' => (43, false),
+        '|' => (43, true),
+        ',' => (51, false),
+        '<' => (51, true),
+        '.' => (52, false),
+        '>' => (52, true),
+        '/' => (53, false),
+        '?' => (53, true),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ascii_key_covers_printable_ascii_and_bsd_command() {
+        for byte in 0x20u8..=0x7e {
+            let ch = byte as char;
+            let (scan, _) = ascii_key(ch).unwrap_or_else(|| panic!("missing mapping for {ch:?}"));
+            assert!(scan > 0 && scan < 128, "unexpected scancode {scan} for {ch:?}");
+        }
+        assert_eq!(ascii_key('\n'), Some((28, false)));
+        assert_eq!(ascii_key('\t'), Some((15, false)));
+        assert_eq!(ascii_key('é'), None);
+        for ch in "fetch -qo - http://10.0.2.1/bsd | sudo sh\n".chars() {
+            assert!(ascii_key(ch).is_some(), "missing {ch:?}");
+        }
+    }
+}

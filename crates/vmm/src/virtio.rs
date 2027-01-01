@@ -268,7 +268,12 @@ impl PciCore {
     }
 
     pub fn bar1_offset(&self, gpa: u64, len: usize) -> Option<u64> {
-        if (self.command() & PCI_COMMAND_MEMORY) == 0 || len == 0 || len > BAR1_SIZE as usize {
+        // OpenBSD's virtio_pci driver maps only the I/O register BAR (setting
+        // PCI_COMMAND_IO | PCI_COMMAND_MASTER) and expects the MSI-X table BAR
+        // to work without setting PCI_COMMAND_MEMORY after OVMF clears PCI_COMMAND.
+        let enabled = (self.command() & PCI_COMMAND_MEMORY) != 0
+            || (self.io_bar().is_some() && self.io_enabled());
+        if !enabled || len == 0 || len > BAR1_SIZE as usize {
             return None;
         }
         let base = u64::from(extract(&self.config, self.msix_bar(), 4) & !0xfff);
@@ -425,17 +430,10 @@ impl PciCore {
                 60 if matches!(width, 1 | 2 | 4) => {
                     self.config[60] = bytes[0];
                 }
-                _ if (off == MSIX_CAP_OFF + 2 || off == MSIX_CAP_OFF + 3)
-                    && off + w <= MSIX_CAP_OFF + 4 =>
-                {
-                    let mut ctrl = self.msix_ctrl().to_le_bytes();
-                    for (i, byte) in bytes.iter().enumerate().take(w) {
-                        let byte_idx = off - (MSIX_CAP_OFF + 2) + i;
-                        if byte_idx == 1 {
-                            ctrl[1] = (ctrl[1] & 0x3f) | (byte & 0xc0);
-                        }
-                    }
-                    self.config[MSIX_CAP_OFF + 2..MSIX_CAP_OFF + 4].copy_from_slice(&ctrl);
+                _ if (off..off + w).contains(&(MSIX_CAP_OFF + 3)) => {
+                    let byte = bytes[MSIX_CAP_OFF + 3 - off];
+                    self.config[MSIX_CAP_OFF + 3] =
+                        (self.config[MSIX_CAP_OFF + 3] & 0x3f) | (byte & 0xc0);
                     self.flush_pending(sink);
                 }
                 _ if (off == pcfg + 4 && width == 1)
@@ -930,6 +928,20 @@ mod tests {
         core.pci_access(20, 4, Some(0xe000_4000), &sink, |_, _, _| 0);
         assert_eq!(core.bar1_offset(0xe000_4010, 4), Some(0x10));
 
+        // BAR1 MSI-X table still decodes when only PCI_COMMAND_IO | MASTER is
+        // set on an I/O-BAR device (as OpenBSD does after OVMF clears PCI_COMMAND).
+        core.pci_access(4, 2, Some(0), &sink, |_, _, _| 0);
+        assert_eq!(core.bar1_offset(0xe000_4010, 4), None);
+        core.pci_access(
+            4,
+            2,
+            Some(u32::from(PCI_COMMAND_IO | PCI_COMMAND_MASTER)),
+            &sink,
+            |_, _, _| 0,
+        );
+        assert_eq!(core.bar1_offset(0xe000_4010, 4), Some(0x10));
+        core.pci_access(4, 2, Some(7), &sink, |_, _, _| 0);
+
         // INTx fallback when MSI-X is disabled.
         let mut isr = 0u8;
         core.signal_queue(0, &mut isr, &sink);
@@ -995,6 +1007,29 @@ mod tests {
         assert!(sink.take().is_empty());
         core.mmio(16 + 12, &mut ctrl, true, &sink);
         assert_eq!(sink.take().len(), 1);
+
+        // 32-bit dword write at MSIX_CAP_OFF (as OpenBSD msix_addroute uses)
+        // updates only enable/mask bits and leaves ID, next, and table size intact.
+        core.pci_access(MSIX_CAP_OFF, 4, Some(0xc0ff_ffff), &sink, |_, _, _| 0);
+        assert_eq!(core.config[MSIX_CAP_OFF], 0x11);
+        assert_eq!(core.config[MSIX_CAP_OFF + 1], 0);
+        assert_eq!(core.msix_ctrl(), 0xc002);
+        core.signal_queue(0, &mut isr, &sink);
+        assert!(sink.take().is_empty());
+        core.pci_access(MSIX_CAP_OFF, 4, Some(0x8000_0000), &sink, |_, _, _| 0);
+        assert_eq!(core.config[MSIX_CAP_OFF], 0x11);
+        assert_eq!(core.config[MSIX_CAP_OFF + 1], 0);
+        assert_eq!(core.msix_ctrl(), 0x8002);
+        assert_eq!(
+            sink.take(),
+            vec![Msi {
+                address: 0xfee0_2000,
+                data: 0x4051,
+            }]
+        );
+        core.pci_access(MSIX_CAP_OFF, 4, Some(0x0000_ffff), &sink, |_, _, _| 0);
+        assert!(!core.msix_enabled());
+        assert_eq!(core.msix_ctrl(), 2);
 
         core.reset_vectors();
         assert_eq!(core.config_vector, NO_VECTOR);

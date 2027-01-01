@@ -644,7 +644,7 @@ impl App {
                 value("Display", format!("{w} × {h}    ·    {}", vm.display)),
                 value(
                     "Audio",
-                    match (vm.audio, vm.windows.is_some(), vm.has_microphone()) {
+                    match (vm.audio, vm.uses_hda(), vm.has_microphone()) {
                         (AudioMode::On, true, false) => "On    ·    HD Audio",
                         (AudioMode::On, true, true) => "On, with microphone    ·    HD Audio",
                         (AudioMode::On, false, false) => "On    ·    Virtio sound",
@@ -1214,6 +1214,11 @@ impl App {
             for note in f.firmware.notes(Security::default(), windows_media) {
                 content = content.push(text(note).size(13).style(text::warning));
             }
+        }
+        if usable && detected.is_some_and(|d| d.bsd) {
+            content = content.push(hint(
+                "BSD guests use the software framebuffer, HD Audio, and PS/2 mouse. Use Paste or Set up clipboard in the console toolbar for clipboard sharing.",
+            ));
         }
         (content.into(), usable)
     }

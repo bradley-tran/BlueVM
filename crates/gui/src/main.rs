@@ -208,12 +208,13 @@ impl Form {
             self.security = Security::suggested(windows && self.firmware == Firmware::Uefi);
         }
         if !self.ram_edited {
-            let installer = self.installer().unwrap_or_default();
-            self.ram = match windows {
-                true => windows::DEFAULT_MEMORY_MIB,
-                false => installer.default_memory_mib(),
-            }
-            .to_string();
+            self.ram = self
+                .detected()
+                .map_or(
+                    InstallerId::default().default_memory_mib(),
+                    Detected::default_memory_mib,
+                )
+                .to_string();
         }
         if !self.display_edited {
             self.display = self
@@ -860,6 +861,8 @@ impl App {
                             uefi: true,
                             bios: true,
                             ide: i.vm.ide,
+                            bsd: i.vm.bsd,
+                            default_memory_mib: None,
                             windows: i.vm.windows.as_ref().map(|_| windows::Media {
                                 name: "Windows",
                                 tested: true,

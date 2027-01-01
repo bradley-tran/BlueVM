@@ -1,7 +1,8 @@
 //! Offline installer catalog and unverified images. A size match is only a hint
 //! until the entire locked file has been hashed.
 use crate::{
-    Firmware, Vm, bootcfg,
+    Firmware, Vm,
+    bootcfg::{self, BootFs},
     iso::{self, Iso},
     udf::Udf,
     windows,
@@ -59,6 +60,10 @@ pub struct Detected {
     pub bios: bool,
     /// It needs legacy PCI-IDE drives (e.g. ReactOS).
     pub ide: bool,
+    /// It installs a BSD system (FreeBSD/GhostBSD, OpenBSD, NetBSD).
+    pub bsd: bool,
+    /// Override recommended memory when the image needs more than 4096 MiB (e.g. GhostBSD).
+    pub default_memory_mib: Option<u32>,
     /// It installs Windows.
     pub windows: Option<windows::Media>,
 }
@@ -71,7 +76,22 @@ impl Detected {
             uefi: true,
             bios: true,
             ide: false,
+            bsd: false,
+            default_memory_mib: None,
             windows: None,
+        }
+    }
+
+    pub fn default_memory_mib(&self) -> u32 {
+        if let Some(mib) = self.default_memory_mib {
+            return mib;
+        }
+        if self.windows.is_some() {
+            return windows::DEFAULT_MEMORY_MIB;
+        }
+        match self.image {
+            Candidate::Catalog(id) => id.default_memory_mib(),
+            Candidate::Custom(_) => DEFAULT_MEMORY_MIB,
         }
     }
 
@@ -94,11 +114,10 @@ impl Detected {
         }
     }
 
-    /// Windows 7 / Server 2008 R2 and legacy IDE guests (ReactOS) lack
-    /// `viogpudo`, so default them to Bochs VBE framebuffer (`1234:1111`),
-    /// which also exposes EDID to SeaVGABIOS.
+    /// Windows 7 / Server 2008 R2, legacy IDE guests (ReactOS), and BSD guests
+    /// lack `viogpudo`, so default them to Bochs GOP/VBE framebuffer (`1234:1111`).
     pub fn display(&self) -> crate::DisplayMode {
-        if self.ide || matches!(&self.windows, Some(m) if !m.supports_uefi) {
+        if self.bsd || self.ide || matches!(&self.windows, Some(m) if !m.supports_uefi) {
             crate::DisplayMode::Framebuffer
         } else {
             crate::DisplayMode::Gpu
@@ -300,13 +319,15 @@ fn candidate(path: &Path, file: &File) -> Result<Detected> {
             uefi,
             bios,
             ide: false,
+            bsd: false,
+            default_memory_mib: None,
             windows: Some(media),
         });
     }
     let iso = Iso::open(file).context("This file is not an installation ISO")?;
     iso.check_complete()?;
-    let uefi = iso.has_efi_partition().unwrap_or_else(|error| {
-        tracing::warn!(%error, "ignoring the partitions of an ISO");
+    let uefi = iso.has_efi_boot().unwrap_or_else(|error| {
+        tracing::warn!(%error, "ignoring the UEFI boot metadata of an ISO");
         false
     });
     let bios = iso.has_bios_boot().unwrap_or_else(|error| {
@@ -327,6 +348,13 @@ fn candidate(path: &Path, file: &File) -> Result<Detected> {
     );
     let ide =
         bios && iso.require("freeldr.ini").is_ok() && iso.require("i386/txtsetup.sif").is_ok();
+    let bsd = !direct && !ide && is_bsd(&iso);
+    // GhostBSD's LiveCD init script requires >= 4 GiB usable `hw.realmem` to
+    // unpack its ZFS system image into a swap-backed memdisk.
+    let default_memory_mib = (bsd
+        && iso.is_file("data/system.img").unwrap_or(false)
+        && iso.is_file("data/ramdisk.ufs.gz").unwrap_or(false))
+    .then_some(6144);
     let label = match iso.label() {
         "" => path.file_stem().unwrap_or_default().to_string_lossy(),
         label => label.into(),
@@ -337,8 +365,41 @@ fn candidate(path: &Path, file: &File) -> Result<Detected> {
         uefi,
         bios,
         ide,
+        bsd,
+        default_memory_mib,
         windows: None,
     })
+}
+
+fn is_bsd(iso: &Iso<'_>) -> bool {
+    let has = |p: &str| iso.is_file(p).unwrap_or(false);
+    // FreeBSD / GhostBSD / DragonFly BSD
+    if (has("boot/defaults/loader.conf") || has("boot/loader.conf") || has("boot/kernel/kernel"))
+        && (has("boot/loader.efi") || has("boot/cdboot") || has("boot/loader"))
+    {
+        return true;
+    }
+    // OpenBSD (`bsd.rd` at root or `<ver>/amd64/bsd.rd`)
+    if has("bsd.rd")
+        || iso
+            .dirs("/")
+            .unwrap_or_default()
+            .into_iter()
+            .any(|d| has(&format!("{d}/amd64/bsd.rd")))
+    {
+        return true;
+    }
+    // NetBSD
+    has("netbsd") && (has("boot.cfg") || has("boot"))
+}
+
+#[derive(Debug)]
+pub(crate) struct Identified {
+    pub installer_id: InstallerId,
+    pub custom_iso: Option<CustomIso>,
+    pub windows: bool,
+    pub bsd: bool,
+    pub default_memory_mib: u32,
 }
 
 /// Look at an image without hashing it.
@@ -347,16 +408,17 @@ pub fn detect_iso(path: &Path) -> Result<Detected> {
 }
 
 /// Identify and hash an image for a new VM. A file that looks like a catalog
-/// image must match its checksum, even if unverified images are allowed. The
-/// last value tells whether it installs Windows.
-pub fn identify_iso(
+/// image must match its checksum, even if unverified images are allowed.
+pub(crate) fn identify_iso(
     path: &Path,
     allow_unverified: bool,
     firmware: Firmware,
-) -> Result<(InstallerId, Option<CustomIso>, bool)> {
+) -> Result<Identified> {
     let mut file = lock(path)?;
     let detected = candidate(path, &file)?;
     let windows = detected.windows.is_some();
+    let bsd = detected.bsd;
+    let default_memory_mib = detected.default_memory_mib();
     if !detected.supports(firmware) {
         let reason = detected.unsupported_reason(firmware);
         let hint = match (firmware, detected.firmware()) {
@@ -371,7 +433,13 @@ pub fn identify_iso(
     match detected.image {
         Candidate::Catalog(id) => {
             verify(file, id.image().unwrap())?;
-            Ok((id, None, false))
+            Ok(Identified {
+                installer_id: id,
+                custom_iso: None,
+                windows: false,
+                bsd: false,
+                default_memory_mib,
+            })
         }
         Candidate::Custom(label) => {
             ensure!(
@@ -383,7 +451,13 @@ pub fn identify_iso(
                 size_bytes: file.metadata()?.len(),
                 sha256: digest(&mut file)?,
             };
-            Ok((InstallerId::Other, Some(custom), windows))
+            Ok(Identified {
+                installer_id: InstallerId::Other,
+                custom_iso: Some(custom),
+                windows,
+                bsd,
+                default_memory_mib,
+            })
         }
     }
 }
@@ -500,6 +574,8 @@ mod tests {
             uefi: false,
             bios: false,
             ide: false,
+            bsd: false,
+            default_memory_mib: None,
             windows: None,
         };
         assert_eq!(detect_iso(&path)?, expected);
@@ -513,8 +589,8 @@ mod tests {
         let error = identify_iso(&path, false, Firmware::Direct).unwrap_err();
         let error = error.to_string();
         assert!(error.contains("--allow-unverified"), "{error}");
-        let (id, custom, _) = identify_iso(&path, true, Firmware::Direct)?;
-        let custom = custom.unwrap();
+        let identified = identify_iso(&path, true, Firmware::Direct)?;
+        let (id, custom) = (identified.installer_id, identified.custom_iso.unwrap());
         assert_eq!((id, custom.sha256.len()), (InstallerId::Other, 64));
         assert_eq!(custom.size_bytes, std::fs::metadata(&path)?.len());
 
@@ -567,9 +643,12 @@ mod tests {
         assert_eq!(found.firmware(), Firmware::Uefi);
         assert!(found.windows.is_some() && !found.supports(Firmware::Direct));
         assert!(found.supports(Firmware::Bios));
-        let (id, custom, windows) = identify_iso(&moved, true, Firmware::Uefi)?;
-        assert_eq!((id, windows), (InstallerId::Other, true));
-        assert_eq!(custom.unwrap().label, "Windows 11");
+        let identified = identify_iso(&moved, true, Firmware::Uefi)?;
+        assert_eq!(
+            (identified.installer_id, identified.windows),
+            (InstallerId::Other, true)
+        );
+        assert_eq!(identified.custom_iso.unwrap().label, "Windows 11");
         let error = identify_iso(&moved, true, Firmware::Direct).unwrap_err();
         assert_eq!(error.to_string(), windows::NEEDS_FIRMWARE);
 
@@ -587,6 +666,52 @@ mod tests {
         for firmware in Firmware::ALL {
             assert!(identify_iso(&moved, true, firmware).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn detects_bsd_isos() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("bsd.iso");
+
+        // FreeBSD / GhostBSD LiveCD with El Torito UEFI + BIOS.
+        let mut image = crate::iso::tests::image(
+            "GHOSTBSD",
+            &[
+                ("/boot/loader.conf", b"mfsroot_load=\"YES\""),
+                ("/boot/loader.efi", b"efi"),
+                ("/data/system.img", b"img"),
+                ("/data/ramdisk.ufs.gz", b"rd"),
+            ],
+        )?;
+        crate::iso::tests::el_torito(&image, 0x00, true, &[(0xef, true)])?;
+        image.rewind()?;
+        std::io::copy(&mut image, &mut File::create(&path)?)?;
+        let d = detect_iso(&path)?;
+        assert!(d.bsd && d.uefi && d.bios && !d.direct && !d.ide);
+        assert_eq!(d.firmware(), Firmware::Uefi);
+        assert_eq!(d.display(), crate::DisplayMode::Framebuffer);
+        assert_eq!(d.default_memory_mib(), 6144);
+
+        // OpenBSD (`<ver>/amd64/bsd.rd`, BIOS-only El Torito).
+        save_with(&path, &[("/7.6/amd64/bsd.rd", b"bsd")], false, true)?;
+        let d = detect_iso(&path)?;
+        assert!(d.bsd && d.bios && !d.uefi && !d.direct);
+        assert_eq!(d.firmware(), Firmware::Bios);
+        assert_eq!(d.display(), crate::DisplayMode::Framebuffer);
+        assert_eq!(d.default_memory_mib(), 4096);
+
+        // NetBSD (El Torito UEFI-only).
+        let mut image =
+            crate::iso::tests::image("NETBSD_10", &[("/netbsd", b"nb"), ("/boot.cfg", b"cfg")])?;
+        crate::iso::tests::el_torito(&image, 0xef, true, &[])?;
+        image.rewind()?;
+        std::io::copy(&mut image, &mut File::create(&path)?)?;
+        let d = detect_iso(&path)?;
+        assert!(d.bsd && d.uefi && !d.bios && !d.direct);
+        assert_eq!(d.firmware(), Firmware::Uefi);
+        assert_eq!(d.display(), crate::DisplayMode::Framebuffer);
+        assert_eq!(d.default_memory_mib(), 4096);
         Ok(())
     }
 }

@@ -26,6 +26,8 @@ fn custom(label: &str, direct: bool) -> Detected {
         uefi: true,
         bios: true,
         ide: false,
+        bsd: false,
+        default_memory_mib: None,
         windows: None,
     }
 }
@@ -78,6 +80,7 @@ fn library(running: bool) -> App {
         uefi: None,
         bios: false,
         ide: false,
+        bsd: false,
         windows: None,
         storage: None,
         network: Network::offline(),
@@ -1309,6 +1312,37 @@ fn firmware_follows_the_image_until_chosen() {
         &ros,
         "Legacy IDE drives (for ReactOS and older systems)"
     ));
+
+    // GhostBSD/FreeBSD auto-selects UEFI, Bochs framebuffer, and 6144 MiB RAM.
+    let (mut bsd, _) = App::new();
+    drop(bsd.update(Msg::Navigate(Page::Create)));
+    let ghostbsd = Detected {
+        bsd: true,
+        default_memory_mib: Some(6144),
+        ..custom("GHOSTBSD", false)
+    };
+    choose(&mut bsd, "GhostBSD.iso", ghostbsd);
+    assert_eq!(bsd.form.firmware, Firmware::Uefi);
+    assert_eq!(bsd.form.display, DisplayMode::Framebuffer);
+    assert_eq!(bsd.form.ram, "6144");
+    assert!(shows(
+        &bsd,
+        "BSD guests use the software framebuffer, HD Audio, and PS/2 mouse. Use Paste or Set up clipboard in the console toolbar for clipboard sharing."
+    ));
+
+    // BIOS-only OpenBSD auto-selects BIOS and Bochs framebuffer.
+    let (mut obsd, _) = App::new();
+    drop(obsd.update(Msg::Navigate(Page::Create)));
+    let openbsd = Detected {
+        uefi: false,
+        bios: true,
+        bsd: true,
+        ..custom("OpenBSD", false)
+    };
+    choose(&mut obsd, "install76.iso", openbsd);
+    assert_eq!(obsd.form.firmware, Firmware::Bios);
+    assert_eq!(obsd.form.display, DisplayMode::Framebuffer);
+    assert_eq!(obsd.form.ram, "4096");
 }
 
 #[test]

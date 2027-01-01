@@ -154,7 +154,7 @@ fn change(cdb: &[u8; 16], disc: bool, tray: &mut Tray) -> Option<Reply> {
             tray.locked = lock & 1 != 0;
             None
         }
-        (0x00 | 0x25 | 0x28 | 0x2b | 0x2f | 0x43 | 0x51 | 0xa8 | 0xad | 0xbe, _) if !disc => {
+        (0x00 | 0x08 | 0x25 | 0x28 | 0x2b | 0x2f | 0x43 | 0x51 | 0xa8 | 0xad | 0xbe, _) if !disc => {
             Some(Reply::Error(NO_DISC))
         }
         _ => None,
@@ -172,8 +172,8 @@ fn answer(cdb: &[u8; 16], sectors: u32, last: Sense) -> Result<Reply, (u8, u8)> 
     let dvd = sectors > CD_SECTORS;
     // The answer, and how much of it the guest has room for.
     let (mut data, room) = match cdb[0] {
-        // Ready, start or stop, lock, seek, verify, speed.
-        0x00 | 0x1b | 0x1e | 0x2b | 0x2f | 0xbb => (Vec::new(), 0),
+        // Ready, start or stop, lock, seek, verify, sync cache, speed.
+        0x00 | 0x1b | 0x1e | 0x2b | 0x2f | 0x35 | 0xbb => (Vec::new(), 0),
         0x03 => {
             let mut sense = vec![0; 18];
             sense[0] = 0x70;
@@ -214,6 +214,11 @@ fn answer(cdb: &[u8; 16], sectors: u32, last: Sense) -> Result<Reply, (u8, u8)> 
         0x25 => {
             let last = sectors.saturating_sub(1).to_be_bytes();
             ([last, (SECTOR as u32).to_be_bytes()].concat(), 8)
+        }
+        0x08 => {
+            let sector = u32::from_be_bytes([0, cdb[1] & 0x1f, cdb[2], cdb[3]]);
+            let count = if cdb[4] == 0 { 256 } else { u32::from(cdb[4]) };
+            return read(sector, count);
         }
         0x28 => return read(be32(&cdb[2..]), be16(&cdb[7..]) as u32),
         0xa8 => return read(be32(&cdb[2..]), be32(&cdb[6..])),
@@ -407,6 +412,24 @@ mod tests {
             data(&[0x25], DISC),
             [(DISC - 1).to_be_bytes(), 2048u32.to_be_bytes()].concat()
         );
+        // READ(6): 21-bit LBA (reserved high bits masked), length 0 means 256 blocks.
+        assert_eq!(
+            send(&[0x08, 0, 0, 16, 1, 0], DISC),
+            (Reply::Read { sector: 16, count: 1 }, Sense::default())
+        );
+        assert_eq!(
+            send(&[0x08, 0xff, 0x01, 0x02, 4, 0], DISC),
+            (Reply::Read { sector: 0x1f_0102, count: 4 }, Sense::default())
+        );
+        assert_eq!(
+            send(&[0x08, 0, 0, 0, 0, 0], DISC),
+            (Reply::Read { sector: 0, count: 256 }, Sense::default())
+        );
+        let oor = Sense(5, OUT_OF_RANGE, 0);
+        assert_eq!(
+            send(&[0x08, 0x1f, 0xff, 0xff, 2, 0], 0x20_0000),
+            (Reply::Error(oor), oor)
+        );
     }
 
     #[test]
@@ -441,6 +464,7 @@ mod tests {
             (&[0x4a, 1, 0, 0, 0x10, 0, 0, 0, 8], 8),
             (&[0xad, 0, 0, 0, 0, 0, 0, 0, 255, 255], 2052),
             (&[0x00], 0),
+            (&[0x35], 0),
         ] {
             assert_eq!(data(cdb, DISC).len(), len, "{cdb:x?}");
         }
@@ -471,7 +495,7 @@ mod tests {
     #[test]
     fn a_drive_without_a_disc_says_so() {
         let mut drive = Drive(Tray::default(), 0);
-        for code in [0x00, 0x25, 0x28, 0x43, 0x51, 0xa8, 0xad, 0xbe] {
+        for code in [0x00, 0x08, 0x25, 0x28, 0x43, 0x51, 0xa8, 0xad, 0xbe] {
             assert_eq!(drive.send(&[code]), Reply::Error(NO_DISC), "{code:x}");
         }
         // It still tells what it is.

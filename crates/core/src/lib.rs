@@ -318,6 +318,10 @@ pub struct Vm {
     /// Use legacy PCI-IDE (PIIX3) drives instead of virtio-blk/scsi (BIOS only).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ide: bool,
+    /// BSD guest (FreeBSD/GhostBSD, OpenBSD, NetBSD): uses HD Audio, Bochs framebuffer,
+    /// and a `virtio-scsi` installer CD-ROM.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bsd: bool,
     /// Without this, the guest is Linux.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows: Option<Windows>,
@@ -405,6 +409,10 @@ impl Vm {
     pub fn has_microphone(&self) -> bool {
         self.microphone && self.audio == AudioMode::On
     }
+    /// Whether this guest uses Intel HD Audio (`8086:293e`) instead of virtio-sound.
+    pub fn uses_hda(&self) -> bool {
+        self.windows.is_some() || self.ide || self.bsd
+    }
     pub fn resources(&self) -> Resources {
         Resources {
             cpus: self.cpus,
@@ -440,7 +448,7 @@ impl Vm {
             .chain(self.uefi)
             .map(|uefi| uefi.security());
         match (self.uefi, &self.storage) {
-            _ if self.bios => NEWEST_VERSION,
+            _ if self.bios || self.bsd => NEWEST_VERSION,
             // An older version would give a private VM access to the internet.
             _ if self.uses_networks() => 7,
             (_, Some(storage)) if storage.origin.is_some() => 6,
@@ -477,6 +485,14 @@ impl Vm {
         ensure!(
             !self.ide || self.windows.is_none(),
             "Windows guests use SATA, not IDE"
+        );
+        ensure!(
+            !self.bsd || self.firmware() != Firmware::Direct,
+            "BSD guests need UEFI or BIOS firmware"
+        );
+        ensure!(
+            !(self.bsd && self.windows.is_some()),
+            "a VM cannot be both Windows and BSD"
         );
         ensure!(
             self.windows.is_none()
@@ -793,8 +809,12 @@ impl Library {
         validate_shares(&shares)?;
         let shares = share::resolve_all(shares, &vm_dir)?;
         let iso = iso.canonicalize().context("locate installation ISO")?;
-        let (installer_id, custom_iso, is_windows) =
-            installer::identify_iso(&iso, allow_unverified, firmware)?;
+        let identified = installer::identify_iso(&iso, allow_unverified, firmware)?;
+        let (installer_id, custom_iso, is_windows) = (
+            identified.installer_id,
+            identified.custom_iso,
+            identified.windows,
+        );
         let windows = match (is_windows, drivers) {
             (false, None) => None,
             (false, Some(_)) => bail!("Only Windows guests need the drivers."),
@@ -816,10 +836,10 @@ impl Library {
             id,
             name,
             cpus: resources.cpus,
-            memory_mib: resources.memory_mib.into().unwrap_or(match windows {
-                Some(_) => windows::DEFAULT_MEMORY_MIB,
-                None => installer_id.default_memory_mib(),
-            }),
+            memory_mib: resources
+                .memory_mib
+                .into()
+                .unwrap_or(identified.default_memory_mib),
             display: resources.display,
             resolution: resources.resolution,
             audio: resources.audio,
@@ -833,6 +853,7 @@ impl Library {
             uefi: firmware::choose(firmware, is_windows, tpm, secure_boot)?,
             bios: firmware == Firmware::Bios,
             ide,
+            bsd: identified.bsd,
             windows,
             storage: None,
             network,
@@ -1044,6 +1065,7 @@ mod tests {
             uefi: None,
             bios: false,
             ide: false,
+            bsd: false,
             windows: None,
             storage: None,
             network: Network::default(),

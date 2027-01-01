@@ -184,10 +184,15 @@ impl Transport {
             96, // size of the sense data
             32, // size of a command
         ];
-        // The highest channel, target and unit are all 0.
+        // Advertise max_target=1 and max_lun=1 so BSD SCSI scanners using
+        // exclusive bounds (`< max`) still probe (target 0, lun 0).
+        // `execute()` returns RESPONSE_BAD_TARGET for anything besides (0, 0).
         for (i, value) in values.into_iter().enumerate() {
             config[4 * i..][..4].copy_from_slice(&value.to_le_bytes());
         }
+        config[28..30].copy_from_slice(&0u16.to_le_bytes()); // max_channel
+        config[30..32].copy_from_slice(&1u16.to_le_bytes()); // max_target
+        config[32..36].copy_from_slice(&1u32.to_le_bytes()); // max_lun
         config
     }
 

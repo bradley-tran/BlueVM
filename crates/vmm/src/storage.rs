@@ -14,9 +14,9 @@ use std::{
     time::Duration,
 };
 
-pub const SIZE_MAX: u32 = 128 << 10;
+pub const MAX_IO: usize = 4 << 20;
+pub const SIZE_MAX: u32 = MAX_IO as u32;
 pub const SEG_MAX: u32 = 32;
-pub const MAX_IO: usize = (SIZE_MAX * SEG_MAX) as usize;
 pub const CHANNEL_CAPACITY: usize = 256;
 pub const S_IOERR: u8 = 1;
 

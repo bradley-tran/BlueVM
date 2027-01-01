@@ -268,6 +268,12 @@ struct Ps2 {
     mouse: bool,
     parameter: Option<bool>,
     buttons: u8,
+    #[serde(default)]
+    rate_pending: bool,
+    #[serde(default)]
+    rate_seq: [u8; 3],
+    #[serde(default)]
+    wheel: bool,
 }
 impl Ps2 {
     fn send(&mut self, aux: bool, bytes: &[u8]) {
@@ -309,38 +315,57 @@ impl Ps2 {
         self.send(aux, &[0xfa]);
         if self.parameter == Some(aux) {
             self.parameter = None;
+            if aux && std::mem::take(&mut self.rate_pending) {
+                self.rate_seq.rotate_left(1);
+                self.rate_seq[2] = v;
+                if self.rate_seq == [200, 100, 80] {
+                    self.wheel = true;
+                }
+            }
             return;
         }
         match (aux, v) {
             (true, 0xff) => {
                 self.mouse = false;
+                self.wheel = false;
+                self.rate_seq = [0; 3];
+                self.rate_pending = false;
                 self.send(true, &[0xaa, 0])
             }
-            (true, 0xf2) => self.send(true, &[0]),
+            (true, 0xf2) => self.send(true, &[if self.wheel { 3 } else { 0 }]),
             (true, 0xe9) => self.send(true, &[0, 2, 100]),
             (true, 0xf4) => self.mouse = true,
-            (true, 0xf5 | 0xf6) => self.mouse = false,
+            (true, 0xf5) => self.mouse = false,
+            (true, 0xf6) => {
+                self.mouse = false;
+                self.wheel = false;
+                self.rate_seq = [0; 3];
+                self.rate_pending = false;
+            }
+            (true, 0xf3) => {
+                self.parameter = Some(true);
+                self.rate_pending = true;
+            }
             (false, 0xff) => self.send(false, &[0xaa]),
             (false, 0xf2) => self.send(false, &[0xab, 0x83]),
             (_, 0xf3 | 0xed | 0xe8 | 0xf0) => self.parameter = Some(aux),
             _ => (),
         }
     }
-    fn motion(&mut self, dx: i16, dy: i16, buttons: u8) {
+    fn motion(&mut self, dx: i16, dy: i16, buttons: u8, dz: i8) {
         if !self.mouse {
             return;
         }
         self.buttons = buttons & 7;
         let x = dx.clamp(-255, 255);
         let y = dy.saturating_neg().clamp(-255, 255);
-        self.send(
-            true,
-            &[
-                8 | self.buttons | if x < 0 { 16 } else { 0 } | if y < 0 { 32 } else { 0 },
-                x as u8,
-                y as u8,
-            ],
-        )
+        let hdr = 8 | self.buttons | if x < 0 { 16 } else { 0 } | if y < 0 { 32 } else { 0 };
+        if self.wheel {
+            let z = dz.saturating_neg().clamp(-8, 7) as u8;
+            self.send(true, &[hdr, x as u8, y as u8, z]);
+        } else {
+            self.send(true, &[hdr, x as u8, y as u8]);
+        }
     }
 }
 fn default_elcr() -> [u8; 2] {
@@ -617,7 +642,7 @@ impl Board {
                 }
             },
             Input::Key(scan) => self.ps.send(false, &[scan]),
-            Input::Mouse(x, y, buttons) => self.ps.motion(x, y, buttons),
+            Input::Mouse(x, y, buttons, wheel) => self.ps.motion(x, y, buttons, wheel),
             Input::Tablet {
                 x,
                 y,
@@ -1066,11 +1091,52 @@ mod tests {
             mouse: true,
             ..Default::default()
         };
-        ps.motion(-3, 7, 1);
+        ps.motion(-3, 7, 1, 0);
         assert_eq!(
             ps.q.into_iter().collect::<Vec<_>>(),
             [(true, 57), (true, 253), (true, 249)]
         );
+    }
+    #[test]
+    fn ps2_intellimouse_wheel_protocol() {
+        let mut ps = Ps2::default();
+        let aux = |ps: &mut Ps2, byte: u8| {
+            ps.command(0xd4);
+            ps.data(byte);
+        };
+        // Default ID is 0 (standard 3-byte PS/2 mouse).
+        aux(&mut ps, 0xf2);
+        assert_eq!(ps.q.pop_back(), Some((true, 0)));
+        ps.q.clear();
+
+        // IntelliMouse magic sequence: Set Sample Rate 200, 100, 80.
+        for rate in [200u8, 100, 80] {
+            aux(&mut ps, 0xf3);
+            aux(&mut ps, rate);
+        }
+        aux(&mut ps, 0xf2);
+        assert_eq!(ps.q.pop_back(), Some((true, 3)));
+        ps.q.clear();
+
+        // Enable reporting and emit 4-byte wheel packets.
+        aux(&mut ps, 0xf4);
+        ps.q.clear();
+        ps.motion(0, 0, 0, 1);
+        assert_eq!(
+            ps.q.drain(..).collect::<Vec<_>>(),
+            [(true, 8), (true, 0), (true, 0), (true, 0xff)]
+        );
+        ps.motion(0, 0, 0, -2);
+        assert_eq!(
+            ps.q.drain(..).collect::<Vec<_>>(),
+            [(true, 8), (true, 0), (true, 0), (true, 2)]
+        );
+
+        // Reset restores ID 0.
+        aux(&mut ps, 0xff);
+        ps.q.clear();
+        aux(&mut ps, 0xf2);
+        assert_eq!(ps.q.pop_back(), Some((true, 0)));
     }
 
     #[test]

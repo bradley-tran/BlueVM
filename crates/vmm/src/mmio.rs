@@ -2,13 +2,32 @@
 use crate::machine::Ram;
 use anyhow::{Result, bail, ensure};
 use whp::{
-    Processor, Register64 as R, RegisterName, RegisterValue,
+    Processor, Register128 as X, Register64 as R, RegisterName, RegisterValue,
     abi::{
         WHV_MEMORY_ACCESS_CONTEXT, WHV_VP_EXIT_CONTEXT, WHvMemoryAccessWrite,
         WHvTranslateGvaFlagValidateExecute, WHvTranslateGvaFlagValidateRead,
         WHvTranslateGvaFlagValidateWrite,
     },
 };
+
+const XMM_REGS: [X; 16] = [
+    X::Xmm0,
+    X::Xmm1,
+    X::Xmm2,
+    X::Xmm3,
+    X::Xmm4,
+    X::Xmm5,
+    X::Xmm6,
+    X::Xmm7,
+    X::Xmm8,
+    X::Xmm9,
+    X::Xmm10,
+    X::Xmm11,
+    X::Xmm12,
+    X::Xmm13,
+    X::Xmm14,
+    X::Xmm15,
+];
 
 const GP_REGS: [R; 16] = [
     R::Rax,
@@ -117,10 +136,18 @@ struct Row {
     addr_size: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Xmm {
+    reg: usize,
+    size: usize,
+    write: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Action {
     One(Op),
     Row(Row),
+    Xmm(Xmm),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -235,7 +262,7 @@ fn decode(bytes: &[u8], mode: Mode) -> Result<Decoded> {
     let mut pos = 0usize;
     let mut op_override = false;
     let mut addr_override = false;
-    let mut repeat = false;
+    let mut rep_prefix: Option<u8> = None;
     let mut segment = false;
     let mut rex: Option<u8> = None;
 
@@ -255,7 +282,7 @@ fn decode(bytes: &[u8], mode: Mode) -> Result<Decoded> {
                 pos += 1;
             }
             0xf2 | 0xf3 => {
-                repeat = true;
+                rep_prefix = Some(b);
                 pos += 1;
             }
             0x40..=0x4f if mode.is_64 => {
@@ -266,6 +293,9 @@ fn decode(bytes: &[u8], mode: Mode) -> Result<Decoded> {
             _ => break,
         }
     }
+
+    let repeat = rep_prefix.is_some();
+    let sse_prefix = rep_prefix.or(op_override.then_some(0x66));
 
     let has_rex = rex.is_some();
     let rex_bits = rex.unwrap_or(0);
@@ -509,7 +539,53 @@ fn decode(bytes: &[u8], mode: Mode) -> Result<Decoded> {
         }
         0x0f => {
             let op2 = read_u8(bytes, &mut pos)?;
+            if op2 == 0x38 {
+                let op3 = read_u8(bytes, &mut pos)?;
+                let modrm = skip_modrm_mem(bytes, &mut pos, addr_size)?;
+                let xmm = (((modrm >> 3) & 7) as usize) | rex_r;
+                if matches!((op3, sse_prefix), (0x2a, Some(0x66))) {
+                    return Ok(Decoded {
+                        action: Action::Xmm(Xmm {
+                            reg: xmm,
+                            size: 16,
+                            write: false,
+                        }),
+                        len: pos,
+                    });
+                }
+                bail!("unsupported 0x0f 0x38 MMIO opcode {op3:#x}");
+            }
             let modrm = skip_modrm_mem(bytes, &mut pos, addr_size)?;
+            let xmm = (((modrm >> 3) & 7) as usize) | rex_r;
+            let sse = match (op2, sse_prefix) {
+                (0x10, None | Some(0x66)) => Some((16, false)),
+                (0x10, Some(0xf3)) => Some((4, false)),
+                (0x10, Some(0xf2)) => Some((8, false)),
+                (0x11, None | Some(0x66)) => Some((16, true)),
+                (0x11, Some(0xf3)) => Some((4, true)),
+                (0x11, Some(0xf2)) => Some((8, true)),
+                (0x28, None | Some(0x66)) => Some((16, false)),
+                (0x29, None | Some(0x66)) => Some((16, true)),
+                (0x2b, None | Some(0x66)) => Some((16, true)),
+                (0x6e, Some(0x66)) => Some((if rex_w { 8 } else { 4 }, false)),
+                (0x6f, Some(0x66 | 0xf3)) => Some((16, false)),
+                (0x7e, Some(0x66)) => Some((if rex_w { 8 } else { 4 }, true)),
+                (0x7e, Some(0xf3)) => Some((8, false)),
+                (0x7f, Some(0x66 | 0xf3)) => Some((16, true)),
+                (0xd6, Some(0x66)) => Some((8, true)),
+                (0xe7, Some(0x66)) => Some((16, true)),
+                _ => None,
+            };
+            if let Some((size, write)) = sse {
+                return Ok(Decoded {
+                    action: Action::Xmm(Xmm {
+                        reg: xmm,
+                        size,
+                        write,
+                    }),
+                    len: pos,
+                });
+            }
             let (reg, _) = reg_field(modrm, op_size);
             match op2 {
                 0xb6 => Op::Movzx {
@@ -739,6 +815,23 @@ fn access(
     Ok(())
 }
 
+fn execute_xmm(
+    xmm: Xmm,
+    gpa: u64,
+    reg_val: &mut u128,
+    mut bus: impl FnMut(u64, &mut [u8], bool) -> Result<()>,
+) -> Result<()> {
+    if xmm.write {
+        let mut buf = reg_val.to_le_bytes();
+        bus(gpa, &mut buf[..xmm.size], true)
+    } else {
+        let mut buf = [0u8; 16];
+        bus(gpa, &mut buf[..xmm.size], false)?;
+        *reg_val = u128::from_le_bytes(buf);
+        Ok(())
+    }
+}
+
 fn execute(
     op: Op,
     gpa: u64,
@@ -925,6 +1018,22 @@ pub fn emulate(
     mut bus: impl FnMut(u64, &mut [u8], bool) -> Result<()>,
 ) -> Result<()> {
     let decoded = fetch(vp, ram, ctx, mem)?;
+    if let Action::Xmm(xmm) = decoded.action {
+        let next_rip = ctx.Rip.wrapping_add(decoded.len as u64);
+        if xmm.write {
+            let mut val = vp.get_register(XMM_REGS[xmm.reg])?;
+            execute_xmm(xmm, mem.Gpa, &mut val, &mut bus)?;
+            vp.set_register(R::Rip, next_rip)?;
+        } else {
+            let mut val = 0u128;
+            execute_xmm(xmm, mem.Gpa, &mut val, &mut bus)?;
+            vp.set_registers(
+                &[XMM_REGS[xmm.reg].as_abi(), R::Rip.as_abi()],
+                &[val.as_abi(), next_rip.as_abi()],
+            )?;
+        }
+        return Ok(());
+    }
     let mut names = [R::Rax.as_abi(); 16];
     let mut values = [whp::abi::WHV_REGISTER_VALUE::default(); 16];
     for (i, reg) in GP_REGS.iter().enumerate() {
@@ -1000,6 +1109,7 @@ pub fn emulate(
             ];
             return Ok(vp.set_registers(&registers, &values.map(|v| v.as_abi()))?);
         }
+        Action::Xmm(_) => unreachable!(),
     };
     let (dirty_reg, flags_dirty) = execute(op, mem.Gpa, &mut gps, &mut rflags, &mut bus)?;
 
@@ -1430,5 +1540,176 @@ mod tests {
 
         // Invalid extension /0
         assert!(decode(&[0x0f, 0xba, 0x00, 0x01], M64).is_err());
+    }
+
+    #[test]
+    fn sse_xmm_load_store() {
+        let run_xmm = |bytes: &[u8], val: &mut u128, mem: &mut [u8]| -> (Xmm, usize) {
+            let decoded = decode(bytes, M64).unwrap();
+            let Action::Xmm(xmm) = decoded.action else {
+                panic!("expected Action::Xmm for {bytes:02x?}");
+            };
+            execute_xmm(xmm, 0, val, |_, data, write| {
+                if write {
+                    mem[..data.len()].copy_from_slice(data);
+                } else {
+                    data.copy_from_slice(&mem[..data.len()]);
+                }
+                Ok(())
+            })
+            .unwrap();
+            (xmm, decoded.len)
+        };
+
+        let sample = 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100u128;
+        let mut mem = sample.to_le_bytes();
+        let mut val = u128::MAX;
+
+        // Exact GhostBSD failing sequence: movups xmm0/xmm1 load & store.
+        let (xmm, len) = run_xmm(&[0x0f, 0x10, 0x04, 0x07], &mut val, &mut mem);
+        assert_eq!(
+            (xmm, len, val),
+            (
+                Xmm {
+                    reg: 0,
+                    size: 16,
+                    write: false
+                },
+                4,
+                sample
+            )
+        );
+        val = 0;
+        let (xmm, len) = run_xmm(&[0x0f, 0x10, 0x4c, 0x07, 0x10], &mut val, &mut mem);
+        assert_eq!(
+            (xmm, len, val),
+            (
+                Xmm {
+                    reg: 1,
+                    size: 16,
+                    write: false
+                },
+                5,
+                sample
+            )
+        );
+        mem = [0; 16];
+        let (xmm, len) = run_xmm(&[0x0f, 0x11, 0x04, 0x06], &mut val, &mut mem);
+        assert_eq!(
+            (xmm, len, u128::from_le_bytes(mem)),
+            (
+                Xmm {
+                    reg: 0,
+                    size: 16,
+                    write: true
+                },
+                4,
+                sample
+            )
+        );
+        mem = [0; 16];
+        let (xmm, len) = run_xmm(&[0x0f, 0x11, 0x4c, 0x06, 0x10], &mut val, &mut mem);
+        assert_eq!(
+            (xmm, len, u128::from_le_bytes(mem)),
+            (
+                Xmm {
+                    reg: 1,
+                    size: 16,
+                    write: true
+                },
+                5,
+                sample
+            )
+        );
+
+        // REX.R high register: movdqu xmm8, [rax] (f3 44 0f 6f 00)
+        val = 0;
+        let (xmm, len) = run_xmm(&[0xf3, 0x44, 0x0f, 0x6f, 0x00], &mut val, &mut mem);
+        assert_eq!(
+            (xmm, len, val),
+            (
+                Xmm {
+                    reg: 8,
+                    size: 16,
+                    write: false
+                },
+                5,
+                sample
+            )
+        );
+
+        // Scalar/partial loads zero upper bits and stores write exact width.
+        val = u128::MAX;
+        let (xmm, _) = run_xmm(&[0xf3, 0x0f, 0x10, 0x00], &mut val, &mut mem); // movss load
+        assert_eq!(
+            (xmm.size, xmm.write, val),
+            (4, false, sample & 0xffff_ffff)
+        );
+        val = u128::MAX;
+        let (xmm, _) = run_xmm(&[0xf2, 0x0f, 0x10, 0x00], &mut val, &mut mem); // movsd load
+        assert_eq!(
+            (xmm.size, xmm.write, val),
+            (8, false, sample & u128::from(u64::MAX))
+        );
+        val = u128::MAX;
+        let (xmm, _) = run_xmm(&[0x66, 0x0f, 0x6e, 0x00], &mut val, &mut mem); // movd load
+        assert_eq!(
+            (xmm.size, xmm.write, val),
+            (4, false, sample & 0xffff_ffff)
+        );
+        val = u128::MAX;
+        let (xmm, _) = run_xmm(&[0x66, 0x48, 0x0f, 0x6e, 0x00], &mut val, &mut mem); // movq load (REX.W)
+        assert_eq!(
+            (xmm.size, xmm.write, val),
+            (8, false, sample & u128::from(u64::MAX))
+        );
+        val = u128::MAX;
+        let (xmm, _) = run_xmm(&[0xf3, 0x0f, 0x7e, 0x00], &mut val, &mut mem); // movq xmm, m64
+        assert_eq!(
+            (xmm.size, xmm.write, val),
+            (8, false, sample & u128::from(u64::MAX))
+        );
+
+        let mut out = [0xaau8; 16];
+        val = sample;
+        let (xmm, _) = run_xmm(&[0x66, 0x0f, 0x7e, 0x00], &mut val, &mut out); // movd store
+        assert_eq!((xmm.size, xmm.write), (4, true));
+        assert_eq!(&out[..4], &sample.to_le_bytes()[..4]);
+        assert_eq!(&out[4..], &[0xaa; 12]);
+
+        out = [0xaau8; 16];
+        let (xmm, _) = run_xmm(&[0x66, 0x0f, 0xd6, 0x00], &mut val, &mut out); // movq store
+        assert_eq!((xmm.size, xmm.write), (8, true));
+        assert_eq!(&out[..8], &sample.to_le_bytes()[..8]);
+        assert_eq!(&out[8..], &[0xaa; 8]);
+
+        // movaps, movdqa, movntdq, movntdqa
+        for (bytes, write) in [
+            (&[0x0f, 0x28, 0x00][..], false),
+            (&[0x0f, 0x29, 0x00][..], true),
+            (&[0x0f, 0x2b, 0x00][..], true),
+            (&[0x66, 0x0f, 0x6f, 0x00][..], false),
+            (&[0x66, 0x0f, 0x7f, 0x00][..], true),
+            (&[0x66, 0x0f, 0xe7, 0x00][..], true),
+            (&[0x66, 0x0f, 0x38, 0x2a, 0x00][..], false),
+        ] {
+            let decoded = decode(bytes, M64).unwrap();
+            let Action::Xmm(xmm) = decoded.action else {
+                panic!("expected Action::Xmm for {bytes:02x?}");
+            };
+            assert_eq!(
+                xmm,
+                Xmm {
+                    reg: 0,
+                    size: 16,
+                    write
+                }
+            );
+        }
+
+        // Unsupported 0x0f and 0x0f 0x38 opcodes error cleanly.
+        assert!(decode(&[0x0f, 0x00, 0x00], M64).is_err());
+        assert!(decode(&[0x66, 0x0f, 0x38, 0x00, 0x00], M64).is_err());
+        assert!(decode(&[0x0f, 0x38, 0x2a, 0x00], M64).is_err());
     }
 }

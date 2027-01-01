@@ -75,6 +75,7 @@ impl Library {
             uefi: uefi.map(|uefi| uefi.renamed()),
             bios: original.bios,
             ide: original.ide,
+            bsd: original.bsd,
             windows: original.windows.clone().map(|windows| Windows {
                 // A snapshot can be older than the tools.
                 ready: windows.ready && options.snapshot.is_none(),

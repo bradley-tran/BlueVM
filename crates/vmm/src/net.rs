@@ -78,6 +78,8 @@ pub struct NetworkSession {
     own: Option<([u8; 6], Ipv4Addr)>,
     /// Lets the NAT pass on answers to forwards only.
     private: bool,
+    /// Serve the BSD clipboard installer at `http://10.0.2.1/bsd`.
+    bsd: bool,
     links: Option<Arc<Links>>,
     live: Mutex<Live>,
 }
@@ -177,7 +179,9 @@ fn duplicate((rule, socket): &Port) -> Result<Port> {
 
 impl NetworkSession {
     pub fn new(lib: &Library, vm: &Vm) -> Result<Self> {
-        Self::bind(vm.id, &vm.network, Links::open(lib, vm)?)
+        let mut session = Self::bind(vm.id, &vm.network, Links::open(lib, vm)?)?;
+        session.bsd = vm.bsd;
+        Ok(session)
     }
 
     fn bind(id: Uuid, network: &Network, links: Option<Links>) -> Result<Self> {
@@ -194,6 +198,7 @@ impl NetworkSession {
         Ok(Self {
             own,
             private: network.mode == NetworkMode::Private,
+            bsd: false,
             links: links.map(Arc::new),
             live: Mutex::new(Live {
                 ports,
@@ -285,6 +290,7 @@ impl NetworkSession {
             },
             stack: Consomme::new(params),
             udp: Relay::new(ends),
+            bsd_http: self.bsd.then(|| crate::bsd_http::BsdHttp::new(ends)),
             blocked: blocked.clone(),
         };
         let mut live = lock(&self.live);
@@ -393,6 +399,7 @@ struct Nat {
     client: Host,
     stack: Consomme,
     udp: Relay,
+    bsd_http: Option<crate::bsd_http::BsdHttp>,
     /// See `Nic`.
     blocked: Arc<AtomicBool>,
 }
@@ -441,6 +448,11 @@ impl Nat {
             }
             match event {
                 Ok(Event::Packet(frame)) => {
+                    if let Some(http) = &mut self.bsd_http
+                        && http.handle(&frame, &mut self.client)
+                    {
+                        continue;
+                    }
                     if self.udp.send(&frame) {
                         continue;
                     }

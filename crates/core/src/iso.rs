@@ -119,6 +119,12 @@ impl<'a> Iso<'a> {
         Ok(entries.chunks(size).any(|entry| entry[..16] == EFI_GUID))
     }
 
+    /// Whether UEFI firmware finds a boot loader, either in a hybrid MBR/GPT
+    /// EFI system partition or in an El Torito UEFI boot catalog entry (0xef).
+    pub fn has_efi_boot(&self) -> Result<bool> {
+        Ok(self.has_efi_partition()? || el_torito_platforms(self.file)?.1)
+    }
+
     /// Whether legacy BIOS firmware finds an El Torito boot image (platform 0).
     pub fn has_bios_boot(&self) -> Result<bool> {
         Ok(el_torito_platforms(self.file)?.0)
@@ -216,6 +222,19 @@ impl<'a> Iso<'a> {
             at = entry.clone();
         }
         Ok(Some(at))
+    }
+
+    /// Names of subdirectories directly under `dir`.
+    pub(crate) fn dirs(&self, dir: &str) -> Result<Vec<String>> {
+        let Some(entry) = self.find(dir)?.filter(|e| e.directory) else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .entries(&entry)?
+            .into_iter()
+            .filter(|e| e.directory)
+            .filter_map(|e| String::from_utf8(e.long.unwrap_or(e.plain)).ok())
+            .collect())
     }
 
     /// Read a file that the media must contain.
@@ -427,7 +446,8 @@ pub(crate) mod tests {
             }
             at.files.push((name.into(), contents));
         }
-        let (mut out, mut next) = (Vec::new(), 17);
+        // Reserve sectors 17..19 for tests that attach an El Torito boot record and catalog.
+        let (mut out, mut next) = (Vec::new(), 19);
         let (sector, len) = write(&root, &mut out, &mut next);
         let mut pvd = vec![0u8; SECTOR as usize];
         pvd[..6].copy_from_slice(b"\x01CD001");
@@ -526,6 +546,8 @@ pub(crate) mod tests {
         el_torito(&f, 0xef, true, &[])?;
         assert_eq!(el_torito_platforms(&f)?, (false, true));
         assert!(!Iso::open(&f)?.has_bios_boot()?);
+        assert!(!Iso::open(&f)?.has_efi_partition()?);
+        assert!(Iso::open(&f)?.has_efi_boot()?);
 
         el_torito(&f, 0x00, true, &[(0xef, true)])?;
         assert_eq!(el_torito_platforms(&f)?, (true, true));
